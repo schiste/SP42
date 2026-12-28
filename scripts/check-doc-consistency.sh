@@ -64,7 +64,7 @@ require_line "docs/platform/DEVELOPER_SURFACE.md" '- PWA shell, offline fallback
 # Each entry here is a claim that has been true at some point and would mislead
 # a reader now. Removing the sentence is the fix; re-adding it is the regression.
 forbid_line "CONTRIBUTING.md" 'currently red on `main`' \
-  'the supply-chain gate is green — deny.toml records the three unfixable advisories with reasons'
+  'refer to the live CI result and the exceptions documented in deny.toml'
 forbid_line "CONTRIBUTING.md" 'pushing requires `SP42_SKIP_GIT_HOOKS=1`' \
   'no push currently requires bypassing the hooks'
 

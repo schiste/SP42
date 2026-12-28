@@ -24,6 +24,10 @@ cargo deny check || status=1
 printf '\n== cargo audit ==\n'
 cargo audit || status=1
 
+# The standalone desktop workspace is outside the root dependency graph.
+printf '\n== desktop cargo audit ==\n'
+cargo audit --file crates/sp42-desktop/src-tauri/Cargo.lock --deny yanked || status=1
+
 if (( status != 0 )); then
   printf '\nSP42 supply-chain check FAILED.\n' >&2
   exit 1

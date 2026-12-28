@@ -38,18 +38,10 @@ pub fn request_wiki_switch(wiki_id: &str) {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub fn request_wiki_switch(_wiki_id: &str) {}
-
 #[cfg(target_arch = "wasm32")]
 fn wiki_override_from_query() -> Option<String> {
     let search = web_sys::window()?.location().search().ok()?;
     query_param(&search, "wiki")
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn wiki_override_from_query() -> Option<String> {
-    None
 }
 
 fn query_param(search: &str, key: &str) -> Option<String> {
@@ -78,11 +70,6 @@ pub fn is_local_deployment() -> bool {
 #[cfg(target_arch = "wasm32")]
 fn deployment_mode() -> Option<String> {
     runtime_config_string("deploymentMode")
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn deployment_mode() -> Option<String> {
-    None
 }
 
 /// Whether the API is served from a different origin than the frontend shell
@@ -119,12 +106,6 @@ pub fn frontend_origin() -> Option<String> {
         .origin()
         .ok()
         .and_then(|origin| non_empty_string(&origin))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[must_use]
-pub fn frontend_origin() -> Option<String> {
-    None
 }
 
 #[must_use]
@@ -174,19 +155,9 @@ fn runtime_api_base_url() -> Option<String> {
     runtime_api_base_url_from_window().or_else(runtime_api_base_url_from_meta)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn runtime_api_base_url() -> Option<String> {
-    None
-}
-
 #[cfg(target_arch = "wasm32")]
 fn runtime_default_wiki_id() -> Option<String> {
     runtime_config_string("defaultWikiId").or_else(|| runtime_meta_content("sp42-default-wiki-id"))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn runtime_default_wiki_id() -> Option<String> {
-    None
 }
 
 #[cfg(target_arch = "wasm32")]

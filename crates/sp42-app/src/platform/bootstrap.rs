@@ -61,18 +61,6 @@ pub async fn collect_browser_bootstrap_snapshot() -> BrowserBootstrapSnapshot {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub async fn collect_browser_bootstrap_snapshot() -> BrowserBootstrapSnapshot {
-    BrowserBootstrapSnapshot {
-        pwa: pwa::preview_pwa_environment(),
-        dev_auth_bootstrap: auth::preview_dev_auth_bootstrap_status(),
-        coordination: coordination::preview_coordination_snapshot(),
-        runtime: debug::preview_runtime_debug_status(),
-        server_debug: debug::preview_server_debug_summary(),
-        errors: vec!["browser runtime unavailable".to_string()],
-    }
-}
-
 #[must_use]
 pub fn bootstrap_status_sections(
     snapshot: &BrowserBootstrapSnapshot,

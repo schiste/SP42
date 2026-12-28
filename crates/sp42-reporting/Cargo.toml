@@ -16,6 +16,4 @@ sp42-live = { path = "../sp42-live" }
 
 [dev-dependencies]
 # `proptest` was declared and never used here (Art. 7.1). Removed.
-serde_json.workspace = true
 sp42-wiki = { path = "../sp42-wiki", features = ["test-fixtures"] }
-url.workspace = true

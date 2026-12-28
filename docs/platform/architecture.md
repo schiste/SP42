@@ -30,7 +30,6 @@ flowchart LR
   G_hybrid -->|1 dep| G_patrolling
   G_hybrid -->|1 dep| G_references
   G_patrolling -->|5 deps| G_platform
-  G_platform -->|1 dep| G_hybrid
   G_references -->|3 deps| G_platform
   G_shell -->|1 dep| G_assessment
   G_shell -->|5 deps| G_hybrid
@@ -112,7 +111,6 @@ flowchart TB
   sp42_devtools --> sp42_patrol
   sp42_devtools --> sp42_reporting
   sp42_devtools --> sp42_wiki
-  sp42_inference --> sp42_core
   sp42_live --> sp42_platform
   sp42_mcp --> sp42_citation
   sp42_mcp --> sp42_fetch
@@ -164,7 +162,7 @@ Reading notes:
 | `sp42-desktop` | shell | [ADR-0004](adr/0004-crate-boundary-collaboration-model.md), [ADR-0005](adr/0005-design-system-shared-component-layer.md), [ADR-0013](adr/0013-layered-platform-domain-architecture.md), [ADR-0026](adr/0026-intake-contract.md), [ADR-0034](adr/0034-execute-browser-shell-tests.md) | — |  |
 | `sp42-devtools` | shell | [ADR-0004](adr/0004-crate-boundary-collaboration-model.md), [ADR-0013](adr/0013-layered-platform-domain-architecture.md) | [PRD-0006](../domains/patrolling/prd/0006-multi-operator-coordination.md) |  |
 | `sp42-fetch` | platform | [ADR-0013](adr/0013-layered-platform-domain-architecture.md), [ADR-0015](../domains/references/adr/0015-rules-compliant-read-only-fetch-edge.md), [ADR-0024](../domains/references/adr/0024-open-library-internet-archive-read-contract.md), [ADR-0025](../domains/references/adr/0025-open-library-apply-contract.md), [ADR-0026](adr/0026-intake-contract.md), [ADR-0032](adr/0032-rendered-revision-html-trust-boundary.md) | — |  |
-| `sp42-inference` | platform | [ADR-0011](../domains/references/adr/0011-article-citation-verification.md), [ADR-0013](adr/0013-layered-platform-domain-architecture.md), [ADR-0015](../domains/references/adr/0015-rules-compliant-read-only-fetch-edge.md) | — | Still depends on `sp42-core`; edge disappears when the facade is retired ([ADR-0013](adr/0013-layered-platform-domain-architecture.md)) |
+| `sp42-inference` | platform | [ADR-0011](../domains/references/adr/0011-article-citation-verification.md), [ADR-0013](adr/0013-layered-platform-domain-architecture.md), [ADR-0015](../domains/references/adr/0015-rules-compliant-read-only-fetch-edge.md) | — |  |
 | `sp42-live` | platform | [ADR-0004](adr/0004-crate-boundary-collaboration-model.md), [ADR-0013](adr/0013-layered-platform-domain-architecture.md), [ADR-0020](../domains/patrolling/adr/0020-live-operator-view-contract.md), [ADR-0026](adr/0026-intake-contract.md) | [PRD-0002](../domains/patrolling/prd/0002-patrol-review-workflow.md), [PRD-0004](../domains/patrolling/prd/0004-reviewer-actions-on-wikimedia.md) |  |
 | `sp42-mcp` | shell | [ADR-0016](adr/0016-wikidata-entity-content-model.md), [ADR-0018](../domains/references/adr/0018-review-session-bridge-contract.md) | [PRD-0001](../domains/references/prd/0001-citation-verification.md), [PRD-0010](../domains/references/prd/0010-citation-verification-mcp-surface.md), [PRD-0017](../domains/references/prd/0017-interactive-review-sessions.md) |  |
 | `sp42-parsoid` | platform | — | — |  |
@@ -174,7 +172,7 @@ Reading notes:
 | `sp42-server` | shell | [ADR-0003](adr/0003-node-anchored-wikitext-editing.md), [ADR-0004](adr/0004-crate-boundary-collaboration-model.md), [ADR-0005](adr/0005-design-system-shared-component-layer.md), [ADR-0008](../domains/references/adr/0008-citation-verification-contract.md), [ADR-0009](../domains/references/adr/0009-citation-source-snapshot-storage.md), [ADR-0013](adr/0013-layered-platform-domain-architecture.md), [ADR-0015](../domains/references/adr/0015-rules-compliant-read-only-fetch-edge.md), [ADR-0020](../domains/patrolling/adr/0020-live-operator-view-contract.md), [ADR-0022](adr/0022-reviewer-action-contract.md), [ADR-0023](adr/0023-coordination-contract.md), [ADR-0026](adr/0026-intake-contract.md), [ADR-0033](adr/0033-content-security-policy.md) | [PRD-0001](../domains/references/prd/0001-citation-verification.md), [PRD-0002](../domains/patrolling/prd/0002-patrol-review-workflow.md), [PRD-0003](../domains/patrolling/prd/0003-edit-scoring-and-queue-ranking.md), [PRD-0004](../domains/patrolling/prd/0004-reviewer-actions-on-wikimedia.md), [PRD-0005](../domains/patrolling/prd/0005-operator-identity-and-session.md), [PRD-0006](../domains/patrolling/prd/0006-multi-operator-coordination.md), [PRD-0008](../domains/references/prd/0008-bare-url-repair.md), [PRD-0014](../domains/references/prd/0014-citation-repair-insertion-browser-surface.md), [PRD-0017](../domains/references/prd/0017-interactive-review-sessions.md) |  |
 | `sp42-types` | platform | [ADR-0004](adr/0004-crate-boundary-collaboration-model.md), [ADR-0005](adr/0005-design-system-shared-component-layer.md), [ADR-0008](../domains/references/adr/0008-citation-verification-contract.md), [ADR-0009](../domains/references/adr/0009-citation-source-snapshot-storage.md), [ADR-0011](../domains/references/adr/0011-article-citation-verification.md), [ADR-0013](adr/0013-layered-platform-domain-architecture.md), [ADR-0015](../domains/references/adr/0015-rules-compliant-read-only-fetch-edge.md), [ADR-0016](adr/0016-wikidata-entity-content-model.md), [ADR-0017](adr/0017-wikidata-statement-proposal-write-contract.md), [ADR-0023](adr/0023-coordination-contract.md), [ADR-0026](adr/0026-intake-contract.md), [ADR-0027](adr/0027-content-lifecycle-contract.md), [ADR-0028](adr/0028-deterministic-eligibility-gate-contract.md), [ADR-0029](adr/0029-deterministic-quality-gate-contract.md) | — |  |
 | `sp42-ui` | platform | [ADR-0005](adr/0005-design-system-shared-component-layer.md) | — |  |
-| `sp42-wiki` | platform | [ADR-0004](adr/0004-crate-boundary-collaboration-model.md), [ADR-0005](adr/0005-design-system-shared-component-layer.md), [ADR-0013](adr/0013-layered-platform-domain-architecture.md), [ADR-0014](adr/0014-wikimedia-oauth-and-any-project.md), [ADR-0026](adr/0026-intake-contract.md) | [PRD-0005](../domains/patrolling/prd/0005-operator-identity-and-session.md) | Still depends on `sp42-core`; edge disappears when the facade is retired ([ADR-0013](adr/0013-layered-platform-domain-architecture.md)) |
+| `sp42-wiki` | platform | [ADR-0004](adr/0004-crate-boundary-collaboration-model.md), [ADR-0005](adr/0005-design-system-shared-component-layer.md), [ADR-0013](adr/0013-layered-platform-domain-architecture.md), [ADR-0014](adr/0014-wikimedia-oauth-and-any-project.md), [ADR-0026](adr/0026-intake-contract.md) | [PRD-0005](../domains/patrolling/prd/0005-operator-identity-and-session.md) |  |
 
 ## ADR index
 

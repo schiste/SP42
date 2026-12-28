@@ -59,12 +59,6 @@ NOTES = {
     "sp42-core": "Hybrid exemption — re-export facade being split into"
                  " platform/domain crates and retired"
                  " ([ADR-0013](adr/0013-layered-platform-domain-architecture.md))",
-    "sp42-inference": "Still depends on `sp42-core`; edge disappears when the"
-                      " facade is retired"
-                      " ([ADR-0013](adr/0013-layered-platform-domain-architecture.md))",
-    "sp42-wiki": "Still depends on `sp42-core`; edge disappears when the"
-                 " facade is retired"
-                 " ([ADR-0013](adr/0013-layered-platform-domain-architecture.md))",
 }
 
 # ── 2. Workspace crates + dependency edges ──

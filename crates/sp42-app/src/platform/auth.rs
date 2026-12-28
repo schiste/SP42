@@ -324,11 +324,6 @@ fn current_callback_preview() -> String {
     callback_preview(&search)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn current_callback_preview() -> String {
-    "OAuth callback preview is only available in the browser runtime.".to_string()
-}
-
 fn mask_code(code: &str) -> String {
     let visible = code.chars().take(6).collect::<String>();
     format!("{visible}...")

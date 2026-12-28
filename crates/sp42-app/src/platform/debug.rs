@@ -123,28 +123,6 @@ pub async fn fetch_dev_action_history() -> Result<Vec<DevActionHistoryRecord>, S
     parse_dev_action_history(&bytes)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub async fn fetch_server_debug_summary() -> Result<ServerDebugSummary, String> {
-    Err("Server debug summary fetch is only available in the browser runtime.".to_string())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub async fn fetch_runtime_debug_status() -> Result<RuntimeDebugStatus, String> {
-    Err("Runtime debug status fetch is only available in the browser runtime.".to_string())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub async fn fetch_dev_auth_capabilities(
-    _wiki_id: &str,
-) -> Result<DevAuthCapabilityReport, String> {
-    Err("Dev auth capability fetch is only available in the browser runtime.".to_string())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub async fn fetch_dev_action_history() -> Result<Vec<DevActionHistoryRecord>, String> {
-    Err("Dev action history fetch is only available in the browser runtime.".to_string())
-}
-
 #[must_use]
 pub fn runtime_debug_status_lines(status: &RuntimeDebugStatus) -> Vec<String> {
     vec![

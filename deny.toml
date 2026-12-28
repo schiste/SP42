@@ -18,10 +18,6 @@ ignore = [
     # proc-macro-error2 (unmaintained): build-time, transitive via Leptos 0.8
     # macros + rstml. Same revisit trigger as RUSTSEC-2024-0436. (#63)
     { id = "RUSTSEC-2026-0173", reason = "transitive build-time proc-macro from Leptos 0.8; no stable fix; revisit on Leptos 0.9 stable (#63)" },
-    # rand (unsound only with a custom logger calling rand::rng() — not our usage):
-    # no patched version; forced transitively by axum 0.8 -> tokio-tungstenite ->
-    # tungstenite. Revisit on a rand fix or tungstenite moving off rand 0.9. (#63)
-    { id = "RUSTSEC-2026-0097", reason = "no patched rand; transitive via axum/tungstenite; unsound path not exercised; revisit on upstream fix (#63)" },
 ]
 yanked = "deny"
 

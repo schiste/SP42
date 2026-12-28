@@ -291,30 +291,6 @@ pub async fn fetch_coordination_room_inspection(
     parse_room_inspection_report(&bytes)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub async fn fetch_coordination_snapshot() -> Result<CoordinationSnapshot, String> {
-    Err("Coordination snapshot fetch is only available in the browser runtime.".to_string())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub async fn fetch_coordination_room_state(
-    _wiki_id: &str,
-) -> Result<CoordinationStateSummary, String> {
-    Err("Coordination room fetch is only available in the browser runtime.".to_string())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub async fn fetch_coordination_inspections() -> Result<RoomInspectionCollection, String> {
-    Err("Coordination inspections are only available in the browser runtime.".to_string())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub async fn fetch_coordination_room_inspection(
-    _wiki_id: &str,
-) -> Result<RoomInspectionReport, String> {
-    Err("Coordination room inspection is only available in the browser runtime.".to_string())
-}
-
 #[must_use]
 pub fn room_inspection_lines(report: &RoomInspectionReport) -> Vec<String> {
     coordination_room_narrative_lines(report)

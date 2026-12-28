@@ -36,16 +36,6 @@ pub async fn fetch_page_report(
     serde_json::from_slice(&bytes).map_err(|error| format!("parse page report: {error}"))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub async fn fetch_page_report(
-    _wiki_id: &str,
-    _title: &str,
-    _rev_id: u64,
-) -> Result<PageVerificationReport, String> {
-    let _ = routes::DEV_CITATION_VERIFY_PAGE_PATH;
-    Err("Page citation verification is only available in the browser runtime.".to_string())
-}
-
 /// Re-verify one finding in place (PRD-0014): operator-triggered only, never
 /// called automatically. `/dev/citation/reverify` is session+CSRF gated,
 /// matching `fetch_page_report`.
@@ -68,13 +58,6 @@ pub async fn reverify_finding(
     .await?;
 
     serde_json::from_slice(&bytes).map_err(|error| format!("parse reverify response: {error}"))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub async fn reverify_finding(
-    _request: &ReverifyFindingRequest,
-) -> Result<ReverifyFindingResponse, String> {
-    Err("Re-verify is only available in the browser runtime.".to_string())
 }
 
 /// Bare-URL repair proposals for a page (PRD-0008): read-only, not session-gated.
@@ -108,15 +91,6 @@ pub async fn fetch_bare_url_proposals(
     serde_json::from_slice(&bytes).map_err(|error| format!("parse bare-url proposals: {error}"))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub async fn fetch_bare_url_proposals(
-    _wiki_id: &str,
-    _title: &str,
-    _rev_id: u64,
-) -> Result<BareUrlProposalsResponse, String> {
-    Err("Bare-URL repair proposals are only available in the browser runtime.".to_string())
-}
-
 /// Apply one bare-URL repair proposal verbatim (PRD-0008), session+CSRF gated.
 ///
 /// # Errors
@@ -138,11 +112,4 @@ pub async fn apply_bare_url_proposal(
 
     serde_json::from_slice(&bytes)
         .map_err(|error| format!("parse bare-url apply response: {error}"))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub async fn apply_bare_url_proposal(
-    _request: &BareUrlApplyRequest,
-) -> Result<BareUrlApplyResponse, String> {
-    Err("Bare-URL repair apply is only available in the browser runtime.".to_string())
 }

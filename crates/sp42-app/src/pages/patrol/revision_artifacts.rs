@@ -240,10 +240,6 @@ pub(in crate::pages::patrol) fn rev_id_from_hash() -> Option<u64> {
         }
         None
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        None
-    }
 }
 
 fn install_selected_diff_effect(
@@ -508,9 +504,5 @@ fn set_hash_rev(rev_id: u64) {
         if let Some(window) = web_sys::window() {
             let _ = window.location().set_hash(&format!("rev={rev_id}"));
         }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let _ = rev_id;
     }
 }

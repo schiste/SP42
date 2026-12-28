@@ -21,6 +21,28 @@ LITERAL = re.compile(
 CRATE = re.compile(r"\b(\w+)\s*::|\b(?:use|extern\s+crate)\s+(\w+)")
 TEST = re.compile(r"#\s*\[\s*(?:cfg\s*\(\s*test\s*\)|test)\s*\]")
 NORMAL, DEV, BUILD = "dependencies", "dev-dependencies", "build-dependencies"
+BROWSER_EXCLUSIONS = {
+    "ammonia", "axum", "clap", "genai", "html5ever", "reqwest", "rmcp", "rustls", "tauri",
+}
+
+
+def browser_violations(tree):
+    packages = {line.split()[0] for line in tree.splitlines() if line.strip()}
+    return sorted(packages & BROWSER_EXCLUSIONS)
+
+
+def browser_check():
+    # Inspect the resolved target graph, excluding host proc macros and tests.
+    tree = subprocess.check_output(
+        ["cargo", "tree", "--locked", "--offline", "-p", "sp42-app",
+         "--target", "wasm32-unknown-unknown", "-e", "normal,no-proc-macro",
+         "--prefix", "none", "--format", "{p}"], cwd=ROOT, text=True
+    )
+    errors = browser_violations(tree)
+    for package in errors:
+        print(f"sp42-app: unexpected native dependency on browser path: {package}", file=sys.stderr)
+    print(f"Browser dependency check: {len(errors)} violations")
+    return int(bool(errors))
 
 
 def crates(code):
@@ -96,6 +118,8 @@ def violations(manifest, sources):
 
 
 def self_test():
+    assert browser_violations("rustls v1\naxum v0 (*)\nrustls v1 (*)") == ["axum", "rustls"]
+    assert not browser_violations("axum-macros v1\nweb-sys v0.3")
     manifest = """[dependencies]
 empty = "1"
 test-utils.workspace = true
@@ -128,9 +152,13 @@ fn run() { live::start("empty::no"); }
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true")
-    if parser.parse_args().self_test:
+    parser.add_argument("--browser-tree", action="store_true", help="check the cached Wasm dependency graph")
+    args = parser.parse_args()
+    if args.self_test:
         self_test()
         return 0
+    if args.browser_tree:
+        return browser_check()
     raw = subprocess.check_output(
         ["git", "ls-files", "-z", "--", "*.rs", "*/Cargo.toml", "Cargo.toml"], cwd=ROOT
     )

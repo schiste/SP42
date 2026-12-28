@@ -82,6 +82,11 @@ jobs:
             python3 "$gate" --self-test
             python3 "$gate"
           done
+      - name: Dependency and size gate checks
+        run: |
+          python3 scripts/check-dependency-usage.py --self-test
+          python3 scripts/check-dependency-usage.py
+          ./scripts/check-wasm-size.sh --self-test
       - name: Install pinned toolchain (rust-toolchain.toml)
         run: rustup show
       - name: Cache cargo + target
@@ -143,6 +148,8 @@ jobs:
           tool: trunk
       - name: Build optimized web bundle
         run: ./scripts/build-web-release.sh
+      - name: Browser dependency check
+        run: python3 scripts/check-dependency-usage.py --browser-tree
       - name: Wasm size ceiling
         run: ./scripts/check-wasm-size.sh
 

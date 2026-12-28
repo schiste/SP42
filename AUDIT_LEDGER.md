@@ -9,7 +9,7 @@ Green topics go directly to a worker. For Yellow topics, scope each turn to one 
 ## Wave 1 · Subtract first
 
 - [ ] #4 Dead code, zombie exports and orphan artifacts — Green · A–D verified locally, merge pending
-- [ ] #13 Bundle, dependency and supply-chain bloat — Green
+- [ ] #13 Bundle, dependency and supply-chain bloat — Green · A–D verified locally, merge pending
 
 ## Wave 2 · Trust and architectural boundaries
 
@@ -147,3 +147,40 @@ The CI workflow runs each script with `--self-test` and again against the checko
 - Rust 1.96.0 with wasm32 installed after discovery. `cargo ci-build` passed. `cargo ci-test` passed 1,239 tests including both operator integration tests, with the credentialed live inference smoke test ignored by the repository. Local test servers required permission to bind loopback sockets. The Node wasm-bindgen runner passed all 89 sp42-app library tests under the CI profile.
 - `cargo ci-clippy`, Rustfmt, design-system, forbidden-pattern, layering, architecture map, documentation consistency, internal links and whitespace checks passed. Replayed all three new gates against the pre-change worktree and against the cleaned tree. Review found no public signature, route, serialization, callback ordering or fallible-call changes. A second review caught a module-path false positive, now covered by a parent-relative fixture.
 - The separate supply-chain check reproduced 26 vulnerabilities on the unchanged lockfile. Audit #13 must clear these before merge. No dependency exceptions were added. Local verification does not substitute for review or green merge checks.
+
+## #13 · Bundle, dependencies and supply chain
+
+### A · Manifest at ec8f6e7
+
+| Location | Finding and risk | Proposed action |
+|---|---|---|
+| `Cargo.lock:21,2418,2440,2742,2839,2903,3099,4357,4697,4706` | RustSec reports 26 advisories covering ammonia, quinn-proto, quinn-udp, rmcp, rustls, rustls-webpki, serde_json, url and both webpki root packages. Exposure varies by enabled feature. | Apply targeted patched releases and rerun both existing security tools. |
+| `Cargo.lock:103,863,2260,2497,2826,4035`, `deny.toml:21–24` | Yanked pin-project-lite and unsoundness warnings. The rand exemption now has a patched release. | Refresh affected packages and retire the obsolete exception. Preserve license policy. |
+| `crates/sp42-mcp/Cargo.toml:13,25,29` | Version 2 excludes the patched 3.x SDK. Unnecessary tracing and duplicate dev Tokio declarations. | Keep the stdio transport, compare actual tool schemas, preserve the public API and trim redundant imports. |
+| `crates/sp42-desktop/src-tauri/Cargo.lock:346,2251,2263,2395,2728,3637,3974`, `scripts/check-supply-chain.sh:24–25` | Separate lock outside the audit. Seven vulnerabilities across cookie, quick-xml (via plist), serde_json and url, plus an obsolete Tokio and yanked pin-project-lite. | Audit both locks and update the affected chains. |
+| `Cargo.toml:66`, `scripts/check-wasm-size.sh:41–52` | Unreferenced NodeFilter and TreeWalker bindings. The budget loop measures only the last matching bundle and omits nested chunks. | Remove unnecessary features, sum deployed Wasm bytes and regression-test multiple chunks without raising ceilings. |
+| `crates/sp42-core/Cargo.toml:12–21,24–29,36`, `src/lib.rs:4` in that crate | Redundant dependencies and fixture activation on the re-export facade. Intra-doc link relies on an otherwise unused import. | Preserve both public re-exports, adjust the doc link and trim the manifest. |
+| Under `crates/`, `sp42-cli/Cargo.toml:12,25,30`, `sp42-desktop/Cargo.toml:17–18`, `sp42-devtools/Cargo.toml:16`, `sp42-inference/Cargo.toml:14–15,18`, `sp42-patrol/Cargo.toml:18` | Unused direct edges widen the build graph. | Check consumer names and isolated builds, remove unused edges and regenerate the architecture map. |
+| Under `crates/`, `sp42-fetch/Cargo.toml:19`, `sp42-reporting/Cargo.toml:19,21`, `sp42-platform/Cargo.toml:19–20,28–29` | Duplicate Tokio, unused dev libraries, test-only futures and unused production imports. | Drop unused declarations and move test-only imports to dev dependencies. |
+
+Preserve security engines and required compatibility facades. No JS package tree, editor, PDF or chart import was found. The native-only sanitizer must stay off the browser graph.
+
+### #13 B · Regression checks
+
+- The new dependency check found 36 declarations across 10 crates in 0.40 s. Its fixtures cover dev-only use, renamed crates, build dependencies, comments and intentionally different feature sets. It checks conventional manifest sections, without expanding macros or resolving names.
+- The Wasm budget now sums all deployed chunks, including nested files, and compresses each with deterministic headers. Its self-test covers missing bundles, single and multiple files, raw and gzip overflow and attempts to raise the recorded ceilings. No ceiling was increased.
+- Both lockfiles now have a vulnerability and yanked-release check. A cached RustSec scan of both locks took 0.35 s without network or yanked queries. The full online checks and release build run separately. The desktop scan caught an additional yanked `field-offset` release after the first refresh.
+
+### #13 C · Changes
+
+- Workspace security patch extracted for separate review in [#199](https://github.com/schiste/SP42/pull/199). Updated the Tauri lock in the following batch. Removed the obsolete rand advisory waiver. No new exceptions. The root and desktop reported zero vulnerabilities or yanked releases on recheck. Unmaintained warnings remain for chrono, paste, pin-utils, proc-macro-error2 and unsafe-libyaml in the workspace, and unsafe-libyaml on desktop.
+- Upgraded the MCP SDK to 3.17.1 with explicit stdio features. Compared the old and new binaries using local JSON-RPC handshakes and discovery. All four protocol versions (2024-11-05, 2025-03-26, 2025-06-18 and 2025-11-25) returned identical initialization and tool listings. The new stdio regression test passed on both binaries.
+- Removed 29 unused normal dependencies, four unused dev declarations and two redundant dev Tokio entries. Moved platform futures to tests and removed unused NodeFilter and TreeWalker bindings. Regenerated the architecture map. The fast dependency check now reports zero across 23 manifests.
+
+### #13 D · Verification and review
+
+- The resolved Wasm dependency graph passed the offline browser restriction in 0.74 s. A synthetic tree with repeated Rustls and Axum entries failed as expected. The source scan ran in 0.34 s. Neither check requires a network connection after the dependency cache is populated.
+- All ten changed workspace crates compiled with their own test targets in isolation. Workspace CI build, Clippy, strict rustdoc, formatting, architecture, design, links and documentation checks passed. Host tests passed 1,240 with one ignored live inference test. The Wasm runner passed 89. The expanded stdio test exercised all four protocol versions. A second review compared the rejected Parsoid override on both MCP binaries and found identical error responses. No changes to the facade exports, shared types or transport ordering.
+- `index.html:28` disabled release Wasm optimization. With the patched dependencies the previous raw ceiling failed locally (3,490,411 bytes) and on the first GitHub run of #199 (3,495,272). The first experiment stripped symbols before binding generation. Its browser smoke tests passed but it changed generated imports and exports. Discarded that approach.
+- Trunk 0.22.3 with Binaryen 131 after binding generation reduced the packaged release from 3,490,411 to 1,789,016 bytes raw and from 913,028 to 676,042 bytes gzip. All 33 generated exports matched. The only import removed was the unused `createElementNS` binding. The same six mobile/light and desktop/dark Chromium smoke paths passed with local fixture responses. Reduced aggregate ceilings to 1,835,008 raw and 720,896 gzip. The result remains above the Constitution's 800 KB / 400 KB goal. No A+ claim.
+- Dead-code batches are [#200](https://github.com/schiste/SP42/pull/200) through [#206](https://github.com/schiste/SP42/pull/206). The dependency batches build on their combined tree with #199. Local results are distinct from CI, project lead approval and merge status.

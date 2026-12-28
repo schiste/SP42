@@ -387,12 +387,6 @@ pub fn is_localhost_origin() -> bool {
     )
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-#[must_use]
-pub fn is_localhost_origin() -> bool {
-    false
-}
-
 #[must_use]
 pub fn is_install_ready(status: &PwaEnvironmentStatus) -> bool {
     status.secure_context
@@ -472,12 +466,6 @@ pub fn preview_pwa_browser_context() -> PwaBrowserContext {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-#[must_use]
-pub fn preview_pwa_browser_context() -> PwaBrowserContext {
-    PwaBrowserContext::default()
-}
-
 #[cfg(target_arch = "wasm32")]
 fn browser_display_mode_standalone() -> bool {
     let Some(window) = globals::browser_window() else {
@@ -526,21 +514,6 @@ fn browser_user_agent() -> Option<String> {
         })
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn browser_display_mode_standalone() -> bool {
-    false
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn browser_ios_standalone_hint() -> bool {
-    false
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn browser_user_agent() -> Option<String> {
-    None
-}
-
 #[cfg(target_arch = "wasm32")]
 fn browser_online() -> bool {
     globals::browser_navigator()
@@ -551,20 +524,10 @@ fn browser_online() -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn browser_online() -> bool {
-    false
-}
-
 #[cfg(target_arch = "wasm32")]
 fn browser_service_worker_controlled() -> bool {
     globals::browser_service_worker_container()
         .is_some_and(|container| container.controller().is_some())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn browser_service_worker_controlled() -> bool {
-    false
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -572,19 +535,9 @@ fn service_worker_update_ready() -> bool {
     SERVICE_WORKER_UPDATE_READY.with(|cell| cell.get())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn service_worker_update_ready() -> bool {
-    false
-}
-
 #[cfg(target_arch = "wasm32")]
 fn service_worker_active_cache() -> Option<String> {
     SERVICE_WORKER_ACTIVE_CACHE.with(|cell| cell.borrow().clone())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn service_worker_active_cache() -> Option<String> {
-    None
 }
 
 // ---------------------------------------------------------------------------
@@ -633,11 +586,6 @@ pub fn inject_manifest_link() -> bool {
     head.append_child(&link).is_ok()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub fn inject_manifest_link() -> bool {
-    false
-}
-
 // ---------------------------------------------------------------------------
 // Install prompt
 // ---------------------------------------------------------------------------
@@ -680,11 +628,6 @@ pub fn listen_for_install_prompt() -> bool {
     }
 
     success
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub fn listen_for_install_prompt() -> bool {
-    false
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -738,11 +681,6 @@ pub fn listen_for_service_worker_messages() -> bool {
     success
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub fn listen_for_service_worker_messages() -> bool {
-    false
-}
-
 /// Fire the deferred install prompt.
 ///
 /// Returns `Ok(true)` if the user accepted, `Ok(false)` if dismissed.
@@ -781,22 +719,11 @@ pub async fn trigger_install_prompt() -> Result<bool, String> {
     Ok(outcome == "accepted")
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub async fn trigger_install_prompt() -> Result<bool, String> {
-    Err("Install prompt is only available in the browser runtime.".to_string())
-}
-
 /// Check whether a deferred install prompt is currently stored.
 #[cfg(target_arch = "wasm32")]
 #[must_use]
 pub fn is_install_prompt_available() -> bool {
     DEFERRED_INSTALL_PROMPT.with(|cell| cell.borrow().is_some())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[must_use]
-pub fn is_install_prompt_available() -> bool {
-    false
 }
 
 // ---------------------------------------------------------------------------
@@ -852,11 +779,6 @@ pub async fn initialize_pwa() -> PwaEnvironmentStatus {
     status
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub async fn initialize_pwa() -> PwaEnvironmentStatus {
-    preview_pwa_environment()
-}
-
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_pwa_environment_status() -> Result<PwaEnvironmentStatus, String> {
     let secure_context = globals::browser_is_secure_context();
@@ -890,11 +812,6 @@ pub async fn fetch_pwa_environment_status() -> Result<PwaEnvironmentStatus, Stri
     Ok(status)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub async fn fetch_pwa_environment_status() -> Result<PwaEnvironmentStatus, String> {
-    Ok(preview_pwa_environment())
-}
-
 #[cfg(target_arch = "wasm32")]
 pub async fn register_service_worker(
     script_url: &str,
@@ -911,13 +828,6 @@ pub async fn register_service_worker(
         registration.dyn_into().map_err(super::js_error_message)?;
 
     Ok(service_worker_registration_status(&registration))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub async fn register_service_worker(
-    _script_url: &str,
-) -> Result<ServiceWorkerRegistrationStatus, String> {
-    Err("service worker registration is only available in the browser runtime".to_string())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -939,12 +849,6 @@ pub async fn fetch_service_worker_registration()
     let registration: web_sys::ServiceWorkerRegistration =
         registration.dyn_into().map_err(super::js_error_message)?;
     Ok(Some(service_worker_registration_status(&registration)))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub async fn fetch_service_worker_registration()
--> Result<Option<ServiceWorkerRegistrationStatus>, String> {
-    Ok(None)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -981,11 +885,6 @@ pub async fn activate_waiting_service_worker() -> Result<bool, String> {
         .map_err(super::js_error_message)?;
 
     Ok(true)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub async fn activate_waiting_service_worker() -> Result<bool, String> {
-    Ok(false)
 }
 
 #[cfg(target_arch = "wasm32")]

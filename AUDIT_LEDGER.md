@@ -8,7 +8,7 @@ Green topics go directly to a worker. For Yellow topics, scope each turn to one 
 
 ## Wave 1 · Subtract first
 
-- [ ] #4 Dead code, zombie exports and orphan artifacts — Green · A complete, B–D pending
+- [ ] #4 Dead code, zombie exports and orphan artifacts — Green · A–D verified locally, merge pending
 - [ ] #13 Bundle, dependency and supply-chain bloat — Green
 
 ## Wave 2 · Trust and architectural boundaries
@@ -35,7 +35,7 @@ Green topics go directly to a worker. For Yellow topics, scope each turn to one 
 
 ## #4 · Phase A — Discovery manifest
 
-**Report checkpoint.** Discovery only. No source, manifests, tests, gates or CI configuration changed. Line numbers refer to the baseline above. Findings distinguish proven dead paths from possible external APIs and test-only use.
+**Phase A snapshot.** Discovery only. No source, manifests, tests, gates or CI configuration changed. Line numbers refer to the baseline above. Findings distinguish proven dead paths from possible external APIs and test-only use.
 
 ### Scope and evidence
 
@@ -122,6 +122,28 @@ A missing local caller cannot establish downstream disuse. No public deletion or
 ### Exclusions and checkpoint
 
 - Keep macro-registered handlers, Wasm startup, Leptos callbacks, Tauri conventions, Serde fields and build roots. Preserve the ADR-0013 compatibility facade at `crates/sp42-core/src/lib.rs:33–39` and intentional UI re-exports. No confirmed fully rolled-out feature flag, commented-out executable block or orphan ORM entity surfaced. Test fixtures, generated files and the documented historical `attic/` are outside the deletion list.
-- **Verification completed.** Read-only module traversal, conditional compilation checks, exact-name searches, route and asset tracing, and source review. The existing `./scripts/check-design-system.sh` passed in about 0.23 s. It enforces selector naming at lines 162–176 and does not check selector use.
-- **Limits.** Aethyme broker and Explore were unavailable. Used a dedicated local branch in a fresh clone. Cargo and Rust were unavailable. No compilation, test execution or runtime DOM coverage was performed. Static caller results are bounded to this checkout.
-- **Next checkpoint is #4 B.** Propose a fast tracked-file check for unlinked Rust modules, contradictory target guards and private CSS classes without producers. Test failing examples against live counterparts, including the host main, mixed focus selectors and macro registrations. Time the check separately from full Rust/Clippy and Wasm CI. No gate was added or timed for these new checks. Remediation and Phase D remain pending. Do not start #13 yet.
+- **Phase A checks.** Read-only module traversal, conditional compilation checks, exact-name searches, route and asset tracing, and source review. The existing `./scripts/check-design-system.sh` passed in about 0.23 s. It enforces selector naming at lines 162–176 and does not check selector use.
+- **Phase A limits.** Aethyme broker and Explore were unavailable. Used a dedicated local branch in a fresh clone. Cargo and Rust were unavailable. No compilation, test execution or runtime DOM coverage was performed. Static caller results are bounded to this checkout.
+
+### #4 B · Regression checks
+
+The CI workflow runs each script with `--self-test` and again against the checkout. The table shows observed counts using the same scripts against the original tree and the cleaned tree. The entire local CI step took 1.08 s, including self-tests. Cargo and Clippy remain separate. Counts measure distinct rules and may overlap.
+
+| Command under `scripts/` | Before | After | Detection boundary |
+|---|---:|---:|---|
+| `python3 check-rust-modules.py` | 70 | 0 | Conventional Cargo roots, literal file modules, simple path and include forms, direct wasm32 target predicates. No macro expansion. |
+| `python3 check-unused-bindings.py` | 71 | 0 | Simple discards, unused type probes and selected lint waivers in rustfmt output. Excludes fallible calls, trait parameters and by-value tuples. |
+| `python3 check-unused-css.py` | 23 | 0 | Exact class literals in the browser sources. Keep variant names whole in class builders. A matching string alone cannot establish runtime use. |
+
+### #4 C · Changes and exclusions
+
+- Removed 69 impossible branches and the orphan panel. Its test covered the panel's private summarizer. Live feed classification tests remain. Kept the host entry, Wasm startup and all reviewed public exports.
+- Removed the private warm-up, unused diff arguments, stale waivers and discarded values. Kept constructor signature checks in Wasm tests and checked the reported volatile storage type. Replaced an unused lookup at `crates/sp42-assessment/src/ga_appendix.rs:1900` with an assertion that the scan outage fixture omits the dead-link heading.
+- Pruned 23 private classes, retaining 269. A local headless Chromium fixture compared computed styles before and after at 390 px and 1440 px in both themes. All 1,076 comparisons matched. Score hover and keyboard focus for inputs, selects and checkboxes passed. This covers CSS fixtures, not a full authenticated browser session.
+- Retained test-only and externally visible APIs where callers outside this checkout cannot be ruled out. The fixture feature in the retired domain facade is a dependency question for #13.
+
+### #4 D · Verification and review
+
+- Rust 1.96.0 with wasm32 installed after discovery. `cargo ci-build` passed. `cargo ci-test` passed 1,239 tests including both operator integration tests, with the credentialed live inference smoke test ignored by the repository. Local test servers required permission to bind loopback sockets. The Node wasm-bindgen runner passed all 89 sp42-app library tests under the CI profile.
+- `cargo ci-clippy`, Rustfmt, design-system, forbidden-pattern, layering, architecture map, documentation consistency, internal links and whitespace checks passed. Replayed all three new gates against the pre-change worktree and against the cleaned tree. Review found no public signature, route, serialization, callback ordering or fallible-call changes. A second review caught a module-path false positive, now covered by a parent-relative fixture.
+- The separate supply-chain check reproduced 26 vulnerabilities on the unchanged lockfile. Audit #13 must clear these before merge. No dependency exceptions were added. Local verification does not substitute for review or green merge checks.

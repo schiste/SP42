@@ -425,17 +425,10 @@ pub fn preview_runtime_environment() -> Vec<String> {
 
 #[must_use]
 pub fn runtime_environment_status() -> RuntimeEnvironmentStatus {
-    let _http_client = BrowserHttpClient;
     let clock = BrowserClock;
     let mut rng = BrowserRng::default();
-    let _local_storage = LocalStorageBrowserStorage;
-    let volatile_storage = VolatileBrowserStorage::default();
     let entropy_preview = sp42_core::generate_oauth_state(&mut rng);
     let local_storage_available = browser_local_storage().ok().flatten().is_some();
-    let _event_source_constructor: fn(&Url) -> Result<BrowserEventSource, EventSourceError> =
-        BrowserEventSource::connect;
-    let _websocket_constructor: fn(&Url) -> Result<BrowserWebSocket, WebSocketError> =
-        BrowserWebSocket::connect;
 
     RuntimeEnvironmentStatus {
         http_client: "browser-fetch",
@@ -448,11 +441,7 @@ pub fn runtime_environment_status() -> RuntimeEnvironmentStatus {
         } else {
             "unavailable"
         },
-        volatile_storage: if Arc::strong_count(&volatile_storage.values) >= 1 {
-            "memory"
-        } else {
-            "unknown"
-        },
+        volatile_storage: "memory",
     }
 }
 
@@ -619,6 +608,12 @@ mod tests {
         preview_runtime_environment, runtime_environment_status,
     };
 
+    // Check adapter signatures without opening network connections.
+    const _: fn(&url::Url) -> Result<super::BrowserEventSource, sp42_types::EventSourceError> =
+        super::BrowserEventSource::connect;
+    const _: fn(&url::Url) -> Result<super::BrowserWebSocket, sp42_types::WebSocketError> =
+        super::BrowserWebSocket::connect;
+
     #[wasm_bindgen_test]
     fn clock_returns_non_negative_timestamp() {
         let clock = BrowserClock;
@@ -671,6 +666,7 @@ mod tests {
 
         assert_eq!(status.http_client, "browser-fetch");
         assert_eq!(status.event_source, "native-browser-sse");
+        assert_eq!(status.volatile_storage, "memory");
         assert_eq!(status.websocket, "native-browser-websocket");
         assert!(!status.rng_state_preview.is_empty());
     }

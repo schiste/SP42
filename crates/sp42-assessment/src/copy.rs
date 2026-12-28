@@ -159,11 +159,7 @@ pub fn book_scan_pages(scanned: u32, cited: &str) -> String {
 #[must_use]
 pub fn neutralize_tool_wording(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for (i, word) in text
-        .split_inclusive(|c: char| !c.is_ascii_alphabetic())
-        .enumerate()
-    {
-        let _ = i;
+    for word in text.split_inclusive(|c: char| !c.is_ascii_alphabetic()) {
         let (core, sep) = match word.char_indices().next_back() {
             Some((idx, c)) if !c.is_ascii_alphabetic() => (&word[..idx], &word[idx..]),
             _ => (word, ""),

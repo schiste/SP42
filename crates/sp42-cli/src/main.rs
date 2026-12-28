@@ -788,7 +788,6 @@ fn load_ranked_queue(
     build_dev_queue(config, payload).map_err(|error| error.to_string())
 }
 
-#[allow(clippy::too_many_lines)] // flat arg-parser; refactor tracked in SP42#80
 fn dev_context_options(options: &ContextPreviewOptions) -> DevContextOptions {
     DevContextOptions {
         talk_page_wikitext: options.talk_page.clone(),

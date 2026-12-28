@@ -531,7 +531,6 @@ mod tests {
         // "localhost" resolves (via the system resolver inside the guard) to a
         // loopback address, which the guard drops — so reqwest never connects to
         // the server and the fetch fails.
-        let _ = server;
         let result = client
             .execute(get(&format!("http://localhost:{}/", server.port())))
             .await;

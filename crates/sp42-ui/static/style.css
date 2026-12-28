@@ -257,12 +257,6 @@ body {
   border-block-start: 1px solid var(--border-light);
 }
 
-.sp42-action-buttons {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-}
-
 .sp42-navigation-pane {
   grid-area: queue;
   display: grid;
@@ -322,59 +316,6 @@ body {
 
 .sp42-navigation-item.sp42-nav-item-subdued {
   opacity: 0.5;
-}
-
-.sp42-navigation-item-top {
-  display: flex;
-  align-items: baseline;
-  gap: 7px;
-}
-
-.sp42-navigation-score {
-  font-weight: 700;
-  font-size: 14px;
-  flex-shrink: 0;
-}
-
-.sp42-navigation-title {
-  font-size: 12px;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  line-height: 1.3;
-}
-
-.sp42-navigation-item-meta {
-  display: flex;
-  gap: 7px;
-  font-size: 10px;
-  color: var(--muted);
-}
-
-.sp42-navigation-group-count {
-  padding: 1px 5px;
-  border-radius: var(--radius-sm);
-  background: var(--accent-bg);
-  color: var(--accent);
-  font-weight: 700;
-  font-size: 9px;
-}
-
-.sp42-context-sidebar {
-  overflow-y: auto;
-  min-height: 0;
-  padding: 10px;
-  display: grid;
-  gap: 17px;
-  align-content: start;
-  border-inline-start: 1px solid var(--border-light);
-}
-
-.sp42-context-sidebar-empty {
-  padding: 10px;
-  color: var(--muted);
-  border-inline-start: 1px solid var(--border-light);
 }
 
 .sp42-diff-viewer {
@@ -557,35 +498,6 @@ body {
   box-shadow: var(--ring);
 }
 
-/* ─── Filters ─── */
-.sp42-filter-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  cursor: pointer;
-}
-
-.sp42-filter-checkbox {
-  accent-color: var(--link);
-  width: 14px;
-  height: 14px;
-  cursor: pointer;
-}
-
-.sp42-filter-select {
-  background: var(--input);
-  color: var(--text);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  padding: 2px 4px;
-  font: inherit;
-  font-size: 12px;
-}
-
-.sp42-filter-separator {
-  color: var(--separator-color);
-}
-
 /* ─── Section header ─── */
 .sp42-section-label {
   font-size: 11px;
@@ -644,8 +556,6 @@ body {
   font: inherit;
 }
 
-.sp42-context-score-button:hover .sp42-context-score,
-.sp42-context-score-button:focus-visible .sp42-context-score,
 .sp42-context-score-button:hover .sp42-score,
 .sp42-context-score-button:focus-visible .sp42-score {
   text-decoration: underline;
@@ -655,35 +565,6 @@ body {
   outline: none;
   box-shadow: var(--ring);
   border-radius: var(--radius-sm);
-}
-
-.sp42-context-score {
-  font-weight: 700;
-  font-size: 14px;
-}
-
-.sp42-context-separator {
-  color: var(--separator-color);
-}
-
-.sp42-context-user {
-  font-weight: 600;
-  color: var(--text);
-}
-
-.sp42-context-signals {
-  font-size: 11px;
-  color: var(--muted);
-}
-
-.sp42-context-link {
-  color: var(--link);
-  font-size: 11px;
-  text-decoration: none;
-}
-
-.sp42-context-link:hover {
-  text-decoration: underline;
 }
 
 .sp42-score-details-panel {
@@ -745,19 +626,6 @@ body {
   font-size: 11px;
   line-height: 1.45;
   color: var(--muted);
-}
-
-/* ─── Score display ─── */
-.sp42-score-display {
-  font-size: 44px;
-  font-weight: 700;
-  line-height: 1;
-}
-
-.sp42-score-label {
-  font-size: 13px;
-  color: var(--muted);
-  margin-top: 4px;
 }
 
 /* ─── Diff ─── */
@@ -2439,30 +2307,6 @@ body {
   background: color-mix(in srgb, var(--danger) 38%, transparent);
 }
 
-/* ─── Inspector Feed ─── */
-.sp42-inspector-feed {
-  display: grid;
-  gap: 7px;
-}
-
-.sp42-inspector-entry {
-  display: grid;
-  gap: 4px;
-  padding: 10px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border);
-  background: var(--panel-deep);
-}
-
-.sp42-inspector-entry-text {
-  font-family: var(--mono);
-  font-size: 0.94rem;
-  line-height: 1.5;
-  white-space: pre-wrap;
-  word-break: break-word;
-  color: var(--text);
-}
-
 /* ─── Utilities ─── */
 .sp42-text-muted {
   color: var(--muted);
@@ -2489,10 +2333,6 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.sp42-grid-center {
-  display: grid;
-  place-items: center;
 }
 
 /* ─── Context Menu ─── */
@@ -2583,11 +2423,9 @@ body {
 }
 
 /* ─── Responsive ─── */
-.sp42-filter-select:focus-visible,
 .sp42-input:focus-visible,
 .sp42-select:focus-visible,
-.sp42-checkbox:focus-visible,
-.sp42-filter-checkbox:focus-visible {
+.sp42-checkbox:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }

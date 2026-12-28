@@ -33,10 +33,7 @@ pub struct TagAction {
     pub text: String,
 }
 
-/// Reserved for future inline diff editing affordances.
-// https://github.com/schiste/SP42/issues/181 — reachable only from the wasm32
-// test build, which the host build cannot see.
-#[allow(dead_code)]
+/// Inline edit submitted from the diff viewer.
 #[derive(Debug, Clone)]
 pub struct EditAction {
     pub original_text: String,
@@ -148,7 +145,6 @@ pub fn DiffViewer(
     let (menu_pos, set_menu_pos) = signal(None::<(i32, i32, String)>);
     let (editing_line, set_editing_line) = signal(None::<(usize, String)>);
     let rendered_hunks = create_rendered_hunk_preview_controller();
-    let _ = (&on_edit, &editing_line, &set_editing_line);
 
     let Some(diff) = diff else {
         return DiffState(DiffStateProps::new(
@@ -250,7 +246,6 @@ pub fn DiffViewer(
                         if show_full.get() {
                             render_side_by_side_rows(
                                 build_side_by_side_rows(&seg_data, diff_mode),
-                                diff_mode,
                                 has_menu,
                                 set_menu_pos,
                             )
@@ -275,7 +270,6 @@ pub fn DiffViewer(
                         } else {
                             render_side_by_side_rows(
                                 build_side_by_side_rows(&seg_data, diff_mode),
-                                diff_mode,
                                 has_menu,
                                 set_menu_pos,
                             )
@@ -552,7 +546,7 @@ fn render_hunk_side_by_side(
                 rendered_context.clone(),
                 rendered_hunks,
             )}
-            {render_side_by_side_rows(rows, diff_mode, has_menu, set_menu_pos)}
+            {render_side_by_side_rows(rows, has_menu, set_menu_pos)}
         }
         .into_any()
     })))
@@ -880,7 +874,6 @@ fn build_side_by_side_rows(segments: &[SegmentData], diff_mode: DiffMode) -> Vec
 
 fn render_side_by_side_rows(
     rows: Vec<SideBySideRow>,
-    diff_mode: DiffMode,
     has_menu: bool,
     set_menu_pos: WriteSignal<Option<(i32, i32, String)>>,
 ) -> leptos::tachys::view::any_view::AnyView {
@@ -889,8 +882,7 @@ fn render_side_by_side_rows(
             {DiffSplitHeader(DiffSplitHeaderProps::new("Before", "After"))}
             {rows
                 .into_iter()
-                .enumerate()
-                .map(|(index, row)| render_side_by_side_row(&row, index + 1, diff_mode, has_menu, set_menu_pos))
+                .map(|row| render_side_by_side_row(&row, has_menu, set_menu_pos))
                 .collect_view()}
         }
         .into_any()
@@ -900,8 +892,6 @@ fn render_side_by_side_rows(
 
 fn render_side_by_side_row(
     row: &SideBySideRow,
-    fallback_line_num: usize,
-    diff_mode: DiffMode,
     has_menu: bool,
     set_menu_pos: WriteSignal<Option<(i32, i32, String)>>,
 ) -> leptos::tachys::view::any_view::AnyView {
@@ -911,16 +901,12 @@ fn render_side_by_side_row(
         view! {
             {render_side_by_side_cell(
                 row.left.as_ref(),
-                fallback_line_num,
-                diff_mode,
                 has_menu,
                 set_menu_pos,
                 false,
             )}
             {render_side_by_side_cell(
                 row.right.as_ref(),
-                fallback_line_num,
-                diff_mode,
                 has_menu,
                 set_menu_pos,
                 true,
@@ -933,8 +919,6 @@ fn render_side_by_side_row(
 
 fn render_side_by_side_cell(
     cell: Option<&SideBySideCell>,
-    _fallback_line_num: usize,
-    _diff_mode: DiffMode,
     has_menu: bool,
     set_menu_pos: WriteSignal<Option<(i32, i32, String)>>,
     allow_insert_menu: bool,
@@ -1152,11 +1136,6 @@ fn apply_rendered_highlights(
     phrases: &[RenderedHighlightPhrase],
     highlight_class: &str,
 ) {
-    // https://github.com/schiste/SP42/issues/181 — imported for the wasm32
-    // test build only.
-    #[allow(unused_imports)]
-    use wasm_bindgen::JsCast;
-
     if phrases.is_empty() {
         return;
     }

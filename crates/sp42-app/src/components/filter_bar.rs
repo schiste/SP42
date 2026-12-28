@@ -342,11 +342,6 @@ fn event_target_value(ev: &leptos::ev::Event) -> String {
         .unwrap_or_default()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn event_target_value(_ev: &leptos::ev::Event) -> String {
-    String::new()
-}
-
 #[cfg(target_arch = "wasm32")]
 fn event_target_checked(ev: &leptos::ev::Event) -> bool {
     use wasm_bindgen::JsCast;
@@ -356,11 +351,6 @@ fn event_target_checked(ev: &leptos::ev::Event) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn event_target_checked(_ev: &leptos::ev::Event) -> bool {
-    false
-}
-
 #[cfg(target_arch = "wasm32")]
 fn event_target_input_value(ev: &leptos::ev::Event) -> String {
     use wasm_bindgen::JsCast;
@@ -368,11 +358,6 @@ fn event_target_input_value(ev: &leptos::ev::Event) -> String {
         .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
         .map(|el| el.value())
         .unwrap_or_default()
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn event_target_input_value(_ev: &leptos::ev::Event) -> String {
-    String::new()
 }
 
 #[cfg(test)]

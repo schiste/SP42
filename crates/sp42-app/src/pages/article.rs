@@ -338,8 +338,3 @@ fn input_value(ev: &leptos::ev::Event) -> String {
         .map(|element| element.value())
         .unwrap_or_default()
 }
-
-#[cfg(not(target_arch = "wasm32"))]
-fn input_value(_ev: &leptos::ev::Event) -> String {
-    String::new()
-}

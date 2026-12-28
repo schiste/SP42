@@ -16,11 +16,3 @@ pub async fn fetch_article_inventory(
 
     serde_json::from_slice(&bytes).map_err(|error| format!("parse article inventory: {error}"))
 }
-
-#[cfg(not(target_arch = "wasm32"))]
-pub async fn fetch_article_inventory(
-    _wiki_id: &str,
-    _title: &str,
-) -> Result<ArticleInventory, String> {
-    Err("Article inventory fetch is only available in the browser runtime.".to_string())
-}

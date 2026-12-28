@@ -1374,11 +1374,6 @@ fn input_value(ev: &leptos::ev::Event) -> String {
         .unwrap_or_default()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn input_value(_ev: &leptos::ev::Event) -> String {
-    String::new()
-}
-
 /// Reads a textarea element's current DOM value by id on demand (e.g. a Save
 /// click), rather than tracking every keystroke through a signal — mirrors
 /// the patrol rail's `DiffEditPanel` save handler (`diff_viewer.rs`).
@@ -1394,11 +1389,6 @@ fn textarea_value(id: &str) -> String {
         .unwrap_or_default()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn textarea_value(_id: &str) -> String {
-    String::new()
-}
-
 /// Reads a select element's current DOM value by id on demand, same rationale as
 /// `textarea_value`. `None` when the element isn't found (not yet mounted).
 #[cfg(target_arch = "wasm32")]
@@ -1410,11 +1400,6 @@ fn select_value(id: &str) -> Option<String> {
         .and_then(|document| document.get_element_by_id(id))
         .and_then(|element| element.dyn_into::<web_sys::HtmlSelectElement>().ok())
         .map(|select| select.value())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn select_value(_id: &str) -> Option<String> {
-    None
 }
 
 #[cfg(test)]

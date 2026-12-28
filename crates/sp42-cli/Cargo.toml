@@ -9,7 +9,6 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-async-trait.workspace = true
 clap.workspace = true
 futures.workspace = true
 reqwest.workspace = true
@@ -22,9 +21,5 @@ sp42-fetch = { path = "../sp42-fetch" }
 sp42-inference = { path = "../sp42-inference" }
 sp42-citation = { path = "../sp42-citation" }
 sp42-patrol = { path = "../sp42-patrol" }
-sp42-reporting = { path = "../sp42-reporting" }
 sp42-types = { path = "../sp42-types" }
 tokio = { workspace = true, features = ["time"] }
-
-[dev-dependencies]
-url.workspace = true

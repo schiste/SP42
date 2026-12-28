@@ -34,7 +34,7 @@ flowchart LR
   G_shell -->|1 dep| G_assessment
   G_shell -->|5 deps| G_hybrid
   G_shell -->|5 deps| G_patrolling
-  G_shell -->|29 deps| G_platform
+  G_shell -->|26 deps| G_platform
   G_shell -->|3 deps| G_references
   classDef shell fill:#fef3c7,stroke:#b45309,color:#111
   classDef domain fill:#dcfce7,stroke:#15803d,color:#111
@@ -97,19 +97,16 @@ flowchart TB
   sp42_cli --> sp42_fetch
   sp42_cli --> sp42_inference
   sp42_cli --> sp42_patrol
-  sp42_cli --> sp42_reporting
   sp42_coordination --> sp42_platform
   sp42_core --> sp42_citation
   sp42_core --> sp42_patrol
   sp42_desktop --> sp42_core
   sp42_desktop --> sp42_devtools
   sp42_desktop --> sp42_patrol
-  sp42_desktop --> sp42_reporting
   sp42_devtools --> sp42_coordination
   sp42_devtools --> sp42_core
   sp42_devtools --> sp42_live
   sp42_devtools --> sp42_patrol
-  sp42_devtools --> sp42_reporting
   sp42_devtools --> sp42_wiki
   sp42_live --> sp42_platform
   sp42_mcp --> sp42_citation

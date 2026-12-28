@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-fn list_tools() -> Value {
+fn list_tools(protocol: &'static str) -> Value {
     let mut child = Command::new(env!("CARGO_BIN_EXE_sp42-mcp"))
         .env_clear()
         .env("SP42_INFERENCE_URL", "http://127.0.0.1:1/v1")
@@ -34,14 +34,14 @@ fn list_tools() -> Value {
         let initialize = json!({
             "jsonrpc": "2.0", "id": 1, "method": "initialize",
             "params": {
-                "protocolVersion": "2025-11-25",
+                "protocolVersion": protocol,
                 "capabilities": {},
                 "clientInfo": {"name": "contract-check", "version": "1"}
             }
         });
         writeln!(stdin, "{initialize}").expect("initialize");
         let info = reply(1);
-        assert_eq!(info["protocolVersion"], "2025-11-25");
+        assert_eq!(info["protocolVersion"], protocol);
         assert_eq!(
             info["serverInfo"],
             json!({"name": "sp42-citation", "version": "0.1.0"})
@@ -87,7 +87,14 @@ fn remove_descriptions(value: &mut Value) {
 
 #[test]
 fn tool_schemas_match_the_stdio_contract() {
-    let result = list_tools();
+    let result = list_tools("2025-11-25");
+    for version in ["2024-11-05", "2025-03-26", "2025-06-18"] {
+        assert_eq!(
+            list_tools(version),
+            result,
+            "tools/list changed for {version}"
+        );
+    }
     let tools = result["tools"].as_array().expect("tools/list result");
     assert_eq!(tools.len(), 4);
 

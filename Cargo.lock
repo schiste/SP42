@@ -3696,7 +3696,6 @@ dependencies = [
  "sp42-live",
  "sp42-platform",
  "sp42-reporting",
- "sp42-types",
  "sp42-wiki",
 ]
 

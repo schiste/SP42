@@ -29,7 +29,7 @@ flowchart LR
   G_assessment -->|1 dep| G_references
   G_hybrid -->|1 dep| G_patrolling
   G_hybrid -->|1 dep| G_references
-  G_patrolling -->|5 deps| G_platform
+  G_patrolling -->|4 deps| G_platform
   G_references -->|3 deps| G_platform
   G_shell -->|1 dep| G_assessment
   G_shell -->|5 deps| G_hybrid

@@ -129,17 +129,6 @@ pub fn start_eventstream(
     })
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub struct EventStreamHandle;
-
-#[cfg(not(target_arch = "wasm32"))]
-pub fn start_eventstream(
-    _wiki_id: &str,
-    _on_event: impl Fn(StreamEvent) + 'static,
-) -> Result<EventStreamHandle, String> {
-    Ok(EventStreamHandle)
-}
-
 #[cfg(test)]
 mod tests {
     use super::parse_stream_event;

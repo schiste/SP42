@@ -131,19 +131,9 @@ pub(crate) async fn get_bytes(url: &str, context: &str) -> Result<Vec<u8>, Strin
     request_bytes(Request::get(url), context).await
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) async fn get_bytes(_url: &str, context: &str) -> Result<Vec<u8>, String> {
-    Err(format!("{context}: browser-only helper"))
-}
-
 #[cfg(target_arch = "wasm32")]
 pub(crate) async fn delete_bytes(url: &str, context: &str) -> Result<Vec<u8>, String> {
     request_bytes_with_csrf(Request::delete(url), context).await
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) async fn delete_bytes(_url: &str, context: &str) -> Result<Vec<u8>, String> {
-    Err(format!("{context}: browser-only helper"))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -167,15 +157,6 @@ pub(crate) async fn post_json_bytes(
         .map_err(|error| format!("{context}: {}", error))?;
 
     finish_response(status, bytes, context)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) async fn post_json_bytes(
-    _url: &str,
-    _body: String,
-    context: &str,
-) -> Result<Vec<u8>, String> {
-    Err(format!("{context}: browser-only helper"))
 }
 
 #[cfg(test)]

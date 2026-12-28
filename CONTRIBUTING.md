@@ -36,6 +36,23 @@ constraints.
 
 ## Local Checks
 
+Run the fast source checks from the repository root with Python 3.11 or newer.
+Stage new Rust source files so the tracked-file scans can see them.
+
+```sh
+for check in rust-modules unused-bindings unused-css dependency-usage; do
+  python3 "scripts/check-$check.py" --self-test || exit 1
+  python3 "scripts/check-$check.py" || exit 1
+done
+./scripts/check-wasm-size.sh --self-test
+```
+
+The size self-test uses synthetic chunks. Measure the release bundle with
+`./scripts/build-web-release.sh && ./scripts/check-wasm-size.sh`. The gate adds
+the raw and independently compressed sizes of all Wasm files under the output directory.
+After building, run `python3 scripts/check-dependency-usage.py --browser-tree`
+to check the cached browser graph for native dependencies.
+
 Install the project Git hooks once per clone:
 
 ```sh

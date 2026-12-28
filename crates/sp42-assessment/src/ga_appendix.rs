@@ -1897,11 +1897,13 @@ mod renderer_tests {
             "identifier wrapped inert"
         );
         // The scan outage renders as a tool limitation, not a dead link.
-        let dead_idx = out.find(crate::copy::BUCKET_DEAD_LINKS);
+        assert!(
+            !out.contains(crate::copy::BUCKET_DEAD_LINKS),
+            "scan outages must not render a dead link section"
+        );
         let unreadable_idx = out
             .find(crate::copy::BUCKET_UNREADABLE)
             .expect("unreadable bucket");
-        let _ = (dead_idx, unreadable_idx);
         assert!(
             out[unreadable_idx..].contains("metadata request did not complete"),
             "outage note in the tool-limitation bucket"

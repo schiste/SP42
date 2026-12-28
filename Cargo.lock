@@ -3717,7 +3717,6 @@ dependencies = [
  "base64 0.22.1",
  "futures",
  "proptest",
- "regex",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -3725,8 +3724,6 @@ dependencies = [
  "similar",
  "sp42-types",
  "thiserror 2.0.18",
- "tracing",
- "unicode-normalization",
  "url",
 ]
 
@@ -3735,12 +3732,10 @@ name = "sp42-reporting"
 version = "0.1.0"
 dependencies = [
  "serde",
- "serde_json",
  "sp42-coordination",
  "sp42-live",
  "sp42-platform",
  "sp42-wiki",
- "url",
 ]
 
 [[package]]

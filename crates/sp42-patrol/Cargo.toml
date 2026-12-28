@@ -15,7 +15,6 @@ sp42-coordination = { path = "../sp42-coordination" }
 sp42-live = { path = "../sp42-live" }
 sp42-platform = { path = "../sp42-platform" }
 sp42-reporting = { path = "../sp42-reporting" }
-sp42-types = { path = "../sp42-types" }
 
 [dev-dependencies]
 proptest = "1.9.0"

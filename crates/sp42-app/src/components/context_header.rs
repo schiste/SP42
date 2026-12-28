@@ -37,9 +37,7 @@ pub fn ContextHeader(edit: Option<QueuedEdit>) -> impl IntoView {
     };
 
     let (show_score_details, set_show_score_details) = signal(false);
-    let selected_rev_id = edit.event.rev_id;
     Effect::new(move |_| {
-        let _ = selected_rev_id;
         set_show_score_details.set(false);
     });
 

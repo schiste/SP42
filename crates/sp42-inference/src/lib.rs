@@ -31,7 +31,7 @@ const CAPABILITY_TAG_HEADER: &str = "X-SP42-Capability";
 
 /// Wall-clock bound on a single model call so a hung inference endpoint can't wedge the CLI
 /// (SP42#34). Applied via `tokio::time::timeout` because `genai` pins its own `reqwest`
-/// version, so its client can't be built from this crate's `reqwest`.
+/// version, so its client can't be built from the workspace's `reqwest`.
 const MODEL_CALL_TIMEOUT: Duration = Duration::from_mins(1);
 
 /// Genai-backed model client wrapping the genai `Client` and an endpoint config.

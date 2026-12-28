@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! SP42 migration facade (ADR-0013). All code has been extracted into the
-//! platform layer ([`sp42_platform`]) and the domain crates ([`sp42_citation`],
+//! platform layer (`sp42_platform`) and the domain crates ([`sp42_citation`],
 //! [`sp42_patrol`]); this crate re-exports them so existing `sp42_core::*` paths
 //! keep resolving while dependents are retargeted. It owns no code of its own
 //! and is retired in the relocation slice.

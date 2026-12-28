@@ -28,7 +28,6 @@ flowchart LR
   G_platform["Platform — mechanisms, primitives, contracts<br/>10 crates"]:::platform
   G_assessment -->|1 dep| G_references
   G_hybrid -->|1 dep| G_patrolling
-  G_hybrid -->|2 deps| G_platform
   G_hybrid -->|1 dep| G_references
   G_patrolling -->|5 deps| G_platform
   G_platform -->|1 dep| G_hybrid
@@ -103,7 +102,6 @@ flowchart TB
   sp42_coordination --> sp42_platform
   sp42_core --> sp42_citation
   sp42_core --> sp42_patrol
-  sp42_core --> sp42_platform
   sp42_desktop --> sp42_core
   sp42_desktop --> sp42_devtools
   sp42_desktop --> sp42_patrol

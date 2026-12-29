@@ -31,9 +31,9 @@ use crate::action_routes::{
     save_page_edit,
 };
 use crate::config_for_state_wiki;
-use crate::http_errors::{forbidden_error, unauthorized_error};
+use crate::http_errors::forbidden_error;
 use crate::runtime_adapters::BearerHttpClient;
-use crate::session_runtime::{current_session_snapshot, validate_csrf_header};
+use crate::session_runtime::require_session_csrf;
 use crate::state::AppState;
 
 /// Citoid etiquette: at most one request per second on the live service.
@@ -201,12 +201,7 @@ pub(crate) async fn post_verify_page(
     headers: HeaderMap,
     Json(mut payload): Json<PageVerificationRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let Some(session) = current_session_snapshot(&state, &headers, true).await else {
-        return Err(unauthorized_error(
-            "No authenticated bridge session is active.",
-        ));
-    };
-    validate_csrf_header(&headers, &session)?;
+    let session = require_session_csrf(&state, &headers).await?;
     let config = config_for_state_wiki(&state, &payload.wiki_id)?;
 
     // Accept a pasted wiki URL in `title`, not just a bare page title — the action
@@ -315,12 +310,7 @@ pub(crate) async fn post_citation_reverify(
     headers: HeaderMap,
     Json(mut payload): Json<sp42_core::ReverifyFindingRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let Some(session) = current_session_snapshot(&state, &headers, true).await else {
-        return Err(unauthorized_error(
-            "No authenticated bridge session is active.",
-        ));
-    };
-    validate_csrf_header(&headers, &session)?;
+    let session = require_session_csrf(&state, &headers).await?;
     let config = config_for_state_wiki(&state, &payload.wiki_id)?;
 
     if payload.ref_id.trim().is_empty() {
@@ -478,12 +468,7 @@ pub(crate) async fn post_bare_url_apply(
     headers: HeaderMap,
     Json(payload): Json<BareUrlApplyRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let Some(session) = current_session_snapshot(&state, &headers, true).await else {
-        return Err(unauthorized_error(
-            "No authenticated bridge session is active.",
-        ));
-    };
-    validate_csrf_header(&headers, &session)?;
+    let session = require_session_csrf(&state, &headers).await?;
     let _reservation = state
         .operations
         .reserve_mutation(

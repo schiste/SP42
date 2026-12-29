@@ -67,7 +67,7 @@ pub(crate) fn effective_session_scopes(report: &DevAuthCapabilityReport) -> Vec<
     scopes
 }
 
-pub(crate) fn validate_csrf_header(
+fn validate_csrf_header(
     headers: &HeaderMap,
     session: &SessionSnapshot,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
@@ -85,7 +85,7 @@ pub(crate) fn validate_csrf_header(
     }
 }
 
-/// A storage write must retain the identity whose CSRF token was checked.
+/// Check CSRF before extending the idle lifetime. Return the checked identity.
 /// No lock is held during upstream I/O and a later logout cannot switch bearers.
 pub(crate) async fn require_session_csrf(
     state: &AppState,

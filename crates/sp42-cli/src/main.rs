@@ -2434,7 +2434,7 @@ fn render_session_digest(
             format!(
                 "action_workbench requests={} training_rows={}",
                 report.requests.len(),
-                report.training_csv.lines().count().saturating_sub(1)
+                report.training_jsonl.lines().count()
             )
         },
     );

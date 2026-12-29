@@ -191,10 +191,7 @@ fn push_diff_snapshot(snapshot: &mut DebugSnapshot, diff: &StructuredDiff) {
 fn push_review_workbench_snapshot(snapshot: &mut DebugSnapshot, workbench: &ReviewWorkbench) {
     snapshot.summary_lines.extend([
         format!("workbench_requests={}", workbench.requests.len()),
-        format!(
-            "training_rows={}",
-            workbench.training_csv.lines().skip(1).count()
-        ),
+        format!("training_rows={}", workbench.training_jsonl.lines().count()),
     ]);
     snapshot.decision_traces.push(DecisionTrace {
         level: TraceLevel::Info,

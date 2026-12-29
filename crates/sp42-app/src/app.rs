@@ -10,7 +10,10 @@ use sp42_ui::{
 };
 
 use crate::components::ui_children;
-use crate::pages::LoadState;
+use crate::pages::{
+    LoadState,
+    concurrency::{ReadSlot, ReadTicket},
+};
 use crate::platform::auth::{
     AuthSession, bootstrap_local_session, fetch_auth_session, logout, save_local_credentials,
     try_begin_login,
@@ -31,22 +34,126 @@ enum WorkspaceView {
 enum AuthState {
     Loading,
     Unavailable,
-    Ready(AuthSession),
+    Ready {
+        session: AuthSession,
+        wiki_id: String,
+    },
 }
 
 impl AuthState {
-    fn should_replace(&self, next: &AuthSession) -> bool {
+    fn should_replace(&self, next: &AuthSession, wiki: &str) -> bool {
         match self {
             Self::Loading | Self::Unavailable => true,
             // Refresh login metadata on every unauthenticated probe. For a live
             // workspace keep UI state only while identity and permissions agree.
-            Self::Ready(current) => {
+            Self::Ready {
+                session: current,
+                wiki_id,
+            } => {
                 use std::collections::BTreeSet;
                 !next.authenticated
                     || !current.authenticated
+                    || wiki_id != wiki
+                    || current.csrf_token != next.csrf_token
                     || current.username != next.username
                     || current.scopes.iter().collect::<BTreeSet<_>>()
                         != next.scopes.iter().collect()
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Recheck {
+    Background,
+    Unauthorized,
+    SessionChanged,
+}
+
+#[derive(Clone, Copy)]
+struct SessionGate {
+    state: RwSignal<AuthState>,
+    probes: ReadSlot,
+    diagnostics: ReadSlot,
+    confirmation_required: StoredValue<bool>,
+}
+
+impl SessionGate {
+    fn new() -> Self {
+        Self {
+            state: RwSignal::new(AuthState::Loading),
+            probes: ReadSlot::new(),
+            diagnostics: ReadSlot::new(),
+            confirmation_required: StoredValue::new(false),
+        }
+    }
+
+    fn clear_diagnostics(self) {
+        self.diagnostics.cancel();
+        crate::platform::bootstrap::clear_session_status();
+    }
+
+    fn invalidate(self) {
+        crate::platform::auth::invalidate_session();
+        self.clear_diagnostics();
+    }
+
+    fn begin(self, reason: Recheck) -> ReadTicket {
+        if !matches!(reason, Recheck::Background) {
+            self.invalidate();
+            // The requirement belongs to the gate. A visibility event can
+            // replace the in-flight request but cannot waive confirmation.
+            self.confirmation_required.set_value(true);
+        }
+        if matches!(reason, Recheck::SessionChanged) {
+            self.state.set(AuthState::Loading);
+        }
+        self.probes.begin()
+    }
+
+    fn refresh(self, reason: Recheck) {
+        let probe = self.begin(reason);
+        wasm_bindgen_futures::spawn_local(async move {
+            if let Some(result) = probe.run(fetch_auth_session()).await {
+                self.finish(result, selected_wiki_id());
+            }
+        });
+    }
+
+    fn finish(self, result: Result<AuthSession, String>, wiki_id: String) {
+        match result {
+            Ok(session) => {
+                self.confirmation_required.set_value(false);
+                // Keep drafts and avoid a remount/reprobe loop when an API
+                // rejects a call but the session itself is still valid.
+                if self
+                    .state
+                    .with_untracked(|current| current.should_replace(&session, &wiki_id))
+                {
+                    if !session.authenticated
+                        || self
+                            .state
+                            .with_untracked(|state| matches!(state, AuthState::Ready { .. }))
+                    {
+                        self.clear_diagnostics();
+                    }
+                    self.state.set(AuthState::Ready { session, wiki_id });
+                }
+            }
+            Err(error) => {
+                if self.confirmation_required.get_value()
+                    || self
+                        .state
+                        .with_untracked(|state| matches!(state, AuthState::Loading))
+                    || crate::platform::http::diagnostic_status(&error) == Some(401)
+                {
+                    self.invalidate();
+                    self.state.set(AuthState::Unavailable);
+                } else {
+                    console::warn(
+                        "[SP42] Could not refresh the session. Keeping the last known state.",
+                    );
+                }
             }
         }
     }
@@ -56,45 +163,11 @@ impl AuthState {
 /// mount; render the workspace when authenticated, otherwise the login screen.
 #[component]
 pub fn App() -> impl IntoView {
-    let (auth, set_auth) = signal(AuthState::Loading);
-
-    // Replace the previous probe synchronously, including probes queued before
-    // the executor has polled them. Dropping its HTTP future aborts the fetch.
-    let probes = crate::pages::concurrency::ReadSlot::new();
-    let refresh = Callback::new(move |()| {
-        let probe = probes.begin();
-        wasm_bindgen_futures::spawn_local(async move {
-            let Some(result) = probe.run(fetch_auth_session()).await else {
-                return;
-            };
-            match result {
-                Ok(session) => {
-                    if auth.with_untracked(|current| current.should_replace(&session)) {
-                        set_auth.set(AuthState::Ready(session));
-                    }
-                }
-                // A failed probe re-gates only from the initial spinner; a transient
-                // network blip on a later re-check is ignored rather than logging an
-                // authenticated user out. /auth/session itself returns 200 with
-                // `authenticated:false` for an expired session, handled above.
-                Err(_) => {
-                    if matches!(auth.get_untracked(), AuthState::Loading) {
-                        set_auth.set(AuthState::Unavailable);
-                    } else {
-                        console::warn(
-                            "[SP42] Could not refresh the session. Keeping the last known state.",
-                        );
-                    }
-                }
-            }
-        });
-    });
-    let session_changed = Callback::new(move |()| {
-        // Once the server accepted logout, a failed recheck must not restore
-        // the previous user's workspace.
-        set_auth.set(AuthState::Loading);
-        refresh.run(());
-    });
+    let gate = SessionGate::new();
+    crate::start_diagnostics(gate.diagnostics);
+    on_cleanup(move || gate.invalidate());
+    let refresh = Callback::new(move |()| gate.refresh(Recheck::Background));
+    let session_changed = Callback::new(move |()| gate.refresh(Recheck::SessionChanged));
 
     Effect::new(move |ran: Option<bool>| {
         if ran.is_none() {
@@ -105,24 +178,20 @@ pub fn App() -> impl IntoView {
             // stranding the user in a stale UI until a manual reload. Codex
             // review #90.
             let visibility = register_visibility_recheck(refresh);
-            // Single re-gate authority: any API call that returns 401 re-fetches
-            // the real /auth/session and re-renders the gate, regardless of which
-            // call detected the expired session. Re-fetching (rather than
-            // synthesizing a default) preserves the server's gate metadata, so the
-            // user sees the correct Wikimedia-login / setup state, not a stale
-            // "not configured". The per-layer cookie/session/token timers are now
-            // belt-and-suspenders, not the load-bearing trigger. Codex review #90.
+            // A persisted document retains its mounted owner, but its account
+            // may have changed in another tab while the document was frozen.
+            let restored = register_restore_recheck(session_changed);
             let unauthorized = crate::platform::http::set_unauthorized_handler(move || {
-                refresh.run(());
+                gate.refresh(Recheck::Unauthorized);
             });
-            let handlers = send_wrapper::SendWrapper::new((visibility, unauthorized));
+            let handlers = send_wrapper::SendWrapper::new((visibility, restored, unauthorized));
             on_cleanup(move || drop(handlers));
         }
         true
     });
 
     view! {
-        {move || match auth.get() {
+        {move || match gate.state.get() {
             AuthState::Loading => GateShell(GateShellProps::new(ui_children(|| {
                 view! {
                     {Text(
@@ -144,8 +213,7 @@ pub fn App() -> impl IntoView {
                     )
                     .with_actions(ui_children(move || {
                         Button(ButtonProps::new("Try again").on_click(move |_| {
-                            set_auth.set(AuthState::Loading);
-                            refresh.run(());
+                            session_changed.run(());
                         }))
                         .into_any()
                     })),
@@ -153,14 +221,27 @@ pub fn App() -> impl IntoView {
                 .into_any()
             })))
             .into_any(),
-            AuthState::Ready(session) if session.authenticated => {
+            AuthState::Ready { session, .. } if session.authenticated => {
                 view! { <Workspace session=session refresh=session_changed /> }.into_any()
             }
-            AuthState::Ready(session) => {
+            AuthState::Ready { session, .. } => {
                 view! { <LoginGate session=session refresh=session_changed /> }.into_any()
             }
         }}
     }
+}
+
+fn register_restore_recheck(refresh: Callback<()>) -> Option<EventListener> {
+    let window = crate::platform::globals::browser_window()?;
+    EventListener::new(&window, "pageshow", move |event| {
+        if crate::persisted(&event) {
+            refresh.run(());
+        }
+    })
+    .inspect_err(|_| {
+        console::warn("[SP42] Could not enable session refresh on page restore.");
+    })
+    .ok()
 }
 
 /// Re-run `refresh` whenever the tab becomes visible again, so an idle-expired
@@ -665,7 +746,9 @@ fn set_workspace_hash(view: WorkspaceView) {
 
 #[cfg(test)]
 mod tests {
-    use super::clear_saved_credential;
+    use super::{AuthSession, AuthState, Recheck, SessionGate, clear_saved_credential};
+    use crate::platform::http::{csrf_token_header_value, remember_csrf_token};
+    use leptos::prelude::*;
     use wasm_bindgen_test::wasm_bindgen_test;
 
     #[wasm_bindgen_test]
@@ -676,17 +759,101 @@ mod tests {
             scopes: vec!["read".into(), "edit".into()],
             ..Default::default()
         };
-        let current = super::AuthState::Ready(next.clone());
+        let current = super::AuthState::Ready {
+            session: next.clone(),
+            wiki_id: "enwiki".into(),
+        };
         next.scopes.reverse();
-        assert!(!current.should_replace(&next));
+        assert!(!current.should_replace(&next, "enwiki"));
+        assert!(current.should_replace(&next, "frwiki"));
+        next.csrf_token = Some("rotated".into());
+        assert!(current.should_replace(&next, "enwiki"));
+        next.csrf_token = None;
         next.username = Some("Bob".to_string());
-        assert!(current.should_replace(&next));
+        assert!(current.should_replace(&next, "enwiki"));
         next.username = Some("Alice".to_string());
         next.scopes.pop();
-        assert!(current.should_replace(&next));
+        assert!(current.should_replace(&next, "enwiki"));
         next.authenticated = false;
-        assert!(current.should_replace(&next));
-        assert!(super::AuthState::Ready(next.clone()).should_replace(&next));
+        assert!(current.should_replace(&next, "enwiki"));
+        let anonymous = super::AuthState::Ready {
+            session: next.clone(),
+            wiki_id: "enwiki".into(),
+        };
+        assert!(anonymous.should_replace(&next, "enwiki"));
+    }
+
+    fn authenticated_gate() -> SessionGate {
+        let gate = SessionGate::new();
+        gate.finish(
+            Ok(AuthSession {
+                authenticated: true,
+                username: Some("Alice".into()),
+                csrf_token: Some("old".into()),
+                ..Default::default()
+            }),
+            "enwiki".into(),
+        );
+        remember_csrf_token(Some("old"));
+        gate
+    }
+
+    #[wasm_bindgen_test]
+    fn visibility_failures_preserve_a_session_only_without_an_outstanding_denial() {
+        let owner = Owner::new();
+        let gate = owner.with(authenticated_gate);
+        let diagnostics = gate.diagnostics.begin();
+        gate.begin(Recheck::Background);
+        gate.finish(Err("offline".into()), "enwiki".into());
+        assert!(matches!(
+            gate.state.get_untracked(),
+            AuthState::Ready { .. }
+        ));
+        assert!(diagnostics.is_current());
+        assert_eq!(csrf_token_header_value().as_deref(), Some("old"));
+
+        let required = gate.begin(Recheck::Unauthorized);
+        assert!(csrf_token_header_value().is_none());
+        assert!(!diagnostics.is_current());
+        gate.begin(Recheck::Background);
+        assert!(!required.is_current());
+        gate.finish(Err("offline".into()), "enwiki".into());
+        assert!(matches!(gate.state.get_untracked(), AuthState::Unavailable));
+    }
+
+    #[wasm_bindgen_test]
+    fn direct_session_denial_closes_a_live_workspace_without_another_probe() {
+        let owner = Owner::new();
+        let gate = owner.with(authenticated_gate);
+        let probe = gate.begin(Recheck::Background);
+        gate.finish(Err("fetch auth session: HTTP 401".into()), "enwiki".into());
+        assert!(probe.is_current());
+        assert!(csrf_token_header_value().is_none());
+        assert!(matches!(gate.state.get_untracked(), AuthState::Unavailable));
+    }
+
+    #[wasm_bindgen_test]
+    async fn logout_or_restore_cancels_pending_probes_and_closes_the_old_workspace() {
+        let owner = Owner::new();
+        let gate = owner.with(authenticated_gate);
+        let old = gate.begin(Recheck::Background);
+        let (sender, receiver) = futures::channel::oneshot::channel::<AuthSession>();
+        let pending = old.run(receiver);
+        futures::pin_mut!(pending);
+        assert!(futures::poll!(&mut pending).is_pending());
+        let next = gate.begin(Recheck::SessionChanged);
+        assert!(next.is_current());
+        assert!(matches!(gate.state.get_untracked(), AuthState::Loading));
+        assert!(csrf_token_header_value().is_none());
+        sender
+            .send(AuthSession {
+                authenticated: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(pending.await.is_none());
+        gate.finish(Err("offline".into()), "enwiki".into());
+        assert!(matches!(gate.state.get_untracked(), AuthState::Unavailable));
     }
 
     #[wasm_bindgen_test]

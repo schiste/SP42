@@ -13,6 +13,13 @@ fn advance() {
     GENERATION.set(GENERATION.get().wrapping_add(1));
 }
 
+/// Retire the token and fence all existing probes and writes. The server
+/// may still complete an in-flight write after this workspace has gone away.
+pub(crate) fn invalidate_session() {
+    advance();
+    remember_csrf_token(None);
+}
+
 pub(super) struct Probe(u64);
 
 impl Probe {
@@ -32,7 +39,9 @@ impl Probe {
 
     pub(super) fn publish(self, token: Option<&str>) -> Result<(), String> {
         self.check()?;
-        if csrf_token_header_value().as_deref() != token {
+        // An authoritative anonymous result must fence an outstanding
+        // supplemental read even if the token slot was already empty.
+        if token.is_none() || csrf_token_header_value().as_deref() != token {
             advance();
             remember_csrf_token(token);
         }
@@ -48,7 +57,7 @@ impl Probe {
     }
 }
 
-pub(super) struct SessionChange;
+pub(super) struct SessionChange(u64);
 
 impl SessionChange {
     pub(super) fn begin() -> Result<Self, String> {
@@ -56,11 +65,13 @@ impl SessionChange {
             return Err("Session change already in progress".into());
         }
         advance();
-        Ok(Self)
+        Ok(Self(GENERATION.get()))
     }
 
     pub(super) fn commit(self, token: Option<&str>) {
-        remember_csrf_token(token);
+        if self.0 == GENERATION.get() {
+            remember_csrf_token(token);
+        }
     }
 }
 
@@ -88,6 +99,23 @@ mod tests {
             assert!(probe.publish(Some("stale")).is_err());
         }
         assert_eq!(csrf_token_header_value(), None);
+    }
+
+    #[wasm_bindgen_test]
+    fn retired_workspaces_reject_late_reads_and_token_installation() {
+        invalidate_session();
+        let stale = Probe::start().unwrap();
+        Probe::start().unwrap().publish(None).unwrap();
+        assert!(stale.supplement(Some("old")).is_err());
+        let background = Probe::start().unwrap();
+        let write = SessionChange::begin().unwrap();
+        invalidate_session();
+        write.commit(Some("old"));
+        assert!(background.publish(Some("old")).is_err());
+        assert_eq!(csrf_token_header_value(), None);
+        Probe::start().unwrap().publish(Some("new")).unwrap();
+        assert_eq!(csrf_token_header_value().as_deref(), Some("new"));
+        invalidate_session();
     }
 
     #[wasm_bindgen_test]

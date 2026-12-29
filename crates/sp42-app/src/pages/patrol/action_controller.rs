@@ -40,8 +40,9 @@ pub(super) struct PatrolActionControllerInput {
 }
 
 pub(super) fn create_patrol_action_controller(
-    input: PatrolActionControllerInput,
+    input: &PatrolActionControllerInput,
 ) -> PatrolActionController {
+    let input = *input;
     let (skip_trigger, set_skip_trigger) = signal(false);
     let (action_status, set_action_status) = signal(String::new());
 
@@ -69,7 +70,7 @@ pub(super) fn create_patrol_action_controller(
         })
     });
     let submit_action =
-        Callback::new(move |kind| submit(input, preflight, kind, set_action_status));
+        Callback::new(move |kind| submit(&input, preflight, kind, set_action_status));
     install_skip_effect(
         skip_trigger,
         set_skip_trigger,
@@ -103,7 +104,7 @@ fn selected_preflight(
 }
 
 fn submit(
-    input: PatrolActionControllerInput,
+    input: &PatrolActionControllerInput,
     preflight: Memo<Option<LiveOperatorActionPreflight>>,
     kind: SessionActionKind,
     set_action_status: WriteSignal<String>,
@@ -139,6 +140,7 @@ fn submit(
     let request = build_action_request(wiki_id, &edit, kind, &note, &input.group_rev_ids);
     log_action_request(&request, &edit);
 
+    let input = *input;
     wasm_bindgen_futures::spawn_local(async move {
         let _permit = permit;
         let result = execute_dev_auth_action(&request).await;
@@ -151,7 +153,7 @@ fn submit(
                     format!("{} accepted for rev {}", kind.label(), request.rev_id),
                     &response.warnings,
                 ));
-                remove_accepted_edit(input, &request, &note);
+                remove_accepted_edit(&input, &request, &note);
                 input.reload_after_action.dispatch_local(LoadMode::Refresh);
             }
             Ok(response) => {
@@ -238,7 +240,7 @@ fn log_action_request(request: &SessionActionExecutionRequest, edit: &QueuedEdit
 }
 
 fn remove_accepted_edit(
-    input: PatrolActionControllerInput,
+    input: &PatrolActionControllerInput,
     request: &SessionActionExecutionRequest,
     submitted_note: &str,
 ) {

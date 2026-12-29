@@ -15,7 +15,7 @@ mod view_components;
 
 use action_controller::{PatrolActionControllerInput, create_patrol_action_controller};
 use eventstream_controller::install_patrol_eventstream;
-use keyboard_controller::handle_patrol_keydown;
+use keyboard_controller::PatrolShortcuts;
 use load_controller::{PatrolLoadControllerInput, create_patrol_load_controller};
 use queue_controller::{create_patrol_queue_controller, install_filter_selection_reset};
 use revision_artifacts::{
@@ -26,17 +26,28 @@ use view_components::{
     ActionFooter, AuthRequiredView, BackofficeModal, DiffPane, HelpModal, QueuePane, SessionBar,
 };
 
-#[component]
-pub fn PatrolSurface() -> impl IntoView {
+struct PatrolWorkspace {
+    queue: queue_controller::PatrolQueueController,
+    load: load_controller::PatrolLoadController,
+    actions: action_controller::PatrolActionController,
+    artifacts: revision_artifacts::RevisionArtifactController,
+    submit_diff: Callback<(u64, revision_artifacts::DiffAction), bool>,
+    selected_edit: revision_artifacts::SelectedEdit,
+    selected_rev_id: ReadSignal<Option<u64>>,
+    set_selected_rev_id: WriteSignal<Option<u64>>,
+    review_note: ReadSignal<String>,
+    set_review_note: WriteSignal<String>,
+    namespace_fallback: ReadSignal<bool>,
+    default_namespaces: ReadSignal<Vec<i32>>,
+}
+
+fn create_patrol_workspace() -> PatrolWorkspace {
     let active_wiki_id = selected_wiki_id();
     let (selected_rev_id, set_selected_rev_id) = signal(None::<u64>);
     let (review_note, set_review_note) = signal(String::new());
-    let (show_help, set_show_help) = signal(false);
-    let (show_backoffice, set_show_backoffice) = signal(false);
     let revision_artifacts = create_revision_artifact_controller();
     let queue_controller = create_patrol_queue_controller(selected_rev_id);
     let filters = queue_controller.filters;
-    let set_filters = queue_controller.set_filters;
 
     // The active wiki's resolved default namespaces, so the filter checkboxes show
     // what the server uses for an unfiltered query (configured wikis like enwiki
@@ -74,15 +85,8 @@ pub fn PatrolSurface() -> impl IntoView {
         artifacts: revision_artifacts,
     });
     let view_data = load_controller.view_data;
-    let load_error = load_controller.load_error;
-    let next_continue = load_controller.next_continue;
-    let bootstrap_attempted = load_controller.bootstrap_attempted;
-    let bootstrap_error = load_controller.bootstrap_error;
-    let set_bootstrap_attempted = load_controller.set_bootstrap_attempted;
-    let load_action = load_controller.load_action;
-
     let writes = super::concurrency::MutationSlot::new();
-    let action_controller = create_patrol_action_controller(PatrolActionControllerInput {
+    let action_controller = create_patrol_action_controller(&PatrolActionControllerInput {
         writes,
         artifacts: revision_artifacts,
         view_data,
@@ -95,18 +99,8 @@ pub fn PatrolSurface() -> impl IntoView {
         set_all_edits,
         selected_index,
         set_selected_rev_id,
-        reload_after_action: load_action,
+        reload_after_action: load_controller.load_action,
     });
-    let preflight = action_controller.preflight;
-    let submit_action = action_controller.submit_action;
-    let set_skip_trigger = action_controller.set_skip_trigger;
-    let action_pending = action_controller.action_pending;
-    let action_status = action_controller.action_status;
-    let set_action_status = action_controller.set_action_status;
-
-    let queue_len = Memo::new(move |_| queue_signal.with(Vec::len));
-    let has_selection = Memo::new(move |_| selected_index.get() < queue_len.get());
-
     install_filter_selection_reset(filters, queue_signal, set_selected_rev_id);
 
     let submit_diff = install_revision_artifact_effects(RevisionArtifactEffectsInput {
@@ -114,11 +108,46 @@ pub fn PatrolSurface() -> impl IntoView {
         selected_rev_id,
         selected_edit,
         set_all_edits,
-        set_action_status,
+        set_action_status: action_controller.set_action_status,
         artifacts: revision_artifacts,
     });
 
-    install_patrol_eventstream(active_wiki_id.clone(), all_edits, set_all_edits);
+    install_patrol_eventstream(active_wiki_id, all_edits, set_all_edits);
+    PatrolWorkspace {
+        queue: queue_controller,
+        load: load_controller,
+        actions: action_controller,
+        artifacts: revision_artifacts,
+        submit_diff,
+        selected_edit,
+        selected_rev_id,
+        set_selected_rev_id,
+        review_note,
+        set_review_note,
+        namespace_fallback,
+        default_namespaces,
+    }
+}
+
+#[component]
+pub fn PatrolSurface() -> impl IntoView {
+    let workspace = create_patrol_workspace();
+    let (show_help, set_show_help) = signal(false);
+    let (show_backoffice, set_show_backoffice) = signal(false);
+    let view_data = workspace.load.view_data;
+    let queue_signal = workspace.queue.queue;
+    let selected_index = workspace.queue.selected_index;
+    let queue_len = Memo::new(move |_| queue_signal.with(Vec::len));
+    let has_selection = Memo::new(move |_| selected_index.get() < queue_len.get());
+    let shortcuts = PatrolShortcuts {
+        submit_action: workspace.actions.submit_action,
+        set_skip_trigger: workspace.actions.set_skip_trigger,
+        selected_index,
+        queue: queue_signal,
+        set_selected_rev_id: workspace.set_selected_rev_id,
+        set_show_backoffice,
+        set_show_help,
+    };
 
     // Refreshes replace the view, but only an auth transition should remount the grid.
     let guest = Memo::new(move |_| {
@@ -136,10 +165,10 @@ pub fn PatrolSurface() -> impl IntoView {
                     <AuthRequiredView
                         bridge_mode=bridge_mode
                         has_token=has_token
-                        bootstrap_attempted=bootstrap_attempted
-                        bootstrap_error=bootstrap_error
-                        set_bootstrap_attempted=set_bootstrap_attempted
-                        load_action=load_action
+                        bootstrap_attempted=workspace.load.bootstrap_attempted
+                        bootstrap_error=workspace.load.bootstrap_error
+                        set_bootstrap_attempted=workspace.load.set_bootstrap_attempted
+                        load_action=workspace.load.load_action
                     />
                 }.into_any();
             }
@@ -157,60 +186,49 @@ pub fn PatrolSurface() -> impl IntoView {
 
                     <SessionBar
                         queue_len=queue_len
-                        load_action=load_action
-                        namespace_fallback=namespace_fallback
+                        load_action=workspace.load.load_action
+                        namespace_fallback=workspace.namespace_fallback
                         view_data=view_data
-                        load_error=load_error
-                        action_status=action_status
+                        load_error=workspace.load.load_error
+                        action_status=workspace.actions.action_status
                         set_show_help=set_show_help
                     />
 
                     <FilterBar
-                        filters=filters
-                        set_filters=set_filters
-                        next_continue=next_continue
-                        default_namespaces=default_namespaces
+                        filters=workspace.queue.filters
+                        set_filters=workspace.queue.set_filters
+                        next_continue=workspace.load.next_continue
+                        default_namespaces=workspace.default_namespaces
                     />
 
                     <QueuePane
                         queue=queue_signal
-                        selected_rev_id=selected_rev_id
-                        set_selected_rev_id=set_selected_rev_id
-                        group_rev_ids=group_rev_ids
-                        load_error=load_error
-                        load_action=load_action
+                        selected_rev_id=workspace.selected_rev_id
+                        set_selected_rev_id=workspace.set_selected_rev_id
+                        group_rev_ids=workspace.queue.group_rev_ids
+                        load_error=workspace.load.load_error
+                        load_action=workspace.load.load_action
                     />
 
                     <DiffPane
-                        selected_edit=selected_edit
-                        content=revision_artifacts.content
-                        media=revision_artifacts.media
-                        submit_diff=submit_diff
+                        selected_edit=workspace.selected_edit
+                        content=workspace.artifacts.content
+                        media=workspace.artifacts.media
+                        submit_diff=workspace.submit_diff
                     />
 
                     <ActionFooter
-                        preflight=preflight
+                        preflight=workspace.actions.preflight
                         queue=queue_signal
-                        review_note=review_note
-                        set_review_note=set_review_note
+                        review_note=workspace.review_note
+                        set_review_note=workspace.set_review_note
                         has_selection=has_selection
-                        action_pending=action_pending
-                        submit_action=submit_action
-                        set_skip_trigger=set_skip_trigger
+                        action_pending=workspace.actions.action_pending
+                        submit_action=workspace.actions.submit_action
+                        set_skip_trigger=workspace.actions.set_skip_trigger
                     />
                 }.into_any()))
-                .on_keydown(move |event| {
-                        handle_patrol_keydown(
-                            event,
-                            submit_action,
-                            set_skip_trigger,
-                            selected_index,
-                            queue_signal,
-                            set_selected_rev_id,
-                            set_show_backoffice,
-                            set_show_help,
-                        );
-                })
+                .on_keydown(move |event| shortcuts.handle(&event))
             )
             .into_any()
         }}

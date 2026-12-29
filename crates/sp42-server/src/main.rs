@@ -24,6 +24,7 @@ mod runtime_status;
 mod security_headers;
 mod session_runtime;
 mod shutdown;
+mod socket;
 mod state;
 mod static_assets;
 mod storage_routes;
@@ -34,17 +35,16 @@ mod wikimedia_capabilities;
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::Path;
 use axum::extract::Query;
 use axum::extract::State;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::WebSocketUpgrade;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use futures::{SinkExt, StreamExt};
 use sp42_types::{Clock, HttpClient, HttpMethod, HttpRequest, SystemClock};
 use tokio::net::TcpListener;
 use tokio::sync::RwLock;
@@ -63,7 +63,7 @@ use sp42_core::{
 use sp42_live::LiveOperatorBackendStatus;
 use sp42_wiki::WikiRegistry;
 
-use crate::coordination::{CoordinationEnvelope, CoordinationRegistry};
+use crate::coordination::CoordinationRegistry;
 use crate::deployment::DeploymentConfig;
 use crate::http_errors::{gateway_error, invalid_payload, unauthorized_error};
 use crate::local_env::LocalOAuthConfig;
@@ -460,82 +460,10 @@ async fn coordination_socket(
     let actor = current_session_snapshot(&state, &headers, true)
         .await
         .map(|session| session.username);
-    ws.on_upgrade(move |socket| handle_socket(socket, wiki_id, actor, state))
-}
-
-async fn handle_socket(socket: WebSocket, wiki_id: String, actor: Option<String>, state: AppState) {
-    let client_id = state.next_client_id.fetch_add(1, Ordering::Relaxed);
-    state.coordination.connect_client(&wiki_id).await;
-    let mut subscriber = state.coordination.subscribe(&wiki_id).await;
-    let (mut sender, mut receiver) = socket.split();
-
-    let send_frames = async {
-        loop {
-            let envelope = match subscriber.recv().await {
-                Ok(envelope) => envelope,
-                // A slow client that fell more than the room's buffer behind
-                // dropped `skipped` messages. Resync and keep serving live
-                // updates rather than killing the fan-out task (which would
-                // silently stop delivering to an otherwise-open socket).
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    warn!(
-                        wiki_id = %wiki_id,
-                        client_id,
-                        skipped,
-                        "coordination subscriber lagged; resyncing to live"
-                    );
-                    continue;
-                }
-                // Sender dropped (room evicted): nothing more will arrive.
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            };
-            if envelope.sender_id == client_id {
-                continue;
-            }
-
-            if sender
-                .send(Message::Binary(envelope.payload.into()))
-                .await
-                .is_err()
-            {
-                warn!(wiki_id = %wiki_id, client_id, "coordination socket send failed");
-                break;
-            }
-        }
-    };
-
-    let receive_frames = async {
-        while let Some(message_result) = receiver.next().await {
-            let Ok(message) = message_result else {
-                warn!(wiki_id = %wiki_id, client_id, "coordination socket read failed");
-                break;
-            };
-
-            let payload = match message {
-                Message::Binary(bytes) => bytes.to_vec(),
-                Message::Text(text) => text.as_str().as_bytes().to_vec(),
-                Message::Close(_) => break,
-                Message::Ping(_) | Message::Pong(_) => continue,
-            };
-            state
-                .coordination
-                .publish_as(
-                    &wiki_id,
-                    CoordinationEnvelope {
-                        sender_id: client_id,
-                        payload,
-                    },
-                    actor.as_deref(),
-                )
-                .await;
-        }
-    };
-    // End both halves together, even if the peer stops reading while still sending.
-    tokio::select! {
-        () = send_frames => (),
-        () = receive_frames => (),
-    }
-    state.coordination.disconnect_client(&wiki_id).await;
+    // Axum runs upgraded sockets independently of its HTTP drain. Register
+    // this upgrade before returning the handshake, even if it starts late.
+    let stop = state.shutdown.listen();
+    ws.on_upgrade(move |socket| socket::handle(socket, wiki_id, actor, state, stop))
 }
 
 async fn get_coordination_snapshot(State(state): State<AppState>) -> Json<CoordinationSnapshot> {

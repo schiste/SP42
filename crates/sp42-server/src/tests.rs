@@ -2694,7 +2694,7 @@ async fn bootstrap_rejects_caller_supplied_identity_scope_and_expiry() {
 #[tokio::test]
 async fn coordination_snapshot_route_is_available() {
     let state = test_state();
-    state.coordination.connect_client("frwiki").await;
+    let _client = state.coordination.connect_client("frwiki").await;
     let router = build_router(state);
     let response = router
         .oneshot(
@@ -2906,7 +2906,7 @@ async fn missing_coordination_room_inspection_returns_empty_bootstrap_model() {
 #[tokio::test]
 async fn debug_summary_route_is_available() {
     let state = test_state();
-    state.coordination.connect_client("frwiki").await;
+    let _client = state.coordination.connect_client("frwiki").await;
     let router = build_router(state);
     let response = router
         .oneshot(
@@ -5171,7 +5171,7 @@ async fn review_mutations_ring_the_coordination_room() {
         test_session("Reviewer", "secret-token", now_ms()),
     );
     // A panel is listening on the wiki's room before the agent acts.
-    let mut room = state.coordination.subscribe("frwiki").await;
+    let mut room = state.coordination.connect_client("frwiki").await;
     let router = build_router(state);
     let cookie = format!("{SESSION_COOKIE_NAME}=review-agent");
 

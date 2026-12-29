@@ -206,47 +206,9 @@ fn parse_timestamp_text(value: &str) -> Result<i64, StreamIngestorError> {
         return Ok(normalize_unix_timestamp_ms(value));
     }
 
-    if let Some((seconds, nanos)) = parse_rfc3339_utc(value) {
-        return Ok(seconds
-            .saturating_mul(1_000)
-            .saturating_add(i64::from(nanos / 1_000_000)));
-    }
-
-    Err(StreamIngestorError::InvalidPayload {
+    crate::timestamp::parse_utc_ms(value).ok_or_else(|| StreamIngestorError::InvalidPayload {
         message: format!("unsupported timestamp format: {value}"),
     })
-}
-
-fn parse_rfc3339_utc(value: &str) -> Option<(i64, u32)> {
-    if value.len() < 20 || !value.ends_with('Z') {
-        return None;
-    }
-
-    if !has_rfc3339_utc_layout(value) {
-        return None;
-    }
-
-    let year = value[0..4].parse::<i32>().ok()?;
-    let month = value[5..7].parse::<u32>().ok()?;
-    let day = value[8..10].parse::<u32>().ok()?;
-    let hour = value[11..13].parse::<u32>().ok()?;
-    let minute = value[14..16].parse::<u32>().ok()?;
-    let second = value[17..19].parse::<u32>().ok()?;
-
-    if !is_valid_utc_date(year, month, day) || hour > 23 || minute > 59 || second > 59 {
-        return None;
-    }
-
-    let nanos = parse_fractional_nanos(&value[19..value.len() - 1])?;
-
-    let days = days_from_civil(year, month, day);
-    let seconds = days
-        .saturating_mul(86_400)
-        .saturating_add(i64::from(hour) * 3_600)
-        .saturating_add(i64::from(minute) * 60)
-        .saturating_add(i64::from(second));
-
-    Some((seconds, nanos))
 }
 
 fn is_allowed_change_type(allowed_change_types: &BTreeSet<String>, change_type: &str) -> bool {
@@ -263,81 +225,6 @@ const fn normalize_unix_timestamp_ms(value: i64) -> i64 {
 
 fn compute_byte_delta(new_length: i32, old_length: Option<i32>) -> i32 {
     new_length.saturating_sub(old_length.unwrap_or(0))
-}
-
-fn has_rfc3339_utc_layout(value: &str) -> bool {
-    matches!(value.as_bytes(), [y1, y2, y3, y4, b'-', m1, m2, b'-', d1, d2, b'T', h1, h2, b':', min1, min2, b':', s1, s2, rest @ .., b'Z']
-        if y1.is_ascii_digit()
-            && y2.is_ascii_digit()
-            && y3.is_ascii_digit()
-            && y4.is_ascii_digit()
-            && m1.is_ascii_digit()
-            && m2.is_ascii_digit()
-            && d1.is_ascii_digit()
-            && d2.is_ascii_digit()
-            && h1.is_ascii_digit()
-            && h2.is_ascii_digit()
-            && min1.is_ascii_digit()
-            && min2.is_ascii_digit()
-            && s1.is_ascii_digit()
-            && s2.is_ascii_digit()
-            && (rest.is_empty() || (rest[0] == b'.' && rest[1..].iter().all(u8::is_ascii_digit))))
-}
-
-fn parse_fractional_nanos(segment: &str) -> Option<u32> {
-    let Some(fractional) = segment.strip_prefix('.') else {
-        return if segment.is_empty() { Some(0) } else { None };
-    };
-
-    if fractional.is_empty() || !fractional.chars().all(|digit| digit.is_ascii_digit()) {
-        return None;
-    }
-
-    let digits = fractional.chars().take(9).collect::<Vec<_>>();
-    let nanos = digits.into_iter().fold(0u32, |acc, digit| {
-        acc * 10 + digit.to_digit(10).unwrap_or(0)
-    });
-    let scale = 9usize.saturating_sub(fractional.len().min(9));
-
-    Some(nanos.saturating_mul(10u32.saturating_pow(u32::try_from(scale).unwrap_or(0))))
-}
-
-fn is_valid_utc_date(year: i32, month: u32, day: u32) -> bool {
-    let Some(max_day) = days_in_month(year, month) else {
-        return false;
-    };
-
-    (1..=max_day).contains(&day)
-}
-
-const fn days_in_month(year: i32, month: u32) -> Option<u32> {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
-        4 | 6 | 9 | 11 => Some(30),
-        2 => Some(if is_leap_year(year) { 29 } else { 28 }),
-        _ => None,
-    }
-}
-
-const fn is_leap_year(year: i32) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
-}
-
-fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
-    let adjusted_year = year - i32::from(month <= 2);
-    let era = if adjusted_year >= 0 {
-        adjusted_year
-    } else {
-        adjusted_year - 399
-    } / 400;
-    let year_of_era = adjusted_year - era * 400;
-    let month_i32 = i32::try_from(month).unwrap_or(0);
-    let day_i32 = i32::try_from(day).unwrap_or(0);
-    let day_of_year =
-        (153 * (month_i32 + if month_i32 > 2 { -3 } else { 9 }) + 2) / 5 + day_i32 - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-
-    i64::from(era) * 146_097 + i64::from(day_of_era) - 719_468
 }
 
 #[derive(Debug, Deserialize)]

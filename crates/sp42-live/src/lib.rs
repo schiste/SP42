@@ -10,6 +10,7 @@ pub mod live_operator;
 pub mod recent_changes;
 pub mod stream_ingestor;
 pub mod stream_runtime;
+mod timestamp;
 
 pub use backlog_runtime::{BacklogRuntime, BacklogRuntimeConfig, BacklogRuntimeStatus};
 pub use live_operator::{

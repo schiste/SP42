@@ -1,3 +1,5 @@
+mod heartbeat;
+
 use std::convert::TryFrom;
 use std::io::{self, Read};
 use std::process::ExitCode;
@@ -2727,7 +2729,12 @@ async fn fetch_server_report(base_url: &str) -> Result<BTreeMap<String, Value>, 
     let client = reqwest::Client::builder()
         .user_agent(sp42_core::branding::USER_AGENT)
         .build()
-        .map_err(|error| format!("server report client failed to build: {error}"))?;
+        .map_err(|error| {
+            format!(
+                "server report client failed to build: {}",
+                error.without_url()
+            )
+        })?;
 
     let endpoints = [
         ("healthz", route_contracts::HEALTHZ_PATH.to_string()),
@@ -2780,19 +2787,25 @@ async fn fetch_server_json(
     path: &str,
 ) -> Result<Value, String> {
     let url = format!("{base_url}{path}");
-    let response = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|error| format!("server endpoint {path} request failed: {error}"))?;
-    let response = response
-        .error_for_status()
-        .map_err(|error| format!("server endpoint {path} request failed: {error}"))?;
+    let response = client.get(&url).send().await.map_err(|error| {
+        format!(
+            "server endpoint {path} request failed: {}",
+            error.without_url()
+        )
+    })?;
+    let response = response.error_for_status().map_err(|error| {
+        format!(
+            "server endpoint {path} request failed: {}",
+            error.without_url()
+        )
+    })?;
 
-    response
-        .json::<Value>()
-        .await
-        .map_err(|error| format!("server endpoint {path} payload was invalid: {error}"))
+    response.json::<Value>().await.map_err(|error| {
+        format!(
+            "server endpoint {path} payload was invalid: {}",
+            error.without_url()
+        )
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2840,7 +2853,7 @@ async fn execute_bridge_action(
     let client = reqwest::Client::builder()
         .user_agent(sp42_core::branding::USER_AGENT)
         .build()
-        .map_err(|error| format!("bridge client failed to build: {error}"))?;
+        .map_err(|error| format!("bridge client failed to build: {}", error.without_url()))?;
 
     let bootstrap_request =
         build_dev_auth_bootstrap_request(base_url, &DevAuthBootstrapRequest::default())
@@ -2861,14 +2874,14 @@ async fn execute_bridge_action(
         .json(request)
         .send()
         .await
-        .map_err(|error| format!("bridge action request failed: {error}"))?;
+        .map_err(|error| format!("bridge action request failed: {}", error.without_url()))?;
     let response = response
         .error_for_status()
-        .map_err(|error| format!("bridge action request failed: {error}"))?;
+        .map_err(|error| format!("bridge action request failed: {}", error.without_url()))?;
     let action_response = response
         .json::<SessionActionExecutionResponse>()
         .await
-        .map_err(|error| format!("bridge action payload was invalid: {error}"))?;
+        .map_err(|error| format!("bridge action payload was invalid: {}", error.without_url()))?;
 
     Ok(LocalBridgeActionExecutionReport {
         bridge_base_url: base_url.to_string(),
@@ -2894,7 +2907,7 @@ async fn fetch_bare_url_proposals(
     let client = reqwest::Client::builder()
         .user_agent(sp42_core::branding::USER_AGENT)
         .build()
-        .map_err(|error| format!("bridge client failed to build: {error}"))?;
+        .map_err(|error| format!("bridge client failed to build: {}", error.without_url()))?;
     let request_url = format!(
         "{base_url}{}",
         route_contracts::DEV_CITATION_BARE_URL_PROPOSALS_PATH
@@ -2904,65 +2917,18 @@ async fn fetch_bare_url_proposals(
         .json(request)
         .send()
         .await
-        .map_err(|error| format!("bare-url proposals request failed: {error}"))?
+        .map_err(|error| format!("bare-url proposals request failed: {}", error.without_url()))?
         .error_for_status()
-        .map_err(|error| format!("bare-url proposals request failed: {error}"))?;
+        .map_err(|error| format!("bare-url proposals request failed: {}", error.without_url()))?;
     response
         .json::<sp42_core::BareUrlProposalsResponse>()
         .await
-        .map_err(|error| format!("bare-url proposals payload was invalid: {error}"))
-}
-
-/// One heartbeat line for a long bridge wait (stderr; stdout stays clean).
-fn heartbeat_line(title: &str, elapsed: std::time::Duration) -> String {
-    let secs = elapsed.as_secs();
-    format!(
-        "verify-page: verifying \"{title}\" via the bridge… {}m{:02}s",
-        secs / 60,
-        secs % 60
-    )
-}
-
-/// Await `fut` while narrating elapsed time on stderr: a `\r`-updating line
-/// every second on a terminal, a plain line every 15s otherwise (piped logs).
-/// The bridge call is one blocking request, so this is honest elapsed-time
-/// narration, not per-use-site progress — that needs a server-side progress
-/// stream and is a recorded follow-up.
-async fn with_heartbeat<F, T>(title: &str, fut: F) -> T
-where
-    F: std::future::Future<Output = T>,
-{
-    use std::io::{IsTerminal, Write};
-    let started = std::time::Instant::now();
-    tokio::pin!(fut);
-    let interactive = std::io::stderr().is_terminal();
-    let period = if interactive { 1 } else { 15 };
-    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(period));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    // An interval's first tick completes immediately; consume it so the
-    // first printed heartbeat lands after one full period.
-    ticker.tick().await;
-    loop {
-        tokio::select! {
-            out = &mut fut => {
-                if interactive {
-                    // Clear the in-place heartbeat line before results print.
-                    eprint!("\r\x1b[2K");
-                    let _ = std::io::stderr().flush();
-                }
-                return out;
-            }
-            _ = ticker.tick() => {
-                let line = heartbeat_line(title, started.elapsed());
-                if interactive {
-                    eprint!("\r\x1b[2K{line}");
-                    let _ = std::io::stderr().flush();
-                } else {
-                    eprintln!("{line}");
-                }
-            }
-        }
-    }
+        .map_err(|error| {
+            format!(
+                "bare-url proposals payload was invalid: {}",
+                error.without_url()
+            )
+        })
 }
 
 fn render_verify_page(
@@ -2974,7 +2940,7 @@ fn render_verify_page(
     // (mirrors `run_verify`), not `futures::executor::block_on`.
     let runtime = tokio::runtime::Runtime::new()
         .map_err(|error| format!("failed to start async runtime: {error}"))?;
-    let report = runtime.block_on(with_heartbeat(
+    let report = runtime.block_on(heartbeat::with_heartbeat(
         &options.title,
         fetch_page_report_via_bridge(bridge_base_url, options),
     ))?;
@@ -3027,7 +2993,7 @@ async fn fetch_page_report_via_bridge(
     let client = reqwest::Client::builder()
         .user_agent(sp42_core::branding::USER_AGENT)
         .build()
-        .map_err(|error| format!("bridge client failed to build: {error}"))?;
+        .map_err(|error| format!("bridge client failed to build: {}", error.without_url()))?;
     let bootstrap_request =
         build_dev_auth_bootstrap_request(bridge_base_url, &DevAuthBootstrapRequest::default())
             .map_err(|error| error.to_string())?;
@@ -3060,13 +3026,13 @@ async fn fetch_page_report_via_bridge(
         .json(&request)
         .send()
         .await
-        .map_err(|error| format!("verify-page request failed: {error}"))?
+        .map_err(|error| format!("verify-page request failed: {}", error.without_url()))?
         .error_for_status()
-        .map_err(|error| format!("verify-page request failed: {error}"))?;
+        .map_err(|error| format!("verify-page request failed: {}", error.without_url()))?;
     response
         .json::<PageVerificationReport>()
         .await
-        .map_err(|error| format!("verify-page payload was invalid: {error}"))
+        .map_err(|error| format!("verify-page payload was invalid: {}", error.without_url()))
 }
 
 /// Select a proposal from the response by ordinal. Returns the proposal if
@@ -3112,7 +3078,7 @@ async fn execute_bare_url_via_bridge(
     let client = reqwest::Client::builder()
         .user_agent(sp42_core::branding::USER_AGENT)
         .build()
-        .map_err(|error| format!("bridge client failed to build: {error}"))?;
+        .map_err(|error| format!("bridge client failed to build: {}", error.without_url()))?;
     let bootstrap_request =
         build_dev_auth_bootstrap_request(bridge_base_url, &DevAuthBootstrapRequest::default())
             .map_err(|error| error.to_string())?;
@@ -3148,13 +3114,18 @@ async fn execute_bare_url_via_bridge(
         .json(&apply_request)
         .send()
         .await
-        .map_err(|error| format!("bare-url apply request failed: {error}"))?
+        .map_err(|error| format!("bare-url apply request failed: {}", error.without_url()))?
         .error_for_status()
-        .map_err(|error| format!("bare-url apply request failed: {error}"))?;
+        .map_err(|error| format!("bare-url apply request failed: {}", error.without_url()))?;
     let apply = response
         .json::<sp42_core::BareUrlApplyResponse>()
         .await
-        .map_err(|error| format!("bare-url apply payload was invalid: {error}"))?;
+        .map_err(|error| {
+            format!(
+                "bare-url apply payload was invalid: {}",
+                error.without_url()
+            )
+        })?;
 
     Ok(BareUrlExecuteReport {
         bridge_base_url: bridge_base_url.to_string(),
@@ -3181,7 +3152,7 @@ async fn bootstrap_bridge_session(base_url: &str) -> Result<BridgeSession, Strin
     let client = reqwest::Client::builder()
         .user_agent(sp42_core::branding::USER_AGENT)
         .build()
-        .map_err(|error| format!("bridge client failed to build: {error}"))?;
+        .map_err(|error| format!("bridge client failed to build: {}", error.without_url()))?;
     let bootstrap_request =
         build_dev_auth_bootstrap_request(base_url, &DevAuthBootstrapRequest::default())
             .map_err(|error| error.to_string())?;
@@ -3533,7 +3504,7 @@ async fn run_review_sessions(args: &ReviewSessionsArgs) -> Result<ReviewSessions
     let client = reqwest::Client::builder()
         .user_agent(sp42_core::branding::USER_AGENT)
         .build()
-        .map_err(|error| format!("bridge client failed to build: {error}"))?;
+        .map_err(|error| format!("bridge client failed to build: {}", error.without_url()))?;
     let url = format!(
         "{}{}",
         args.bridge_base_url,
@@ -3543,13 +3514,18 @@ async fn run_review_sessions(args: &ReviewSessionsArgs) -> Result<ReviewSessions
         .get(&url)
         .send()
         .await
-        .map_err(|error| format!("review sessions request failed: {error}"))?
+        .map_err(|error| format!("review sessions request failed: {}", error.without_url()))?
         .error_for_status()
-        .map_err(|error| format!("review sessions request failed: {error}"))?;
+        .map_err(|error| format!("review sessions request failed: {}", error.without_url()))?;
     response
         .json::<ReviewSessionsResponse>()
         .await
-        .map_err(|error| format!("review sessions payload was invalid: {error}"))
+        .map_err(|error| {
+            format!(
+                "review sessions payload was invalid: {}",
+                error.without_url()
+            )
+        })
 }
 
 /// Shared review output shaping: JSON is the machine contract; text and
@@ -3659,7 +3635,7 @@ async fn execute_local_http_request(
         .body(request.body)
         .send()
         .await
-        .map_err(|error| format!("bridge request failed: {error}"))?;
+        .map_err(|error| format!("bridge request failed: {}", error.without_url()))?;
     let status = response.status().as_u16();
     let headers = response
         .headers()
@@ -3674,7 +3650,12 @@ async fn execute_local_http_request(
     let body = response
         .bytes()
         .await
-        .map_err(|error| format!("bridge response body could not be read: {error}"))?
+        .map_err(|error| {
+            format!(
+                "bridge response body could not be read: {}",
+                error.without_url()
+            )
+        })?
         .to_vec();
 
     Ok(HttpResponse {
@@ -4001,18 +3982,6 @@ mod tests {
         );
         let guidance = super::review_refusal("review-session-operator-ended");
         assert!(guidance.contains("--reopen only when the operator asks"));
-    }
-
-    #[test]
-    fn heartbeat_line_formats_minutes_and_seconds() {
-        assert_eq!(
-            super::heartbeat_line("Example", std::time::Duration::from_secs(75)),
-            "verify-page: verifying \"Example\" via the bridge… 1m15s"
-        );
-        assert_eq!(
-            super::heartbeat_line("Example", std::time::Duration::from_secs(4)),
-            "verify-page: verifying \"Example\" via the bridge… 0m04s"
-        );
     }
 
     use serde_json::Value;

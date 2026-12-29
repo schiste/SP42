@@ -62,3 +62,4 @@ __pycache__/
 .aethyme/gc-journal.json
 .aethyme/gc.lock
 # aethyme-broker:end
+/scripts/cpd/node_modules/

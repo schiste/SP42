@@ -115,6 +115,11 @@ jobs:
           python3 scripts/check-errors.py --self-test
           python3 scripts/check-errors.py
           node scripts/service-worker.test.mjs
+      - name: Check shared policies and production duplicates
+        run: |
+          npm ci --prefix scripts/cpd --ignore-scripts --no-fund --no-audit
+          python3 scripts/check-policies.py --self-test
+          python3 scripts/check-policies.py --clones
       - name: Install pinned toolchain (rust-toolchain.toml)
         run: rustup show
       - name: Check concurrency and desktop startup ordering

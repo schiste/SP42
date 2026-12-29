@@ -65,7 +65,7 @@ def findings(items):
             'use shared query serialization': r'format!\("\{key\}=\{value\}"\)',
             'use the formatter module': r'\bIntl\.|\.toLocaleDateString\(',
         }
-        if 'live' not in path.name:
+        if path.name not in ('live.rs', 'live_operator.rs'):
             rules.pop('use shared query serialization')
         if path.name == 'timestamp.rs':
             rules.pop('use Timestamp::civil_date')
@@ -76,6 +76,17 @@ def findings(items):
             rules['use the editor classifier'] = r'\.is_ascii_digit\('
         if path.name in ('action_bar.rs', 'action_controller.rs', 'keyboard_controller.rs'):
             rules['use revision-specific preflight'] = r'\.can_(?:rollback|undo|patrol)\b'
+        if path.name == 'action_controller.rs':
+            for submit in re.finditer(r'execute_dev_auth_action\(', code):
+                begin = code.rfind('\nfn ', 0, submit.start())
+                if 'action_available(' not in code[max(0, begin):submit.start()]:
+                    line = code.count('\n', 0, submit.start()) + 1
+                    yield f'{path}:{line} dispatch without shared preflight'
+        if 'sp42-cli' in path.parts and path.name != 'bridge.rs':
+            rules['bypassed bridge credentials'] = r'\.header\(\s*(?:COOKIE|route_contracts::CSRF_HEADER_NAME)'
+            rules['network command requires Tokio'] = (
+                r'(?<!\.)\b(?:fixture_)?block_on\(\s*(?:fetch_|execute_|run_)'
+            )
         if path.name == 'formatters.rs':
             rules.pop('use the formatter module')
         for label, pattern in (rules | UNIQUE).items():
@@ -116,6 +127,10 @@ def main():
         bad = 'fn classify_editor() {}\nfn classify_editor() {}\nvalidate_csrf_header();'
         assert len(list(findings([(Path('a.rs'), bad)]))) == 2
         assert list(findings([(Path('a.js'), 'new Intl.DateTimeFormat()')]))
+        assert list(findings([(Path('action_controller.rs'), 'execute_dev_auth_action(&request)')]))
+        assert list(findings([(Path('sp42-cli/main.rs'), 'client.header(COOKIE, cookie)')]))
+        assert list(findings([(Path('sp42-cli/main.rs'), 'block_on(fetch_data())')]))
+        assert not list(findings([(Path('sp42-cli/main.rs'), 'runtime.block_on(fetch_data())')]))
         assert not list(findings([(Path('session_runtime.rs'), 'validate_csrf_header()')]))
         print('Policy self-test passed')
         return

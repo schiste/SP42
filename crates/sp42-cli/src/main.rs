@@ -3767,38 +3767,36 @@ fn server_report_capability_lines(report: &BTreeMap<String, Value>) -> Vec<Strin
     )]
 }
 
+fn selected_edit_line(item: &Value) -> Option<String> {
+    let rev_id = json_u64(item, &["event", "rev_id"])?;
+    let title = json_str(item, &["event", "title"])?;
+    let score = json_value_at(item, &["score", "total"])?.as_i64()?;
+    Some(format!(
+        "selected rev={rev_id} title=\"{title}\" score={score}"
+    ))
+}
+
 fn server_report_live_lines(report: &BTreeMap<String, Value>) -> Vec<String> {
     let Some(live) = report.get("operator_live") else {
         return Vec::new();
     };
 
-    let selected_index = live
-        .get("selected_index")
-        .and_then(Value::as_u64)
-        .map_or_else(|| "none".to_string(), |value| value.to_string());
-    let queue_len = json_array_len(live, &["queue"]).unwrap_or_default();
-    let selected = live
-        .get("selected_index")
-        .and_then(Value::as_u64)
-        .and_then(|index| {
-            let index = usize::try_from(index).ok()?;
-            live.get("queue").and_then(Value::as_array)?.get(index)
-        })
-        .map_or_else(
-            || "selected=none".to_string(),
-            |item| {
-                let score = item
-                    .get("score")
-                    .and_then(|score| score.get("total"))
-                    .and_then(Value::as_i64)
-                    .unwrap_or_default();
-                format!(
-                    "selected rev={} title=\"{}\" score={score}",
-                    json_u64(item, &["event", "rev_id"]).unwrap_or_default(),
-                    json_str(item, &["event", "title"]).unwrap_or("none"),
-                )
-            },
-        );
+    let queue = live.get("queue").and_then(Value::as_array);
+    let queue_len = queue.map_or(0, Vec::len);
+    let (selected_index, selected) = match live.get("selected_index") {
+        None | Some(Value::Null) => ("none".to_string(), "selected=none".to_string()),
+        Some(raw) => {
+            let index = raw.as_u64().and_then(|n| usize::try_from(n).ok());
+            let description = index
+                .and_then(|i| queue?.get(i))
+                .and_then(selected_edit_line)
+                .unwrap_or_else(|| "selected=invalid".to_string());
+            (
+                index.map_or_else(|| "invalid".to_string(), |i| i.to_string()),
+                description,
+            )
+        }
+    };
     let backend_ready = json_bool(live, &["backend", "ready_for_local_testing"]).unwrap_or(false);
     let session_authenticated = json_bool(live, &["backend", "session", "authenticated"])
         .unwrap_or_else(|| json_bool(live, &["auth", "authenticated"]).unwrap_or(false));
@@ -3974,6 +3972,27 @@ fn render_markdown_code_block(language: &str, body: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn report_distinguishes_invalid_selection_from_absence_and_zero_score() {
+        let row =
+            serde_json::json!({"event": {"rev_id": 42, "title": "Title"}, "score": {"total": 0}});
+        let summary = |index: serde_json::Value| {
+            let live = serde_json::json!({"selected_index": index, "queue": [row, {"event": {}}]});
+            super::server_report_live_lines(&std::collections::BTreeMap::from([(
+                "operator_live".to_string(),
+                live,
+            )]))
+        };
+        assert_eq!(
+            summary(0.into())[1],
+            "selected rev=42 title=\"Title\" score=0"
+        );
+        assert_eq!(summary(serde_json::Value::Null)[1], "selected=none");
+        for invalid in [1.into(), 2.into(), (-1).into(), "0".into()] {
+            assert_eq!(summary(invalid)[1], "selected=invalid");
+        }
+    }
+
     #[test]
     fn review_refusals_do_not_echo_unknown_details() {
         assert_eq!(

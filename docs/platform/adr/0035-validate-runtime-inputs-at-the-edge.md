@@ -1,4 +1,4 @@
-# ADR-0035 · Validate runtime inputs at the edge
+# ADR-0035: Validate runtime inputs at the edge
 
 **Status:** Proposed for maintainer review
 **Date:** 2026-12-29

@@ -1,5 +1,6 @@
 mod actions;
 mod repair;
+mod report;
 
 use leptos::prelude::*;
 use sp42_citation::{
@@ -8,7 +9,7 @@ use sp42_citation::{
 };
 use sp42_core::{
     CitationConcernKind, CitationFinding, CitationVerdict, CitoidMetadata, GroundingStatus,
-    PageVerificationReport, SupportLevel, apply_reverified_finding, parse_page_target,
+    PageVerificationReport, ReverifyFindingResponse, SupportLevel, parse_page_target,
 };
 use sp42_reporting::ReportSection;
 use sp42_ui::{
@@ -32,14 +33,17 @@ use crate::platform::auth::{
 };
 use crate::platform::citation::{fetch_bare_url_proposals, fetch_page_report, reverify_finding};
 use crate::platform::config::{is_local_deployment, selected_wiki_id};
+use actions::{Command, OpenPanel, Operation, Row};
+use repair::RepairState;
+use report::LoadedReport;
 
 /// A re-verify result to fold into the page report: the card's stable identity
 /// (`ref_id`, `use_site_ordinal`) plus its freshly re-verified finding.
-type ReverifyTarget = (String, u32, CitationFinding);
+type ReverifyTarget = (String, u32, ReverifyFindingResponse);
 
 /// Context handle the action row uses to fold a re-verify result into the page-level report, so a
 /// verdict change regroups the card (and updates the section counts/colors) rather than only
-/// refreshing the card in place. Provided by [`CitationSurface`].
+/// refreshing the card in place. Provided by [`PageReportView`].
 #[derive(Clone, Copy)]
 struct ReverifyApply(Callback<ReverifyTarget>);
 
@@ -87,24 +91,7 @@ pub fn CitationSurface() -> impl IntoView {
     let (wiki_id, set_wiki_id) = signal(selected_wiki_id());
     let (title, set_title) = signal(String::new());
     let (rev, set_rev) = signal(String::new());
-    let report = RwSignal::new(LoadState::<PageVerificationReport>::Idle);
-
-    // Re-verify updates the page report (not just the card's local signal), so a finding whose
-    // verdict changes regroups under the correct section and the tallies/colors update. Provided as
-    // context so the deeply-nested action row can reach it without threading a prop through every
-    // section/card. The tuple is (ref_id, use_site_ordinal, fresh finding) — the card's stable
-    // identity plus its re-verified verdict.
-    let apply_reverify: ReverifyApply = ReverifyApply(Callback::new(
-        move |(ref_id, ordinal, fresh): ReverifyTarget| {
-            report.maybe_update(|state| match state {
-                LoadState::Ready(current) => {
-                    apply_reverified_finding(current, &ref_id, ordinal, fresh)
-                }
-                LoadState::Idle | LoadState::Loading | LoadState::Failed(_) => false,
-            });
-        },
-    ));
-    provide_context(apply_reverify);
+    let report = RwSignal::new(LoadState::<LoadedReport>::Idle);
 
     let load_action = Action::new_local(move |_: &()| {
         let wiki = wiki_id.get_untracked();
@@ -112,7 +99,7 @@ pub fn CitationSurface() -> impl IntoView {
         let rev_input = rev.get_untracked();
         async move {
             let result = verify_page(&wiki, &article_title, &rev_input).await;
-            LoadState::resolve(report, result);
+            LoadState::resolve(report, result.map(LoadedReport::new));
         }
     });
 
@@ -181,7 +168,7 @@ pub fn CitationSurface() -> impl IntoView {
                     StatusRegionProps::new(ui_children(move || view! { {error} }.into_any()))
                         .with_tone(Tone::Danger),
                 ).into_any(),
-                LoadState::Ready(current_report) => view! { <PageReportView report=current_report /> }.into_any(),
+                LoadState::Ready(current_report) => view! { <PageReportView loaded=current_report state=report /> }.into_any(),
                 LoadState::Loading => sp42_ui::LoadingRegion(
                     sp42_ui::LoadingRegionProps::new("Verifying citations...")
                 ).into_any(),
@@ -199,7 +186,17 @@ pub fn CitationSurface() -> impl IntoView {
 }
 
 #[component]
-fn PageReportView(report: PageVerificationReport) -> impl IntoView {
+fn PageReportView(loaded: LoadedReport, state: RwSignal<LoadState<LoadedReport>>) -> impl IntoView {
+    let identity = loaded.identity.clone();
+    provide_context(ReverifyApply(Callback::new(
+        move |(ref_id, ordinal, fresh): ReverifyTarget| {
+            state.maybe_update(|current| match current {
+                LoadState::Ready(active) => active.apply(&identity, ref_id, ordinal, fresh),
+                LoadState::Idle | LoadState::Loading | LoadState::Failed(_) => false,
+            });
+        },
+    )));
+    let report = &loaded.report;
     let stats = report.stats.clone();
     let title = report.title.clone();
     let wiki = report.wiki_id.clone();
@@ -234,25 +231,25 @@ fn PageReportView(report: PageVerificationReport) -> impl IntoView {
         .iter()
         .filter(|finding| finding_is_problem(finding))
         .count();
-    let grouped: Vec<(FindingGroup, Vec<CitationFinding>)> = FindingGroup::ALL
+    let grouped: Vec<(FindingGroup, Vec<(CitationFinding, u64)>)> = FindingGroup::ALL
         .into_iter()
         .filter_map(|group| {
-            let items: Vec<CitationFinding> = findings
+            let items: Vec<_> = findings
                 .iter()
                 .filter(|finding| FindingGroup::of(finding) == group)
-                .cloned()
+                .map(|finding| (finding.clone(), loaded.action_revision(finding)))
                 .collect();
             (!items.is_empty()).then_some((group, items))
         })
         .collect();
 
     // Skipped / extraction-failure sections render fine as the shared text lines.
-    let other_sections: Vec<ReportSection> = page_verification_report_to_document(&report)
+    let other_sections: Vec<ReportSection> = page_verification_report_to_document(report)
         .sections
         .into_iter()
         .filter(|section| section.name != "Findings")
         .collect();
-    let report_text = render_page_verification_text(&report);
+    let report_text = render_page_verification_text(report);
 
     InventoryShell(InventoryShellProps::new(ui_children(move || {
         view! {
@@ -312,7 +309,7 @@ fn PageReportView(report: PageVerificationReport) -> impl IntoView {
 #[component]
 fn FindingGroupSection(
     group: FindingGroup,
-    findings: Vec<CitationFinding>,
+    findings: Vec<(CitationFinding, u64)>,
     wiki_id: String,
     title: String,
     rev_id: u64,
@@ -342,7 +339,7 @@ fn FindingGroupSection(
                     {ResultList(ResultListProps::new(ui_children(move || view! {
                 {findings
                     .into_iter()
-                    .map(|finding| {
+                    .map(|(finding, action_revision)| {
                         let article_url =
                             article_anchor_url(&wiki_id, &title, rev_id, &finding.ref_id);
                         view! {
@@ -351,7 +348,7 @@ fn FindingGroupSection(
                                 article_url=article_url
                                 wiki_id=wiki_id.clone()
                                 title=title.clone()
-                                rev_id=rev_id
+                                rev_id=action_revision
                             />
                         }
                     })
@@ -416,16 +413,6 @@ fn FindingCardContainer(
             })
         }}
     }
-}
-
-/// Which of the four action-row controls is currently open. `None` of them
-/// pre-selected — the row starts fully closed (PRD-0014 `DoD`: no default).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OpenPanel {
-    None,
-    EditText,
-    FixCitation,
-    FlagCitation,
 }
 
 /// Which flow "Fix citation" routes to (PRD-0014, Resolved question 1):
@@ -527,9 +514,9 @@ fn FindingActionRow(
     title: String,
     rev_id: u64,
 ) -> impl IntoView {
-    let (open, set_open) = signal(OpenPanel::None);
-    let (status, set_status) = signal(String::new());
-    let (busy, set_busy) = signal(false);
+    let row = Row::new();
+    // Pending and rejected actions keep the panel mounted, preserving user input.
+    let open = Memo::new(move |_| row.panel());
     // Present when rendered inside the page (always, in practice); absent only in an isolated
     // component render. When present, Re-verify folds its result into the page report so the card
     // regroups; when absent, we fall back to refreshing the card's local signal in place.
@@ -557,56 +544,41 @@ fn FindingActionRow(
                             ButtonProps::new("Edit article text")
                                 .with_surface(ButtonSurface::Subtle)
                                 .with_density(Density::Compact)
-                                .with_disabled(Signal::derive(move || busy.get()))
+                                .with_disabled(Signal::derive(move || row.working()))
                                 .on_click(move |_| {
-                                    set_status.set(String::new());
-                                    set_open.set(if open.get_untracked() == OpenPanel::EditText {
-                                        OpenPanel::None
-                                    } else {
-                                        OpenPanel::EditText
-                                    });
+                                    row.send(Command::Toggle(OpenPanel::EditText));
                                 }),
                         )}
                         {Button(
                             ButtonProps::new("Fix citation")
                                 .with_surface(ButtonSurface::Subtle)
                                 .with_density(Density::Compact)
-                                .with_disabled(Signal::derive(move || busy.get()))
+                                .with_disabled(Signal::derive(move || row.working()))
                                 .on_click(move |_| {
-                                    set_status.set(String::new());
-                                    set_open.set(if open.get_untracked() == OpenPanel::FixCitation {
-                                        OpenPanel::None
-                                    } else {
-                                        OpenPanel::FixCitation
-                                    });
+                                    row.send(Command::Toggle(OpenPanel::FixCitation));
                                 }),
                         )}
                         {Button(
                             ButtonProps::new("Flag citation")
                                 .with_surface(ButtonSurface::Subtle)
                                 .with_density(Density::Compact)
-                                .with_disabled(Signal::derive(move || busy.get()))
+                                .with_disabled(Signal::derive(move || row.working()))
                                 .on_click(move |_| {
-                                    set_status.set(String::new());
-                                    set_open.set(if open.get_untracked() == OpenPanel::FlagCitation {
-                                        OpenPanel::None
-                                    } else {
-                                        OpenPanel::FlagCitation
-                                    });
+                                    row.send(Command::Toggle(OpenPanel::FlagCitation));
                                 }),
                         )}
                         {Button(
                             ButtonProps::new("Re-verify")
                                 .with_surface(ButtonSurface::Ghost)
                                 .with_density(Density::Compact)
-                                .with_disabled(Signal::derive(move || busy.get()))
+                                .with_disabled(Signal::derive(move || row.working()))
                                 .on_click(move |_| {
                                     let current = finding.get_untracked();
                                     if current.ref_id.is_empty() {
-                                        set_status.set(
+                                        row.send(Command::Notice(
                                             "Re-verify needs an existing citation reference on the page."
                                                 .to_string(),
-                                        );
+                                        ));
                                         return;
                                     }
                                     // The card's stable identity in the page report, used to fold
@@ -614,32 +586,29 @@ fn FindingActionRow(
                                     let apply_ref_id = current.ref_id.clone();
                                     let apply_ordinal = current.use_site_ordinal;
                                     let request = actions::reverify_request(&wiki_id, &title, &current);
-                                    set_busy.set(true);
-                                    set_status
-                                        .set("Re-verifying against the current article state...".to_string());
+                                    if !row.send(Command::Start(Operation::Reverify)) {
+                                        return;
+                                    }
                                     wasm_bindgen_futures::spawn_local(async move {
                                         match reverify_finding(&request).await {
                                             Ok(response) => {
-                                                // Advance the baserevid for later actions to the
-                                                // revision we actually verified against.
-                                                set_base_rev_id.set(response.rev_id);
-                                                // Fold the fresh verdict into the page report so the
-                                                // card regroups under its new section (counts/colors
-                                                // update too); fall back to the local card signal if
-                                                // there's no page context.
-                                                match reverify_apply {
-                                                    Some(apply) => apply.0.run((
-                                                        apply_ref_id.clone(),
-                                                        apply_ordinal,
-                                                        response.finding,
-                                                    )),
-                                                    None => finding.set(response.finding),
+                                                if !row.send(Command::Finish(Operation::Reverify, Ok("Re-verified.".into()))) {
+                                                    return;
                                                 }
-                                                set_status.set("Re-verified.".to_string());
+                                                match reverify_apply {
+                                                    Some(apply) => {
+                                                        apply.0.try_run((apply_ref_id, apply_ordinal, response));
+                                                    }
+                                                    None => {
+                                                        set_base_rev_id.set(response.rev_id);
+                                                        finding.set(response.finding);
+                                                    }
+                                                }
                                             }
-                                            Err(error) => set_status.set(format!("Re-verify error: {error}")),
+                                            Err(error) => {
+                                                row.send(Command::Finish(Operation::Reverify, Err(format!("Re-verify error: {error}"))));
+                                            }
                                         }
-                                        set_busy.set(false);
                                     });
                                 }),
                         )}
@@ -649,9 +618,9 @@ fn FindingActionRow(
             }
 
             {move || {
-                (!status.get().is_empty()).then(|| {
+                (!row.status().is_empty()).then(|| {
                     MetaText(MetaTextProps::new(ui_children(move || {
-                        view! { {status.get()} }.into_any()
+                        view! { {row.status()} }.into_any()
                     })))
                 })
             }}
@@ -686,15 +655,15 @@ fn FindingActionRow(
                                             ButtonProps::new("Save edit")
                                                 .with_tone(Tone::Success)
                                                 .with_density(Density::Compact)
-                                                .with_disabled(Signal::derive(move || busy.get()))
+                                                .with_disabled(Signal::derive(move || row.working()))
                                                 .on_click(move |_| {
                                                     let claim = finding.get_untracked().claim.clone();
                                                     let replacement = textarea_value(&edit_id_for_save);
                                                     if replacement.trim().is_empty() {
-                                                        set_status.set(
+                                                        row.send(Command::Notice(
                                                             "Enter the replacement text before saving."
                                                                 .to_string(),
-                                                        );
+                                                        ));
                                                         return;
                                                     }
                                                     let request = actions::claim_request(
@@ -704,29 +673,21 @@ fn FindingActionRow(
                                                         claim,
                                                         actions::ClaimAction::Edit { replacement },
                                                     );
-                                                    set_busy.set(true);
-                                                    set_status.set("Saving edit...".to_string());
+                                                    if !row.send(Command::Start(Operation::Edit)) {
+                                                        return;
+                                                    }
                                                     wasm_bindgen_futures::spawn_local(async move {
-                                                        match execute_dev_auth_action(&request).await {
-                                                            Ok(response) if response.accepted => {
-                                                                set_status.set(
-                                                                    "Edit saved. Click Re-verify to check \
-                                                                     whether it resolved the mismatch."
-                                                                        .to_string(),
-                                                                );
-                                                                set_open.set(OpenPanel::None);
-                                                            }
-                                                            Ok(response) => {
-                                                                set_status.set(format!(
-                                                                    "Edit rejected: {}",
-                                                                    response.message.unwrap_or_default()
-                                                                ));
-                                                            }
-                                                            Err(error) => {
-                                                                set_status.set(format!("Edit error: {error}"));
-                                                            }
-                                                        }
-                                                        set_busy.set(false);
+                                                        let result = match execute_dev_auth_action(&request).await {
+                                                            Ok(response) if response.accepted => Ok(
+                                                                "Edit saved. Click Re-verify to check whether it resolved the mismatch.".to_string()
+                                                            ),
+                                                            Ok(response) => Err(format!(
+                                                                "Edit rejected: {}",
+                                                                response.message.unwrap_or_default()
+                                                            )),
+                                                            Err(error) => Err(format!("Edit error: {error}")),
+                                                        };
+                                                        row.send(Command::Finish(Operation::Edit, result));
                                                     });
                                                 }),
                                         )}
@@ -734,7 +695,8 @@ fn FindingActionRow(
                                             ButtonProps::new("Cancel")
                                                 .with_surface(ButtonSurface::Ghost)
                                                 .with_density(Density::Compact)
-                                                .on_click(move |_| set_open.set(OpenPanel::None)),
+                                                .with_disabled(Signal::derive(move || row.working()))
+                                                .on_click(move |_| { row.send(Command::Close); }),
                                         )}
                                     }
                                     .into_any()
@@ -750,8 +712,7 @@ fn FindingActionRow(
                                 wiki_id=wiki_id.clone()
                                 title=title.clone()
                                 rev_id=base_rev_id.get_untracked()
-                                on_close=move || set_open.set(OpenPanel::None)
-                                set_status=set_status
+                                row=row
                             />
                         }
                             .into_any()
@@ -798,7 +759,7 @@ fn FindingActionRow(
                                                     ButtonProps::new("Confirm flag")
                                                         .with_tone(Tone::Warning)
                                                         .with_density(Density::Compact)
-                                                        .with_disabled(Signal::derive(move || busy.get()))
+                                                        .with_disabled(Signal::derive(move || row.working()))
                                                         .on_click(move |_| {
                                                             let current = finding.get_untracked();
                                                             let kind = resolve_concern_kind(
@@ -807,17 +768,17 @@ fn FindingActionRow(
                                                                 suggested_concern_kind(&current),
                                                             );
                                                             let Some(kind) = kind else {
-                                                                set_status.set(
+                                                                row.send(Command::Notice(
                                                                     "Choose a concern kind before confirming."
                                                                         .to_string(),
-                                                                );
+                                                                ));
                                                                 return;
                                                             };
                                                             if current.claim.trim().is_empty() {
-                                                                set_status.set(
+                                                                row.send(Command::Notice(
                                                                     "This finding has no claim text to flag."
                                                                         .to_string(),
-                                                                );
+                                                                ));
                                                                 return;
                                                             }
                                                             let reason = textarea_value(&reason_id_for_confirm);
@@ -828,27 +789,21 @@ fn FindingActionRow(
                                                                 current.claim,
                                                                 actions::ClaimAction::Flag { kind, reason },
                                                             );
-                                                            set_busy.set(true);
-                                                            set_status.set("Flagging citation...".to_string());
+                                                            if !row.send(Command::Start(Operation::Flag)) {
+                                                                return;
+                                                            }
                                                             wasm_bindgen_futures::spawn_local(async move {
-                                                                match execute_dev_auth_action(&request).await {
-                                                                    Ok(response) if response.accepted => {
-                                                                        set_status
-                                                                            .set("Citation flagged.".to_string());
-                                                                        set_open.set(OpenPanel::None);
-                                                                    }
-                                                                    Ok(response) => {
-                                                                        set_status.set(format!(
-                                                                            "Flag rejected: {}",
-                                                                            response.message.unwrap_or_default()
-                                                                        ));
-                                                                    }
-                                                                    Err(error) => {
-                                                                        set_status
-                                                                            .set(format!("Flag error: {error}"));
-                                                                    }
-                                                                }
-                                                                set_busy.set(false);
+                                                                let result = match execute_dev_auth_action(&request).await {
+                                                                    Ok(response) if response.accepted => Ok(
+                                                                        "Citation flagged.".to_string()
+                                                                    ),
+                                                                    Ok(response) => Err(format!(
+                                                                        "Flag rejected: {}",
+                                                                        response.message.unwrap_or_default()
+                                                                    )),
+                                                                    Err(error) => Err(format!("Flag error: {error}")),
+                                                                };
+                                                                row.send(Command::Finish(Operation::Flag, result));
                                                             });
                                                         }),
                                                 )}
@@ -856,7 +811,8 @@ fn FindingActionRow(
                                                     ButtonProps::new("Cancel")
                                                         .with_surface(ButtonSurface::Ghost)
                                                         .with_density(Density::Compact)
-                                                        .on_click(move |_| set_open.set(OpenPanel::None)),
+                                                        .with_disabled(Signal::derive(move || row.working()))
+                                                        .on_click(move |_| { row.send(Command::Close); }),
                                                 )}
                                             }
                                                 .into_any()
@@ -893,8 +849,7 @@ fn FixCitationPanel(
     wiki_id: String,
     title: String,
     rev_id: u64,
-    on_close: impl Fn() + Send + Sync + 'static,
-    set_status: WriteSignal<String>,
+    row: Row,
 ) -> impl IntoView {
     let route = fix_citation_route(&finding.get_untracked());
 
@@ -912,7 +867,8 @@ fn FixCitationPanel(
                         ButtonProps::new("Close")
                             .with_surface(ButtonSurface::Ghost)
                             .with_density(Density::Compact)
-                            .on_click(move |_| on_close()),
+                            .with_disabled(Signal::derive(move || row.working()))
+                            .on_click(move |_| { row.send(Command::Close); }),
                     )}
                 }
                 .into_any()
@@ -932,7 +888,8 @@ fn FixCitationPanel(
                         ButtonProps::new("Close")
                             .with_surface(ButtonSurface::Ghost)
                             .with_density(Density::Compact)
-                            .on_click(move |_| on_close()),
+                            .with_disabled(Signal::derive(move || row.working()))
+                            .on_click(move |_| { row.send(Command::Close); }),
                     )}
                 }
                 .into_any()
@@ -940,70 +897,48 @@ fn FixCitationPanel(
             .into_any()
         }
         FixCitationRoute::Replace => {
-            let (proposal, set_proposal) = signal(None::<repair::PreparedRepair>);
-            let (loading, set_loading) = signal(true);
-            let (busy, set_busy) = signal(false);
+            let proposal = RwSignal::new(RepairState::Loading);
             let source_url = actions::source_url(&finding.get_untracked());
             wasm_bindgen_futures::spawn_local(async move {
-                match fetch_bare_url_proposals(&wiki_id, &title, rev_id).await {
-                    Ok(response) => match repair::select(
-                        wiki_id,
-                        title,
-                        rev_id,
-                        &source_url,
-                        response.proposals,
-                    ) {
-                        repair::Selection::Unique(repair) => set_proposal.set(Some(repair)),
-                        repair::Selection::Ambiguous => set_status.set(
-                                "Fix citation: this page has more than one reference to the same \
-                                 bare URL, so SP42 can't tell which one this finding points to. \
-                                 Repair it from the CLI, which targets the reference by locator."
-                                    .to_string(),
-                            ),
-                        repair::Selection::Missing => {}
-                    },
-                    Err(error) => set_status.set(format!("Fix citation: {error}")),
-                }
-                set_loading.set(false);
+                let result = fetch_bare_url_proposals(&wiki_id, &title, rev_id).await
+                    .map(|response| repair::select(wiki_id, title, rev_id, &source_url, response.proposals));
+                proposal.maybe_update(|state| state.loaded(result).is_ok());
             });
 
             let confirm_replace = move |_: leptos::ev::MouseEvent| {
-                let Some(repair) = proposal.get_untracked() else {
-                    return;
-                };
-                set_busy.set(true);
-                set_status.set("Applying bare-URL repair...".to_string());
+                let Some(Ok(repair)) = proposal.try_maybe_update(|state| {
+                    let started = state.start(|| row.send(Command::Start(Operation::Repair)));
+                    (started.is_ok(), started)
+                }) else { return; };
                 wasm_bindgen_futures::spawn_local(async move {
-                    match repair.apply().await {
-                        Ok(response) if response.accepted => {
-                            set_status.set(
-                                "Citation repaired. Click Re-verify to check the fresh result."
-                                    .to_string(),
-                            );
-                        }
-                        Ok(response) => {
-                            set_status.set(format!(
-                                "Repair rejected: {}",
-                                response.message.unwrap_or_default()
-                            ));
-                        }
-                        Err(error) => set_status.set(format!("Repair error: {error}")),
-                    }
-                    set_busy.set(false);
+                    let result = match repair.apply().await {
+                        Ok(response) if response.accepted => Ok(
+                            "Citation repaired. Click Re-verify to check the fresh result.".to_string()
+                        ),
+                        Ok(response) => Err(format!(
+                            "Repair rejected: {}",
+                            response.message.unwrap_or_default()
+                        )),
+                        Err(error) => Err(format!("Repair error: {error}")),
+                    };
+                    proposal.maybe_update(|state| state.finish(result.is_ok()).is_ok());
+                    row.send(Command::Finish(Operation::Repair, result));
                 });
             };
 
             Stack(StackProps::new(ui_children(move || {
                 view! {
                     {move || {
-                        if loading.get() {
-                            return MetaText(MetaTextProps::new(ui_children(|| {
+                        match proposal.get() {
+                            RepairState::Loading => MetaText(MetaTextProps::new(ui_children(|| {
                                 view! { "Checking for a bare-URL repair proposal..." }.into_any()
-                            })))
-                                .into_any();
-                        }
-                        match proposal.with(|value| value.as_ref().map(repair::PreparedRepair::preview)) {
-                            Some((before, after)) => {
+                            }))).into_any(),
+                            RepairState::Failed(message) => MetaText(MetaTextProps::new(ui_children(move || {
+                                view! { {message} }.into_any()
+                            }))).into_any(),
+                            RepairState::Applied => ().into_any(),
+                            RepairState::Ready(repair) | RepairState::Applying(repair) => {
+                                let (before, after) = repair.preview();
                                 view! {
                                     {EvidenceBlock(EvidenceBlockProps::new("Current", before))}
                                     {EvidenceBlock(
@@ -1013,13 +948,13 @@ fn FixCitationPanel(
                                         ButtonProps::new("Confirm repair")
                                             .with_tone(Tone::Success)
                                             .with_density(Density::Compact)
-                                            .with_disabled(Signal::derive(move || busy.get()))
+                                            .with_disabled(Signal::derive(move || row.working()))
                                             .on_click(confirm_replace),
                                     )}
                                 }
                                     .into_any()
                             }
-                            None => {
+                            RepairState::Missing => {
                                 MetaText(MetaTextProps::new(ui_children(|| {
                                     view! {
                                         "No bare-URL repair proposal is available for this citation."
@@ -1034,7 +969,8 @@ fn FixCitationPanel(
                         ButtonProps::new("Close")
                             .with_surface(ButtonSurface::Ghost)
                             .with_density(Density::Compact)
-                            .on_click(move |_| on_close()),
+                            .with_disabled(Signal::derive(move || row.working()))
+                            .on_click(move |_| { row.send(Command::Close); }),
                     )}
                 }
                 .into_any()
@@ -1330,6 +1266,38 @@ mod action_row_tests {
             book_scan: None,
             schema_version: 1,
         }
+    }
+
+    #[wasm_bindgen_test]
+    fn regrouping_keeps_only_the_matching_use_sites_revision_and_ignores_old_loads() {
+        let first = finding(CitationVerdict::Judged(SupportLevel::Partial));
+        let mut second = first.clone();
+        second.use_site_ordinal = 2;
+        let mut active = super::LoadedReport::new(sp42_core::PageVerificationReport {
+            wiki_id: "enwiki".into(),
+            title: "Title".into(),
+            rev_id: 15,
+            findings: vec![first.clone(), second.clone()],
+            skipped: vec![],
+            extraction_failures: vec![],
+            book_resolutions: vec![],
+            stats: Default::default(),
+        });
+        let previous = super::LoadedReport::new(active.report.clone());
+        let fresh = sp42_core::ReverifyFindingResponse {
+            wiki_id: "enwiki".into(),
+            title: "Title".into(),
+            rev_id: 19,
+            finding: finding(CitationVerdict::Judged(SupportLevel::NotSupported)),
+        };
+        assert!(!active.apply(&previous.identity, first.ref_id.clone(), 0, fresh.clone()));
+        assert_eq!(active.action_revision(&first), 15);
+        let id = active.identity.clone();
+        assert!(active.apply(&id, first.ref_id.clone(), 0, fresh));
+        assert_eq!(active.action_revision(&first), 19);
+        assert_eq!(active.action_revision(&second), 15);
+        assert_eq!(active.report.rev_id, 15);
+        assert_eq!(active.report.stats.not_supported, 1);
     }
 
     #[wasm_bindgen_test]

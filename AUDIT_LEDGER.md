@@ -31,7 +31,7 @@ Green topics go directly to a worker. For Yellow topics, scope each turn to one 
 - [ ] #3 Data fetching, I/O cascades and sequential async work — Yellow · A–D verified locally, merge pending
 - [ ] #6 Over-fetching and payload bloat — Green · A–D verified locally, merge pending
 - [ ] #10 CPU hotspots and render thrashing — Yellow · A–D verified locally, merge pending
-- [ ] #15 Cache invalidation, stampedes and memory bounds — Yellow · A recorded
+- [ ] #15 Cache invalidation, stampedes and memory bounds — Yellow · A–D verified locally, merge pending
 
 ## #4 · Phase A — Discovery manifest
 
@@ -689,3 +689,19 @@ Trace additions. `sp42-server/src/auth_routes.rs:151–189` also seeds failed pr
 ### B · Static gate
 
 `scripts/check-caches.py` took 0.19 s on the original code and identified 16 sites. Seven synthetic violations and four permitted cases passed. The rules distinguish module caches from local indexes, restrict browser writes and flag unsafe worker defaults. Runtime verification must prove isolation, invalidation and coalescing.
+
+### C · Changes
+
+- Server keys include an opaque sign-in generation, wiki, revision pair and optional hunk. Local credentials have a distinct owner. The shared five-minute store caps pairs at 96 entries and 48 MiB and previews at 128 entries and 16 MiB. Byte weights estimate retained data from serialized content and reserved label space. They do not measure total process memory. Oversized responses still render. Failed entity labels can be retried.
+- Capability probes retain successful results for up to 30 seconds, 16 reports and 512 KiB per session. A forced refresh supersedes a regular read. Concurrent misses share work. Logout, replacement and expiry retire the owner. An upstream permission denial revokes the wiki grant and associated revisions. An epoch change cancels pending reads for that session, including other wikis, without evicting their grants. Late responses are checked through encoding.
+- The browser retains at most 16 reports per kind (8 MiB content and 2 MiB media) and eight closed previews (2 MiB) for up to five minutes. Accepted actions evict text and media together. Session changes and failed required rechecks retire workspace state. Preference and byte storage have legacy decoding and versioned writes. Theme is a device preference.
+- The worker isolates public shell paths and at most 12 hashed bundle files. Credentialed preloads, authorization, dynamic requests and private or redirected responses cannot seed storage. Activation purges only earlier SP42 shell versions.
+- The public risk cache keeps existing instance-scoped methods for compatibility. Use one instance per wiki with those methods. New callers can key by wiki and revision and invalidate a subject explicitly. There were no production callers to migrate.
+
+### D · Verification and review
+
+All 16 static findings cleared (0.56 s on the repeat run). The workspace build, strict host Clippy, formatting, secrets and supply-chain gates, other audit checks and 1,428 host tests passed. One live credential test remained ignored. All 170 Wasm tests and 14 worker tests passed. Optimized release measured 1,604,407 bytes raw and 674,335 gzip, within the enforced budget but above the constitutional target.
+
+The new Chromium test failed on the previous worker because it deleted another application's cache. With the new worker two synthetic identities shared only public shell assets. Separate browser fixtures checked forced reauthorization failure, restored and switched accounts, draft disposal, ten rapid logout attempts, retry and existing performance and payload scenarios. Server checks included ten simultaneous readers, denial during warm enrichment, retry after failure, expiry, logout during a delayed fill, explicit refresh order, rotation and a second login. Inspection covered purge and commit lock order, late fills, weak denial callbacks, supervisor freshness, owner disposal, legacy keys and unchanged wire contracts. Miss-only boxed providers keep nested server futures below Clippy's limit.
+
+A stricter Wasm-target Clippy run outside the existing CI suite found 145 app diagnostics plus a target-specific checkpoint warning. They remain open for the final verification pass.

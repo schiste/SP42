@@ -3530,6 +3530,20 @@ async fn spawn_wiki_with_save_reply(
     page_wikitext: &'static str,
     save_reply: serde_json::Value,
 ) -> MockWikiBackend {
+    spawn_wiki_with_patrol_result(page_wikitext, save_reply, None).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PatrolFailure {
+    Token,
+    Request,
+}
+
+async fn spawn_wiki_with_patrol_result(
+    page_wikitext: &'static str,
+    save_reply: serde_json::Value,
+    failure: Option<PatrolFailure>,
+) -> MockWikiBackend {
     let edit_bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
     let total_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let recorded = edit_bodies.clone();
@@ -3545,7 +3559,11 @@ async fn spawn_wiki_with_save_reply(
                 .await
                 .expect("mock body should read");
             let body = String::from_utf8_lossy(&body_bytes).to_string();
-            let json = if query.contains("meta=tokens") {
+            let json = if (failure == Some(PatrolFailure::Token) && query.contains("type=patrol"))
+                || (failure == Some(PatrolFailure::Request) && body.contains("action=patrol"))
+            {
+                serde_json::json!({"error":{"code":"denied","info":"private-upstream-detail"}})
+            } else if query.contains("meta=tokens") {
                 serde_json::json!({
                     "batchcomplete": true,
                     "query": { "tokens": {
@@ -3601,13 +3619,12 @@ fn wiki_config_for_backend(base_url: &str) -> sp42_core::WikiConfig {
     config
 }
 
-#[tokio::test]
-async fn unchanged_inline_edit_records_local_history_without_patrol_or_public_audit() {
-    let backend = spawn_wiki_with_save_reply(
-        "A word B",
-        serde_json::json!({"edit":{"result":"Success","nochange":""}}),
-    )
-    .await;
+async fn execute_inline_edit_with_history(
+    backend: &MockWikiBackend,
+) -> (
+    sp42_core::SessionActionExecutionResponse,
+    sp42_core::ActionExecutionLogEntry,
+) {
     let mut state = test_state();
     state.capability_targets.api_url = Some(format!("{}/w/api.php", backend.base_url));
     let now = state.clock.now_ms();
@@ -3645,17 +3662,60 @@ async fn unchanged_inline_edit_records_local_history_without_patrol_or_public_au
         .expect("response");
     let result: sp42_core::SessionActionExecutionResponse =
         serde_json::from_slice(&bytes).expect("action response");
+    let sessions = state.sessions.read().await;
+    let history = &sessions[&id].action_history;
+    assert_eq!(history.len(), 1);
+    (result, history[0].clone())
+}
+
+#[tokio::test]
+async fn failed_auto_patrol_warns_without_undoing_a_confirmed_save() {
+    for failure in [PatrolFailure::Token, PatrolFailure::Request] {
+        let backend = spawn_wiki_with_patrol_result(
+            "A word B",
+            serde_json::json!({"edit":{"result":"Success","newrevid":43}}),
+            Some(failure),
+        )
+        .await;
+        let (result, entry) = execute_inline_edit_with_history(&backend).await;
+        assert!(result.accepted && entry.accepted);
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|message| message.starts_with("auto-patrol failed"))
+        );
+        assert!(
+            result
+                .warnings
+                .iter()
+                .all(|message| !message.contains("private-upstream-detail"))
+        );
+        assert!(
+            entry
+                .warnings
+                .iter()
+                .any(|message| message.starts_with("auto-patrol failed"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn unchanged_inline_edit_records_local_history_without_patrol_or_public_audit() {
+    let backend = spawn_wiki_with_save_reply(
+        "A word B",
+        serde_json::json!({"edit":{"result":"Success","nochange":""}}),
+    )
+    .await;
+    let (result, entry) = execute_inline_edit_with_history(&backend).await;
     assert!(!result.accepted);
     assert_eq!(
         result.warnings,
         ["no change — the edit may have already been reverted"]
     );
-    let sessions = state.sessions.read().await;
-    let history = &sessions[&id].action_history;
-    assert_eq!(history.len(), 1);
-    assert!(!history[0].accepted);
-    assert_eq!(history[0].warnings, result.warnings);
-    assert_eq!(history[0].error, result.message);
+    assert!(!entry.accepted);
+    assert_eq!(entry.warnings, result.warnings);
+    assert_eq!(entry.error, result.message);
     // CSRF, page read, save. No patrol token, patrol or public audit calls.
     assert_eq!(backend.total_requests.load(Ordering::SeqCst), 3);
 }
@@ -3798,7 +3858,7 @@ async fn inline_edit_with_locator_saves_editor_output() {
         .await
         .expect("node-anchored inline edit should succeed");
 
-    assert_eq!(response.status, 200);
+    assert_eq!(response.http.status, 200);
     let invocations = editor.invocations();
     assert_eq!(invocations.len(), 1);
     assert_eq!(invocations[0].operation, "replace_node");
@@ -3941,7 +4001,7 @@ async fn bare_url_apply_saves_exact_replacement_with_baserevid() {
             .await
             .expect("bare-url apply should succeed");
 
-    assert_eq!(response.status, 200);
+    assert_eq!(response.http.status, 200);
     let invocations = editor.invocations();
     assert_eq!(invocations.len(), 1);
     assert_eq!(invocations[0].operation, "replace_node");
@@ -4027,7 +4087,7 @@ async fn flag_citation_partial_support_saves_wrapped_template_with_baserevid() {
         .await
         .expect("configured partial-support flag should succeed");
 
-    assert_eq!(response.status, 200);
+    assert_eq!(response.http.status, 200);
     let edits = backend
         .edit_bodies
         .lock()

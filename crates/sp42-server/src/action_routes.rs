@@ -156,12 +156,14 @@ async fn handle_action_success(
     headers: &HeaderMap,
     payload: &SessionActionExecutionRequest,
     executed_at_ms: i64,
-    response: HttpResponse,
+    executed: ExecutedAction,
 ) -> Result<(StatusCode, Json<SessionActionExecutionResponse>), (StatusCode, Json<serde_json::Value>)>
 {
-    let response_preview = truncate_response_body(&response.body);
-    let response_summary = parse_action_response_summary(&response, payload.kind.label())
+    let response_summary = executed
+        .summary(payload.kind.label())
         .map_err(|error| action_error_response(&error))?;
+    let response = executed.http;
+    let response_preview = truncate_response_body(&response.body);
     let mut warnings = response_summary.warnings.clone();
     if response_summary.nochange {
         warnings.push("no change — the edit may have already been reverted".to_string());
@@ -251,12 +253,38 @@ async fn handle_action_failure(
     }
 }
 
+/// Keep local follow-up warnings separate from the upstream receipt and its preview.
+#[derive(Debug)]
+pub(crate) struct ExecutedAction {
+    pub(crate) http: HttpResponse,
+    patrol_warning: Option<&'static str>,
+}
+
+impl From<HttpResponse> for ExecutedAction {
+    fn from(http: HttpResponse) -> Self {
+        Self {
+            http,
+            patrol_warning: None,
+        }
+    }
+}
+
+impl ExecutedAction {
+    pub(crate) fn summary(&self, label: &str) -> Result<ActionResponseSummary, ActionError> {
+        let mut summary = parse_action_response_summary(&self.http, label)?;
+        if let Some(message) = self.patrol_warning {
+            summary.warnings.push(message.into());
+        }
+        Ok(summary)
+    }
+}
+
 pub(crate) async fn execute_session_action(
     client: &BearerHttpClient,
     config: &sp42_core::WikiConfig,
     action: ValidatedAction<'_>,
     editor: &dyn WikitextEditor,
-) -> Result<HttpResponse, ActionError> {
+) -> Result<ExecutedAction, ActionError> {
     match action {
         ValidatedAction::Rollback {
             title,
@@ -275,6 +303,7 @@ pub(crate) async fn execute_session_action(
                 },
             )
             .await
+            .map(ExecutedAction::from)
         }
         ValidatedAction::Patrol { first, rest } => {
             let token = execute_fetch_token(client, config, TokenKind::Patrol).await?;
@@ -287,7 +316,7 @@ pub(crate) async fn execute_session_action(
                 request.rev_id = rev_id;
                 response = execute_patrol(client, config, &request).await?;
             }
-            Ok(response)
+            Ok(response.into())
         }
         ValidatedAction::Undo { page, after } => {
             let token = execute_fetch_token(client, config, TokenKind::Csrf).await?;
@@ -303,6 +332,7 @@ pub(crate) async fn execute_session_action(
                 },
             )
             .await
+            .map(ExecutedAction::from)
         }
         ValidatedAction::TagCitationNeeded { page, selected } => {
             execute_tag_citation_needed_action(client, config, page, selected).await
@@ -326,7 +356,7 @@ async fn execute_tag_citation_needed_action(
     config: &sp42_core::WikiConfig,
     page: PageEdit<'_>,
     selected_text: SelectedText<'_>,
-) -> Result<HttpResponse, ActionError> {
+) -> Result<ExecutedAction, ActionError> {
     let token = execute_fetch_token(client, config, TokenKind::Csrf).await?;
     let selected_text =
         selected_text.for_execution("selected_text is required for citation tagging")?;
@@ -357,7 +387,7 @@ async fn execute_inline_edit_action(
     target: InlineTarget<'_>,
     replacement: &str,
     editor: &dyn WikitextEditor,
-) -> Result<HttpResponse, ActionError> {
+) -> Result<ExecutedAction, ActionError> {
     let token = execute_fetch_token(client, config, TokenKind::Csrf).await?;
     let updated_text = match target {
         InlineTarget::Node(locator) => {
@@ -437,7 +467,7 @@ pub(crate) async fn save_page_edit(
     token: String,
     text: String,
     summary: String,
-) -> Result<HttpResponse, ActionError> {
+) -> Result<ExecutedAction, ActionError> {
     let save_response = execute_wiki_page_save(
         client,
         config,
@@ -454,11 +484,14 @@ pub(crate) async fn save_page_edit(
         },
     )
     .await?;
-    match save_outcome(&save_response)? {
+    let patrol_warning = match save_outcome(&save_response)? {
         SaveOutcome::Saved { .. } => patrol_original_edit_if_possible(client, config, rev_id).await,
-        SaveOutcome::Unchanged { .. } => {}
-    }
-    Ok(save_response)
+        SaveOutcome::Unchanged { .. } => None,
+    };
+    Ok(ExecutedAction {
+        http: save_response,
+        patrol_warning,
+    })
 }
 
 /// Replace one node-anchored target, mapping editor failures to `editor-*`
@@ -556,7 +589,7 @@ async fn execute_flag_citation_action(
     selected_text: SelectedText<'_>,
     kind: CitationConcernKind,
     reason: Option<&str>,
-) -> Result<HttpResponse, ActionError> {
+) -> Result<ExecutedAction, ActionError> {
     if kind == CitationConcernKind::FailedVerification {
         return Err(ActionError::Execution {
             message: format!(
@@ -646,29 +679,28 @@ async fn patrol_original_edit_if_possible(
     client: &BearerHttpClient,
     config: &sp42_core::WikiConfig,
     rev_id: u64,
-) {
-    if let Ok(patrol_token) = execute_fetch_token(client, config, TokenKind::Patrol).await
-        && let Err(ActionError::Execution {
-            http_status,
-            retryable,
-            ..
-        }) = execute_patrol(
-            client,
-            config,
-            &PatrolRequest {
-                rev_id,
-                token: patrol_token,
-            },
-        )
-        .await
-    {
-        tracing::warn!(
-            rev_id,
-            ?http_status,
-            retryable,
-            "auto-patrol failed; revision left unpatrolled"
-        );
-    }
+) -> Option<&'static str> {
+    let (stage, error) = match execute_fetch_token(client, config, TokenKind::Patrol).await {
+        Err(error) => ("token", error),
+        Ok(token) => match execute_patrol(client, config, &PatrolRequest { rev_id, token }).await {
+            Ok(_) => return None,
+            Err(error) => ("patrol", error),
+        },
+    };
+    let ActionError::Execution {
+        http_status,
+        retryable,
+        ..
+    } = error;
+    tracing::warn!(
+        wiki_id = %config.wiki_id,
+        rev_id,
+        stage,
+        ?http_status,
+        retryable,
+        "auto-patrol failed after a confirmed save"
+    );
+    Some("auto-patrol failed, original revision patrol was not confirmed")
 }
 
 fn build_action_log_entry(

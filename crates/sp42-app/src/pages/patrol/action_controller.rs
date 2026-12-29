@@ -1,9 +1,11 @@
 use std::collections::HashMap;
 
+use crate::components::action_bar::action_available;
 use crate::pages::concurrency::MutationSlot;
 use crate::pages::{accepted_notice, refusal_detail};
 use leptos::prelude::*;
 use sp42_core::{QueuedEdit, SessionActionExecutionRequest, SessionActionKind};
+use sp42_live::{LiveOperatorActionPreflight, build_live_operator_action_preflight};
 use sp42_patrol::LiveOperatorView;
 
 use super::load_controller::LoadMode;
@@ -11,6 +13,7 @@ use crate::platform::auth::execute_dev_auth_action;
 use crate::platform::console;
 
 pub(super) struct PatrolActionController {
+    pub(super) preflight: Memo<Option<LiveOperatorActionPreflight>>,
     pub(super) submit_action: Callback<SessionActionKind>,
     pub(super) set_skip_trigger: WriteSignal<bool>,
     pub(super) action_pending: Memo<bool>,
@@ -41,7 +44,30 @@ pub(super) fn create_patrol_action_controller(
     let (action_status, set_action_status) = signal(String::new());
 
     let action_pending = Memo::new(move |_| input.writes.pending());
-    let submit_action = Callback::new(move |kind| submit(input, kind, set_action_status));
+    let preflight = Memo::new(move |_| {
+        input.view_data.with(|loaded| {
+            loaded.as_ref().map(|view| {
+                let selected = input.selected_rev_id.get();
+                input.selected_edit.with(|edit| {
+                    let Some(edit) = edit.as_ref().filter(|edit| {
+                        Some(edit.event.rev_id) == selected && edit.event.wiki_id == view.wiki_id
+                    }) else {
+                        return LiveOperatorActionPreflight::default();
+                    };
+                    selected_preflight(&view.action_preflight, edit.event.rev_id, || {
+                        build_live_operator_action_preflight(
+                            Some(edit),
+                            &view.capabilities,
+                            &view.action_status,
+                            None,
+                        )
+                    })
+                })
+            })
+        })
+    });
+    let submit_action =
+        Callback::new(move |kind| submit(input, preflight, kind, set_action_status));
     install_skip_effect(
         skip_trigger,
         set_skip_trigger,
@@ -51,6 +77,7 @@ pub(super) fn create_patrol_action_controller(
     );
 
     PatrolActionController {
+        preflight,
         submit_action,
         set_skip_trigger,
         action_pending,
@@ -59,8 +86,23 @@ pub(super) fn create_patrol_action_controller(
     }
 }
 
+// A matching server decision, including a denial, is authoritative. When the
+// operator selects another edit, derive its preflight with the server policy.
+fn selected_preflight(
+    server: &LiveOperatorActionPreflight,
+    revision: u64,
+    for_selection: impl FnOnce() -> LiveOperatorActionPreflight,
+) -> LiveOperatorActionPreflight {
+    if server.selected_rev_id == Some(revision) {
+        server.clone()
+    } else {
+        for_selection()
+    }
+}
+
 fn submit(
     input: PatrolActionControllerInput,
+    preflight: Memo<Option<LiveOperatorActionPreflight>>,
     kind: SessionActionKind,
     set_action_status: WriteSignal<String>,
 ) {
@@ -80,6 +122,14 @@ fn submit(
         set_action_status.set("Select an edit before taking an action.".into());
         return;
     };
+    if !preflight.with_untracked(|current| {
+        current.as_ref().is_some_and(|decision| {
+            decision.selected_rev_id == Some(edit.event.rev_id) && action_available(decision, kind)
+        })
+    }) {
+        set_action_status.set(format!("{} is unavailable for this edit.", kind.label()));
+        return;
+    }
     let note = input.review_note.get_untracked();
     let request = build_action_request(&view, &edit, kind, &note, &input.group_rev_ids);
     log_action_request(&request, &edit);
@@ -228,6 +278,32 @@ fn clear_submitted_note(note: &mut String, submitted: &str) {
 mod tests {
     use super::*;
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn the_active_revision_controls_toolbar_and_keyboard_permissions() {
+        let denied = LiveOperatorActionPreflight {
+            selected_rev_id: Some(12),
+            ..Default::default()
+        };
+        let approved = || LiveOperatorActionPreflight {
+            selected_rev_id: Some(13),
+            recommendations: vec![sp42_live::LiveOperatorActionRecommendation {
+                kind: SessionActionKind::Patrol,
+                request: None,
+                available: true,
+                recommended: true,
+                retry_class: sp42_live::LiveOperatorRetryClass::NotNeeded,
+                reasons: vec![],
+            }],
+            ..Default::default()
+        };
+        let current = selected_preflight(&denied, 12, approved);
+        assert!(!action_available(&current, SessionActionKind::Patrol));
+        let next = selected_preflight(&denied, 13, approved);
+        assert!(action_available(&next, SessionActionKind::Patrol));
+        let back = selected_preflight(&next, 12, || denied);
+        assert!(!action_available(&back, SessionActionKind::Patrol));
+    }
 
     #[wasm_bindgen_test]
     fn only_a_matching_submitted_draft_is_cleared() {

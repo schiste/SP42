@@ -97,6 +97,7 @@ pub fn PatrolSurface() -> impl IntoView {
         set_selected_rev_id,
         reload_after_action: load_action,
     });
+    let preflight = action_controller.preflight;
     let submit_action = action_controller.submit_action;
     let set_skip_trigger = action_controller.set_skip_trigger;
     let action_pending = action_controller.action_pending;
@@ -185,7 +186,7 @@ pub fn PatrolSurface() -> impl IntoView {
                     />
 
                     <ActionFooter
-                        view_data=view_data
+                        preflight=preflight
                         queue=queue_signal
                         review_note=review_note
                         set_review_note=set_review_note

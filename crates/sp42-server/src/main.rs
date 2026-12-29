@@ -22,6 +22,7 @@ mod session_runtime;
 mod state;
 mod static_assets;
 mod storage_routes;
+mod wiki_response;
 mod wikimedia_capabilities;
 
 use std::collections::HashMap;
@@ -821,27 +822,7 @@ pub(crate) async fn fetch_page_wikitext(
         });
     }
 
-    let v: serde_json::Value =
-        serde_json::from_slice(&response.body).map_err(|e| ActionError::Execution {
-            message: format!("page JSON failed: {e}"),
-            code: None,
-            http_status: None,
-            retryable: false,
-        })?;
-
-    // Navigate: query.pages[0].revisions[0].slots.main.content
-    let content = v
-        .pointer("/query/pages/0/revisions/0/slots/main/content")
-        .and_then(serde_json::Value::as_str);
-
-    content
-        .map(ToString::to_string)
-        .ok_or_else(|| ActionError::Execution {
-            message: format!("page content not found for: {title}"),
-            code: Some("missing-content".to_string()),
-            http_status: None,
-            retryable: false,
-        })
+    wiki_response::wikitext(&response.body, title)
 }
 
 async fn capability_report_for_request(

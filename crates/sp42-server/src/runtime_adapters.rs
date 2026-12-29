@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::io;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -38,19 +37,7 @@ pub(crate) fn init_tracing() {
         .try_init();
 }
 
-pub(crate) fn runtime_storage_root() -> PathBuf {
-    std::env::var_os("SP42_RUNTIME_DIR").map_or_else(
-        || {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("..")
-                .join("..")
-                .join(".sp42-runtime")
-        },
-        PathBuf::from,
-    )
-}
-
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct BearerHttpClient {
     client: reqwest::Client,
     access_token: String,
@@ -87,7 +74,7 @@ impl HttpClient for BearerHttpClient {
             builder.body(request.body).send().await
         }
         .map_err(|error| HttpClientError::Transport {
-            message: error.to_string(),
+            message: error.without_url().to_string(),
         })?;
 
         let status = response.status().as_u16();
@@ -101,7 +88,7 @@ impl HttpClient for BearerHttpClient {
             .bytes()
             .await
             .map_err(|error| HttpClientError::InvalidResponse {
-                message: error.to_string(),
+                message: error.without_url().to_string(),
             })?;
 
         Ok(HttpResponse {

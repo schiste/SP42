@@ -318,7 +318,7 @@ async fn main() -> Result<(), std::io::Error> {
         rendered_hunks: Arc::new(RwLock::new(HashMap::new())),
         http_client: build_http_client()?,
         local_oauth: LocalOAuthConfig::load(),
-        runtime_storage_root: runtime_adapters::runtime_storage_root(),
+        runtime_storage_root: config::runtime_storage_root(),
         ingestion_supervisor: Arc::new(RwLock::new(HashMap::new())),
         capability_targets: settings.targets,
         clock: clock.clone(),

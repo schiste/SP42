@@ -29,18 +29,8 @@ pub(crate) async fn disable_response_caching(
     response
 }
 
-pub(crate) fn browser_app_dist_dir() -> PathBuf {
-    std::env::var_os("SP42_APP_DIST_DIR").map_or_else(
-        || {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("..")
-                .join("..")
-                .join("target")
-                .join("dist")
-                .join("sp42-app")
-        },
-        PathBuf::from,
-    )
+pub(crate) fn browser_app_dist_dir() -> &'static std::path::Path {
+    crate::config::APP_DIST.as_path()
 }
 
 fn app_static_dir() -> PathBuf {

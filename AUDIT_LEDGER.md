@@ -30,7 +30,7 @@ Green topics go directly to a worker. For Yellow topics, scope each turn to one 
 - [ ] #2 Memory leaks and resource cleanup — Yellow · A–D verified locally, merge pending
 - [ ] #3 Data fetching, I/O cascades and sequential async work — Yellow · A–D verified locally, merge pending
 - [ ] #6 Over-fetching and payload bloat — Green · A–D verified locally, merge pending
-- [ ] #10 CPU hotspots and render thrashing — Yellow · A recorded
+- [ ] #10 CPU hotspots and render thrashing — Yellow · A–D verified locally, merge pending
 - [ ] #15 Cache invalidation, stampedes and memory bounds — Yellow
 
 ## #4 · Phase A — Discovery manifest
@@ -649,3 +649,16 @@ Additional traces in the same modules
 ### B · Static gate
 
 `scripts/check-hotpaths.py` took 0.12 s for the initial scan. Six negative controls and three safe examples passed. The first 18 reports included two single-actor insert checks in `storage_routes.rs:302,316`. Those scans run once per document so the repeated trust lookup rule applies to live queue ranking. The corrected baseline is 16. Rendering counts, cancellation and match equivalence require runtime tests.
+
+### C · Changes and regression evidence
+
+- `sp42-citation/src/citation/` reuses lazy source normalization across repair, verdict assembly and audit output. Each candidate window stores one row of spans. A bounded reference implementation checked 16,129 sequence pairs, including duplicates and backtrace ties. All 359 citation tests passed. Exact hits bypass source preparation. The 50-anchor, 85% and numeric-token rules are unchanged.
+- `sp42-ui/src/primitives/` accepts reactive headings and inspector visibility, and mounts an opted-in collapsed disclosure on first toggle. `sp42-app/src/` uses keyed append-only pages for immutable report rows. A 102-finding Chromium test correctly failed against the preceding build with 101 active and one collapsed card already rendered. It requires 30 and zero, reaches the last row, then checks the identity and content of an open editor.
+- `sp42-platform/src/` indexes marker and statement lookup, serializes borrowed storage payloads and eliminates suffix case folding. For pairs above 512 KiB or 4,096 detail tokens, compare the changed middle after stripping common edges. Oversized replacements may have coarser hints. All original changed text remains available.
+- `sp42-server/src/` indexes trust and deadlines, shares frame bytes, limits blocking work and moves expensive processing off the async executor. A running CPU task keeps its permit if the caller disconnects. Exact key equality remains authoritative after hashing.
+
+### D · Verification and review
+
+The hot path gate fell from 16 to zero in 0.10 s. The CSS gate now recognizes Leptos reactive class directives and still rejects commented examples. All other source checks, clone detection (1.25% of lines), secret scan, dependency checks and eight service worker tests passed. Host Clippy caught a 25,464-byte future. After boxing the offloaded JSON work the host build, 1,408 tests and strict workspace Clippy passed, with one live test ignored. All 161 Wasm tests passed, including repeated-arrival and 200-row selection tests. Release size was 1,592,312 bytes raw and 668,761 gzip. Chromium reached all 102 findings with the same editor node and unsaved draft, plus passed the previous overlap, stream-limit, session and disposal tests. Review checked exact score and trust ordering, expiration at equality, cancellation ownership, cold/warm JSON shapes and quote evidence offsets.
+
+A separate strict Wasm-target Clippy run outside the existing CI suite still reports 132 findings across the app plus a target-dependent file-drop lint in `sp42-types`. Track these for correction before the final grade assessment.

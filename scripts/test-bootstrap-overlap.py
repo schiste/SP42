@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Prove the production Wasm starts all diagnostics before any can finish."""
+"""Exercise bootstrap overlap and optionally count report rows in the production Wasm."""
+import json
 import shutil
 import subprocess
 import sys
@@ -20,8 +21,49 @@ class Fixture(SimpleHTTPRequestHandler):
     def log_message(self, fmt, *args):
         return
 
+    def reply(self, body, mime='application/json'):
+        self.send_response(200)
+        self.send_header('Content-Type', mime)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        path = urlsplit(self.path).path
+        if not self.server.render:
+            return self.send_error(404)
+        body = self.rfile.read(min(int(self.headers.get('Content-Length', '0')), 4096))
+        if path in ('/render-failed', '/render-passed'):
+            with self.server.arrivals:
+                if path == '/render-failed':
+                    self.server.failure = body.decode('utf-8', 'replace') or 'Browser error'
+                self.server.complete = True
+                self.server.arrivals.notify_all()
+            return self.reply(b'{}')
+        if path != '/dev/citation/verify-page':
+            return self.send_error(404)
+        findings = [
+            dict(kind='citation_verdict', verdict='supported' if i == 102 else 'not_supported',
+                 agreement=dict(panel_size=3, winner_votes=3), claim=f'Claim number {i}.',
+                 provenance=dict(url='https://example.org/a', content_hash='hash', fetched_at=0, http_status=200),
+                 grounding=dict(kind='source_fetched', source_hash='hash'), use_site_ordinal=i,
+                 ref_id=f'cite_note-{i}', source_excerpt=f'Evidence {i}.', schema_version=1)
+            for i in range(1, 103)
+        ]
+        stats = dict(refs_seen=102, use_sites_verified=102, skipped=0, extraction_failures=0,
+                     supported=1, partial=0, not_supported=101, source_unavailable=0,
+                     source_unavailable_unreachable=0, source_unavailable_unusable=0)
+        report = dict(wiki_id='frwiki', rev_id=124, title='Fixture article', findings=findings,
+                      skipped=[], extraction_failures=[], stats=stats)
+        self.reply(json.dumps(report).encode())
+
     def do_GET(self):
         path = urlsplit(self.path).path
+        if self.server.render and path == '/runtime-config.js':
+            return self.reply(Path(__file__).with_name('test-report-render.js').read_bytes(), 'text/javascript')
+        if self.server.render and path == '/auth/session':
+            return self.reply(json.dumps(dict(authenticated=True, oauth_client_ready=True, scopes=[],
+                                              local_token_available=False, username='Fixture', csrf_token='test')).encode())
         if path in READS:
             with self.server.arrivals:
                 self.server.started.append(path)
@@ -46,7 +88,10 @@ def main():
         server.arrivals = threading.Condition()
         server.started = []
         server.finished = set()
-        server.release = False
+        server.render = '--render' in sys.argv
+        server.complete = False
+        server.failure = None
+        server.release = server.render
         worker = threading.Thread(target=server.serve_forever)
         worker.start()
         try:
@@ -55,6 +100,13 @@ def main():
                                    f'http://127.0.0.1:{server.server_port}/']) as browser:
                 try:
                     with server.arrivals:
+                        if server.render:
+                            if not server.arrivals.wait_for(lambda: server.complete, 45):
+                                sys.exit('Report fixture timed out')
+                            if server.failure:
+                                sys.exit(server.failure)
+                            print('102 findings, bounded initial render, deferred group and preserved editor passed')
+                            return
                         server.arrivals.wait_for(lambda: len(server.started) >= len(READS), 20)
                         if sorted(server.started) != sorted(READS):
                             sys.exit(f'Diagnostics did not overlap exactly once: {server.started}')

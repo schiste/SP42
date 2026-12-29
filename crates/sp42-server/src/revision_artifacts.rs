@@ -123,10 +123,11 @@ fn scoped_query<'a>(
 
 async fn request_access(
     state: &AppState,
+    wiki_id: &str,
     headers: &HeaderMap,
 ) -> Result<RevisionAccess, (StatusCode, Json<serde_json::Value>)> {
     let session = current_session_snapshot(state, headers, true).await;
-    RevisionAccess::resolve(state, session.as_ref())
+    RevisionAccess::resolve(state, session.as_ref(), wiki_id)
         .ok_or_else(|| unauthorized_error("No authenticated Wikimedia session is active."))
 }
 
@@ -135,7 +136,7 @@ pub(crate) async fn get_revision_diff(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
-    let access = request_access(&state, &headers).await?;
+    let access = request_access(&state, &wiki_id, &headers).await?;
     let config = config_for_state_wiki(&state, &wiki_id)?;
     let diff = fetch_revision_diff_by_ids(&state, &access, &config, rev_id, old_rev_id)
         .await
@@ -155,7 +156,7 @@ pub(crate) async fn get_revision_content_diff(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
-    let access = request_access(&state, &headers).await?;
+    let access = request_access(&state, &wiki_id, &headers).await?;
     let config = config_for_state_wiki(&state, &wiki_id)?;
     let report = fetch_revision_content_diff_by_ids(&state, &access, &config, rev_id, old_rev_id)
         .await
@@ -175,7 +176,7 @@ pub(crate) async fn get_revision_media_diff(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
-    let access = request_access(&state, &headers).await?;
+    let access = request_access(&state, &wiki_id, &headers).await?;
     let config = config_for_state_wiki(&state, &wiki_id)?;
     let report = fetch_revision_media_diff_by_ids(&state, &access, &config, rev_id, old_rev_id)
         .await
@@ -195,7 +196,7 @@ pub(crate) async fn get_rendered_hunk_preview(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
-    let access = request_access(&state, &headers).await?;
+    let access = request_access(&state, &wiki_id, &headers).await?;
     let config = config_for_state_wiki(&state, &wiki_id)?;
     let preview = fetch_rendered_hunk_preview_by_ids(
         &state, &access, &config, rev_id, old_rev_id, hunk_index,

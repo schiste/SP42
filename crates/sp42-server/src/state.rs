@@ -151,6 +151,7 @@ pub(crate) type SharedIngestionSupervisor =
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct RevisionKey {
     pub(crate) generation: u64,
+    grant: u64,
     pub(crate) wiki_id: String,
     rev_id: u64,
     old_rev_id: u64,
@@ -158,41 +159,33 @@ pub(crate) struct RevisionKey {
 }
 
 pub(crate) struct RevisionAccess {
-    permission_epoch: u64,
+    grant: Arc<WikiGrant>,
     pub(crate) token: String,
     pub(crate) owner: Option<Arc<SessionCache>>,
 }
 
 impl RevisionAccess {
-    pub(crate) fn resolve(state: &AppState, session: Option<&SessionSnapshot>) -> Option<Self> {
-        match session {
-            Some(session) => {
-                session
-                    .capability_cache
-                    .revisions
-                    .get_or_init(|| Arc::downgrade(&state.revisions));
-                Some(Self {
-                    permission_epoch: session
-                        .capability_cache
-                        .permission_epoch
-                        .load(Ordering::Acquire),
-                    token: session.access_token.clone(),
-                    owner: Some(Arc::clone(&session.capability_cache)),
-                })
-            }
-            None => state.shared_local_access_token().map(|token| Self {
-                permission_epoch: 0,
-                token: token.to_owned(),
-                owner: None,
-            }),
-        }
+    pub(crate) fn resolve(
+        state: &AppState,
+        session: Option<&SessionSnapshot>,
+        wiki_id: &str,
+    ) -> Option<Self> {
+        let (owner, token) = match session {
+            Some(session) => (&session.capability_cache, session.access_token.as_str()),
+            None => (&state.capability_cache, state.shared_local_access_token()?),
+        };
+        owner
+            .revisions
+            .get_or_init(|| Arc::downgrade(&state.revisions));
+        Some(Self {
+            grant: owner.grant(wiki_id, state.clock.now_ms()),
+            token: token.to_owned(),
+            owner: Some(Arc::clone(owner)),
+        })
     }
 
     pub(crate) fn active(&self) -> bool {
-        self.owner.as_ref().is_none_or(|owner| {
-            owner.active()
-                && owner.permission_epoch.load(Ordering::Acquire) == self.permission_epoch
-        })
+        self.owner.as_ref().is_none_or(|owner| owner.active()) && self.grant.active()
     }
 
     pub(crate) async fn check(&self, state: &AppState) -> Result<(), String> {
@@ -214,6 +207,7 @@ impl RevisionAccess {
         hunk: Option<usize>,
     ) -> RevisionKey {
         RevisionKey {
+            grant: self.grant.id,
             generation: self.owner.as_ref().map_or(0, |owner| owner.generation),
             wiki_id: wiki_id.into(),
             rev_id,
@@ -225,7 +219,10 @@ impl RevisionAccess {
     #[cfg(test)]
     pub(crate) fn fixture() -> Self {
         Self {
-            permission_epoch: 0,
+            grant: Arc::new(WikiGrant {
+                id: 0,
+                valid: AtomicBool::new(true),
+            }),
             token: "fixture".into(),
             owner: None,
         }
@@ -275,9 +272,16 @@ impl Default for RevisionStore {
 
 #[derive(Debug)]
 pub(crate) struct IngestionSupervisorSnapshot {
+    pub(crate) grant: Option<Arc<WikiGrant>>,
     pub(crate) status: LiveIngestionSupervisorStatus,
     /// Events in supervisor rank order. Live views rescore them using their own policy.
     pub(crate) batch: RecentChangesBatch,
+}
+
+impl IngestionSupervisorSnapshot {
+    pub(crate) fn visible(&self) -> bool {
+        self.grant.as_ref().is_none_or(|grant| grant.active())
+    }
 }
 
 pub(crate) async fn supervisor_snapshot_for_wiki(
@@ -285,7 +289,10 @@ pub(crate) async fn supervisor_snapshot_for_wiki(
     wiki_id: &str,
 ) -> Option<Arc<IngestionSupervisorSnapshot>> {
     let guard = state.ingestion_supervisor.read().await;
-    guard.get(wiki_id).cloned()
+    guard
+        .get(wiki_id)
+        .filter(|snapshot| snapshot.visible())
+        .cloned()
 }
 
 /// One stored session plus its poll wake-up channel. `notify_one` stores a
@@ -376,6 +383,7 @@ pub(crate) struct CachedCapabilityReport {
 /// from retired work without putting a bearer in a key.
 #[derive(Debug)]
 pub(crate) struct WikiGrant {
+    pub(crate) id: u64,
     valid: AtomicBool,
 }
 
@@ -422,7 +430,6 @@ impl Reports {
 /// A fresh owner for each sign-in. Snapshots can outlive a logout, but
 /// cannot repopulate the retired owner's reports.
 pub(crate) struct SessionCache {
-    permission_epoch: AtomicU64,
     grants: std::sync::Mutex<BoundedCache<String, RegisteredGrant>>,
     revisions: OnceLock<Weak<RevisionStore>>,
     generation: u64,
@@ -436,7 +443,6 @@ impl Default for SessionCache {
         static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
         Self {
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
-            permission_epoch: AtomicU64::new(0),
             grants: std::sync::Mutex::new(BoundedCache::new(128, 64 * 1024, 5 * 60_000)),
             revisions: OnceLock::new(),
             active: AtomicBool::new(true),
@@ -466,12 +472,14 @@ impl SessionCache {
     }
 
     pub(crate) fn grant(&self, wiki_id: &str, now: i64) -> Arc<WikiGrant> {
+        static NEXT_GRANT: AtomicU64 = AtomicU64::new(1);
         let mut grants = self.grants.lock().expect("grants");
         let key = wiki_id.to_owned();
         if let Some(scope) = grants.get(&key, now) {
             return Arc::clone(&scope.0);
         }
         let grant = Arc::new(WikiGrant {
+            id: NEXT_GRANT.fetch_add(1, Ordering::Relaxed),
             valid: AtomicBool::new(self.active()),
         });
         let bytes = key.len().saturating_add(std::mem::size_of::<WikiGrant>());
@@ -517,7 +525,6 @@ impl SessionCache {
         // Admission uses the same mutex. A new request cannot observe a
         // replacement grant before the previous owner's values are gone.
         let mut grants = self.grants.lock().expect("grants");
-        self.permission_epoch.fetch_add(1, Ordering::Release);
         drop(grants.remove(&wiki_id.to_owned()));
         self.probes
             .invalidate(&wiki_id.to_owned(), || self.evict(wiki_id));
@@ -654,6 +661,29 @@ impl fmt::Debug for SessionSnapshot {
 #[cfg(test)]
 mod tests {
     use super::{PendingOAuthLogin, SessionCache, SessionSnapshot, StoredSession};
+
+    #[test]
+    fn grant_reuse_is_bounded_and_eviction_retires_waiters() {
+        let owner = SessionCache::default();
+        let initial = owner.grant("wiki0", 10);
+        assert_eq!(owner.grant("wiki0", 11).id, initial.id);
+        for i in 1..=128 {
+            assert!(owner.grant(&format!("wiki{i}"), 11).active());
+        }
+        assert!(!initial.active());
+        let next = owner.grant("wiki0", 12);
+        assert_ne!(next.id, initial.id);
+        assert_ne!(owner.grant("wiki0", 12 + 5 * 60_000).id, next.id);
+        assert!(!next.active());
+        let current = owner.grant("wiki0", 5 * 60_013);
+        let other = owner.grant("wiki1", 5 * 60_013);
+        owner.invalidate("wiki0");
+        assert!(!current.active());
+        assert!(other.active());
+        owner.retire();
+        assert!(!other.active());
+        assert!(!owner.grant("wiki1", 5 * 60_014).active());
+    }
 
     #[test]
     fn bounded_reports_reject_failed_seeds_and_clock_rollback() {

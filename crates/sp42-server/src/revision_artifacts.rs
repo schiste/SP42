@@ -405,15 +405,15 @@ async fn resolve_entity_labels(
             "entity label lookup",
         )
         .await;
-    match body {
-        Ok(body) => parse_labels(&body, "en")
-            .map(sp42_core::WikibaseLabels::into_map)
-            .unwrap_or_default(),
-        Err(error) => {
-            warn!(error, "entity label lookup failed; rendering raw ids");
-            BTreeMap::new()
-        }
-    }
+    let Ok(body) = body else {
+        warn!("entity label lookup failed, rendering raw ids");
+        return BTreeMap::new();
+    };
+    let Ok(labels) = parse_labels(&body, "en") else {
+        warn!("malformed entity labels, rendering raw ids");
+        return BTreeMap::new();
+    };
+    labels.into_map()
 }
 
 fn revision_artifact_cache_key(wiki_id: &str, rev_id: u64, old_rev_id: u64) -> String {

@@ -263,7 +263,10 @@ where
         && !us.archive_urls.is_empty()
     {
         for archive in &us.archive_urls {
-            if let Ok(body) = fetch_source(fetch_client, archive.as_str()).await {
+            if let Ok(body) = fetch_source(fetch_client, archive.as_str())
+                .await
+                .inspect_err(|error| super::fallback::report("archive fetch", error))
+            {
                 let mut alt_request = us.request.clone();
                 alt_request.source_url = archive.clone();
                 let mut alt_opts = options.clone();
@@ -282,6 +285,7 @@ where
                     alt_opts,
                 )
                 .await
+                .inspect_err(|error| super::fallback::report("archive verification", error))
                     && !matches!(alt.finding.verdict, CitationVerdict::SourceUnavailable)
                 {
                     // The verdict came from the archive; record the unreachable live
@@ -817,12 +821,15 @@ where
         })
         .await;
         for (url, result) in fetched {
-            let source = result.unwrap_or_else(|_| FetchedSource {
-                text: String::new(),
-                status: 0,
-                content_type: String::new(),
-                raw_html: None,
-                book_snippet: false,
+            let source = result.unwrap_or_else(|error| {
+                super::fallback::report("source prefetch", &error);
+                FetchedSource {
+                    text: String::new(),
+                    status: 0,
+                    content_type: String::new(),
+                    raw_html: None,
+                    book_snippet: false,
+                }
             });
             retained_bytes += prefetch_retained_bytes(&source);
             bodies.insert(url, source);

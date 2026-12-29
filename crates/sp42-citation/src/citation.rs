@@ -35,6 +35,57 @@ pub mod verdict;
 pub mod verify;
 pub mod voting;
 
+// Optional lookups and recovery attempts retain their domain-specific
+// outcomes. Their diagnostics must never include a source URL or model text.
+mod fallback {
+    use crate::errors::CitationVerificationError;
+    use sp42_types::{HttpClient, HttpClientError, HttpRequest};
+
+    pub(super) async fn metadata<C: HttpClient + ?Sized, T>(
+        client: &C,
+        request: HttpRequest,
+        operation: &'static str,
+        decode: impl FnOnce(&[u8]) -> Option<T>,
+    ) -> Option<T> {
+        match client.execute(request).await {
+            Ok(response) if (200..300).contains(&response.status) => {
+                let result = decode(&response.body);
+                if result.is_none() {
+                    tracing::debug!(operation, "no usable citation metadata in response");
+                }
+                result
+            }
+            Ok(response) => {
+                tracing::debug!(
+                    operation,
+                    status = response.status,
+                    "citation metadata unavailable"
+                );
+                None
+            }
+            Err(error) => {
+                let reason = match error {
+                    HttpClientError::Transport { .. } => "transport",
+                    HttpClientError::InvalidResponse { .. } => "invalid response",
+                    HttpClientError::StatePoisoned { .. } => "client state",
+                };
+                tracing::debug!(operation, reason, "citation metadata request failed");
+                None
+            }
+        }
+    }
+
+    pub(super) fn report(operation: &'static str, error: &CitationVerificationError) {
+        let reason = match error {
+            CitationVerificationError::InvalidRequest { .. } => "invalid request",
+            CitationVerificationError::InvalidResponse { .. } => "upstream failure",
+            CitationVerificationError::SourceUnavailable { .. } => "source unavailable",
+            CitationVerificationError::Json(_) => "serialization",
+        };
+        tracing::warn!(operation, reason, "citation verification used a fallback");
+    }
+}
+
 // The lookup and extraction steps share these contracts with their callers.
 mod contracts {
     use serde::{Deserialize, Serialize};

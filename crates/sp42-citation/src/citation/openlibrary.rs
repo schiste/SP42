@@ -469,14 +469,13 @@ async fn fetch_scan_availability<C>(
 where
     C: HttpClient + ?Sized,
 {
-    let response = client
-        .execute(build_scan_availability_request(identifier))
-        .await
-        .ok()?;
-    if !(200..300).contains(&response.status) {
-        return None;
-    }
-    parse_scan_availability(&response.body)
+    super::fallback::metadata(
+        client,
+        build_scan_availability_request(identifier),
+        "scan availability",
+        parse_scan_availability,
+    )
+    .await
 }
 
 #[cfg(test)]

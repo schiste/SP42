@@ -12,7 +12,7 @@ use sp42_ui::{
 };
 
 use super::{LoadState, concurrency::ReadSlot};
-use crate::components::ui_children;
+use crate::components::{on_text_input, ui_children};
 use crate::platform::article::fetch_article_inventory;
 use crate::platform::config::selected_wiki_id;
 
@@ -60,7 +60,7 @@ pub fn ArticleSurface() -> impl IntoView {
                                     .with_value(Signal::derive(move || wiki_id.get()))
                                     .with_width(Width::Short)
                                     .with_density(Density::Compact)
-                                    .on_input(move |ev| set_wiki_id.set(input_value(&ev)))
+                                    .on_input(on_text_input(move |value| set_wiki_id.set(value)))
                             )}
                         }.into_any()),
                     ))}
@@ -73,7 +73,7 @@ pub fn ArticleSurface() -> impl IntoView {
                                     .with_placeholder("Article title")
                                     .with_width(Width::Full)
                                     .with_density(Density::Compact)
-                                    .on_input(move |ev| set_title.set(input_value(&ev)))
+                                    .on_input(on_text_input(move |value| set_title.set(value)))
                             )}
                         }.into_any()),
                     ))}
@@ -318,14 +318,4 @@ fn inventory_summary(inventory: &ArticleInventory) -> Vec<(&'static str, String)
         ),
         ("Media", inventory.media_count().to_string()),
     ]
-}
-
-#[cfg(target_arch = "wasm32")]
-fn input_value(ev: &leptos::ev::Event) -> String {
-    use wasm_bindgen::JsCast;
-
-    ev.target()
-        .and_then(|target| target.dyn_into::<web_sys::HtmlInputElement>().ok())
-        .map(|element| element.value())
-        .unwrap_or_default()
 }

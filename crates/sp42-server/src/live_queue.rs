@@ -142,7 +142,7 @@ pub(crate) async fn load_live_operator_bootstrap(
             )
         })
         .await;
-    let access = RevisionAccess::resolve(state, session.as_ref())
+    let access = RevisionAccess::resolve(state, session.as_ref(), wiki_id)
         .ok_or_else(|| unauthorized_error("No authenticated Wikimedia session is active."))?;
     let config = resolved_wiki_config(state, wiki_id).map_err(gateway_error)?;
     let (capabilities, stream_status) = tokio::join!(

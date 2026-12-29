@@ -125,6 +125,8 @@ pub(crate) async fn supervisor_snapshot_iteration(
         }
     };
 
+    // Capture before the request so a concurrent denial also fences a late success.
+    let grant = state.capability_cache.grant(wiki_id, state.clock.now_ms());
     let poll_result = perform_supervisor_poll(state, wiki_id, &config, access_token).await;
 
     match poll_result {
@@ -140,6 +142,7 @@ pub(crate) async fn supervisor_snapshot_iteration(
                 );
             }
             IngestionSupervisorSnapshot {
+                grant: Some(grant),
                 status: LiveIngestionSupervisorStatus {
                     wiki_id: wiki_id.to_string(),
                     active: true,
@@ -185,6 +188,7 @@ pub(crate) fn supervisor_inactive_snapshot(
     note: String,
 ) -> IngestionSupervisorSnapshot {
     IngestionSupervisorSnapshot {
+        grant: None,
         status: LiveIngestionSupervisorStatus {
             wiki_id: wiki_id.to_string(),
             active: false,
@@ -218,7 +222,9 @@ pub(crate) async fn perform_supervisor_poll(
     ),
     sp42_core::BacklogRuntimeError,
 > {
-    let client = BearerHttpClient::new(state.http_client.clone(), access_token);
+    let client = BearerHttpClient::new(state.http_client.clone(), access_token).on_denial(
+        crate::session_runtime::revoke_grant(&state.capability_cache, wiki_id),
+    );
     let storage = runtime_storage_for(state);
     let lease = lock_poll(&storage, wiki_id).await?;
     let mut backlog_runtime = BacklogRuntime::new(
@@ -251,6 +257,40 @@ pub(crate) async fn perform_supervisor_poll(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn denial_hides_previous_queue_before_the_next_poll_finishes() {
+        use crate::state::supervisor_snapshot_for_wiki;
+
+        let state = crate::tests::test_state();
+        let wiki = "frwiki";
+        let now = state.clock.now_ms();
+        let mut snapshot = supervisor_inactive_snapshot(
+            wiki,
+            1_000,
+            0,
+            now,
+            Some(now),
+            String::new(),
+            String::new(),
+        );
+        snapshot.grant = Some(state.capability_cache.grant(wiki, now));
+        snapshot.status.active = true;
+        snapshot.status.last_error = None;
+        state
+            .ingestion_supervisor
+            .write()
+            .await
+            .insert(wiki.into(), Arc::new(snapshot));
+
+        crate::session_runtime::revoke_grant(&state.capability_cache, "enwiki")();
+        assert!(supervisor_snapshot_for_wiki(&state, wiki).await.is_some());
+        crate::session_runtime::revoke_grant(&state.capability_cache, wiki)();
+        assert!(supervisor_snapshot_for_wiki(&state, wiki).await.is_none());
+        // A new grant cannot revive a snapshot produced with the old one.
+        assert!(state.capability_cache.grant(wiki, now).active());
+        assert!(supervisor_snapshot_for_wiki(&state, wiki).await.is_none());
+    }
 
     #[tokio::test]
     async fn runtime_inspection_uses_supervisor_cursor_when_backlog_is_missing() {

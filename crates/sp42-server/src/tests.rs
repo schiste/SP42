@@ -85,7 +85,7 @@ pub(crate) fn test_state() -> AppState {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     AppState {
         operations: Arc::default(),
-        capability_cache: Arc::default(),
+        capability_cache: Arc::new(crate::state::SessionCache::local()),
         sessions: Arc::default(),
         pending_oauth_logins: Arc::default(),
         revisions: Arc::default(),
@@ -2547,7 +2547,11 @@ async fn entity_labels_are_requested_once_by_content_only_with_raw_id_fallback()
                     assert_eq!(query["ids"], "P31");
                     assert_eq!(query["props"], "labels");
                     if lookups.fetch_add(1, Ordering::SeqCst) == 1 {
-                        return (StatusCode::FORBIDDEN, Json(serde_json::Value::Null));
+                        // A transient failure permits raw IDs and retry on the next request.
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::Value::Null),
+                        );
                     }
                     return (
                         StatusCode::OK,
@@ -2801,8 +2805,9 @@ async fn logout_fences_a_delayed_revision_fill() {
         crate::session_runtime::session_snapshot_and_count(&state, Some(id.clone()), true)
             .await
             .0;
-    let access = crate::state::RevisionAccess::resolve(&state, session.as_ref()).unwrap();
     let config = wiki_config_for_backend(&url);
+    let access =
+        crate::state::RevisionAccess::resolve(&state, session.as_ref(), &config.wiki_id).unwrap();
     let request = crate::revision_artifacts::fetch_revision_diff_by_ids(
         &state, &access, &config, 123_456, 123_455,
     );

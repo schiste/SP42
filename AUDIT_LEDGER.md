@@ -23,7 +23,7 @@ Green topics go directly to a worker. For Yellow topics, scope each turn to one 
 - [ ] #1 Implicit state machines and lifecycle flags — Red · A–D verified locally, merge pending
 - [ ] #7 Error swallowing and silent failures — Green · A–D verified locally, merge pending
 - [ ] #8 Races and concurrency hazards — Red · A–D verified locally, merge pending
-- [ ] #9 Duplicate business logic and semantic drift — Red
+- [ ] #9 Duplicate business logic and semantic drift — Red · A recorded
 
 ## Wave 4 · Latency, CPU and memory
 
@@ -462,3 +462,32 @@ The static check rejected 22 sites in 0.12 s. These include the unscoped wiki-su
 - The regular release initially measured 1,842,971 raw bytes. Binaryen function merging with reference types and Wasm GC reduced it to 1,751,030 raw and 704,218 gzip within unchanged ceilings. Tested current Chromium and Node 24. Older WebViews without Wasm GC support may reject this output. No change to HTTP routes, public schemas or persisted formats.
 - All 1,331 host and 128 Wasm tests passed, with one live test ignored. Each ten-request action and repair race produced one upstream save and nine conflicts. Ten concurrent ledger appends preserved an outside edit. Ten filtered polls left the shared checkpoint intact. Real bind success, occupied port, cancellation and two readiness unit tests passed. A Chromium fixture saw nine aborts, one logout for ten clicks, no stale identity and no recursive 401. Retry, light mobile and dark desktop smoke checks passed.
 - Locked build, strict Clippy, formatting, static checks (22 to zero for concurrency, 0.11 s), release configuration and diff review passed. Review checked cancellation while waiting, credential changes and error propagation. Full GTK packaging and lead review remain separate checks.
+
+## #9 A · Shared business policies
+
+Snapshot `98b2c11`. Locations below omit `crates/sp42-` and the crate's `src/`. A jscpd 5.5.0 discovery run at 60 tokens and 2% found 231 pairs at 3.1% including fixtures. Production Rust contained 94 pairs at 1.89% of lines. This passes the threshold but misses semantic differences. Check the rules below separately.
+
+| Location | Drift and impact | Target interface |
+|---|---|---|
+| `cli/main.rs:2849–2881,2989–3026,3078–3115,3151–3175,3206–3213` | Four bootstraps. The action POST only sends a cookie, unlike the page and repair commands. | One private bridge session constructor and authenticated POST builder. Require both credentials before sending. Keep public proposals separate. |
+| `server/action_routes.rs:62–67`, `citation_routes.rs:204–209,318–323,481–486`, `review_routes.rs:89–99`, `session_runtime.rs:90–104` | Touching the session before checking CSRF extends idle lifetime on refusal. | Require checked snapshot before updating last seen or reserving writes. Preserve existing status and refusal reasons. |
+| `server/auth_routes.rs:251–266,443–462`, `oauth_runtime.rs:117–174` | Separate logout implementations and authorization grants can drift. | Share checked removal and grant construction, preserve pending callback and distinct responses. |
+| `server/action_routes.rs:119–143,171–191,966–984`, `citation_routes.rs:463–473,519–545` | Permission denial and no-change success classification duplicated in history and responses. | One edit check and execution summary, retain route-specific preview and refusal text. |
+| `server/citation_routes.rs:212–246,332–355`, `review_routes.rs:115–147` | Repeated pin and read steps risk mixing revisions. | Share revision resolution and extraction while preserving explicit revision, URL and latest rules for each command. |
+| `server/main.rs:667–747`, `storage_routes.rs:152–217` | Two projections of public logical document names. | Reuse a public subset mapping without extending public access. |
+| `app/components/action_bar.rs:22–39,58–86`, `pages/patrol/{view_components.rs:545,keyboard_controller.rs:18,action_controller.rs:62}` | Raw rights or stale preflight can enable an action for a different revision. Keyboard dispatch skips the UI decision. | One current-revision preflight for rendering and submission. Honor server denials and use the domain builder on selection changes. |
+| `live/live_operator.rs:83,89,125–130,189–199`, `app/platform/live.rs:28–38`, `server/live_queue.rs:48` | Two flags fail to round-trip. Tag and continuation delimiters can introduce extra query fields. | One encoded query renderer preserving keys, supported separators and explicit user choices. |
+| `live/recent_changes.rs:264,288`, `stream_ingestor.rs:150,226`, `app/pages/patrol/eventstream_controller.rs:73,133–156`, `platform/types.rs:51–59` | Numeric usernames and IPv6 misclassified. A large addition is reported as removal, and temporary users as anonymous. | Standard editor conversion and one delta calculation. Preserve entity exemption and existing weights. |
+| `app/pages/patrol/{action_controller.rs:168,queue_controller.rs:146}`, `components/{context_header.rs:45,queue_column.rs:35}`, `platform/review_workbench.rs:207` | Handwritten labels can repeat the temporary marker. | Use stable editor label and retain one role indicator. |
+| `platform/diff_engine.rs:952,1131`, `article_inventory.rs:247`, `media_diff.rs:304–385` | An all-equals line can panic while slicing a heading. Independent scanners can disagree about nesting and move matches. | Private checked heading, top-level delimiter and normalized hunk helpers. |
+| `platform/training_data.rs:73–78`, `review_workbench.rs:91–112`, `patrol/{operator_summary.rs:65,patrol_session_digest.rs:74,228,patrol_scenario_report.rs:474,shell_state.rs:293,323}`, `reporting/debug_snapshot.rs:196`, `devtools/surface.rs:431`, `app/inspector.rs:78`, `cli/main.rs:2437` | Multiline quoted notes overcount training rows. | Count records from the paired JSONL or the canonical summary. Test quoted newlines. |
+| `patrol/operator_summary.rs:45,109,249`, `patrol_session_digest.rs:54,118,244`, `shell_state.rs:70` | Repeated selection, summary and severity logic. | Reuse the operator projection and preserve distinct report headings. |
+| `types/timestamp.rs:82–109`, `assessment/ga_appendix.rs:86,560,655`, `citation/bare_url_repair.rs:301`, `server/storage_routes.rs:702`, `action_routes.rs:371,616,749–798` | Four UTC conversions and a second clock can choose different dates. Source and archive annotations also repeat. | Use the canonical civil date and injected execution time. Keep public wrappers, locale and per-report presentation. |
+| `app/components/{patrol_scenario_panel.rs:272,patrol_session_digest_panel.rs:135,shell_state_panel.rs:178,diff_viewer.rs:963,1086,1328,rendered_highlight.rs:93}` | Independent severity labels and selection insertion logic. | Shared presentation decisions, selection handler and newline splitter. |
+| `app/pages/{article.rs:324,citation.rs:1208,patrol/view_components.rs:562}`, `components/filter_bar.rs:321`, `platform/{live.rs:49,85,article.rs:15,coordination.rs:252,debug.rs:88}` | Repeated input handling and typed GET decoding can diverge on absent input and transport failures. | Shared typed adapters, preserve request-specific labels and specialized parsers. |
+
+**Planner review.** Approved private helpers, existing shared methods and a standard conversion on the existing editor type. No changed published exports or wire models. Keep independent DTO shapes, primitive prop builders, simple layout wrappers, test fixtures, intentional second reads before writes, inverse timestamp parsing and separate SSE/WebSocket events. No billing, JavaScript date or currency formatting policy found. Test permission denial, clock boundaries, filter round trips, editor classification, malformed headings and multiline training labels.
+
+### #9 B · Policy and copy detection
+
+The combined run on production sources took 0.58 s and rejected 34 policy sites. A synthetic duplicate pair failed jscpd at 50% against the 2% limit. The check omits test modules, preserves production items after inline tests, and checks for ad-hoc browser formatters. CI tooling uses jscpd 5.5.0 (MIT) from an isolated npm lock with lifecycle scripts disabled. The tool uses one platform-specific binary on Linux. It does not enter the application bundle.

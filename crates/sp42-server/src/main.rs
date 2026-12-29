@@ -450,39 +450,23 @@ async fn handle_socket(socket: WebSocket, wiki_id: String, actor: Option<String>
             break;
         };
 
-        match message {
-            Message::Binary(bytes) => {
-                let payload = sanitize_coordination_payload(bytes.to_vec(), actor.as_deref());
-                state
-                    .coordination
-                    .publish(
-                        &wiki_id,
-                        CoordinationEnvelope {
-                            sender_id: client_id,
-                            payload,
-                        },
-                    )
-                    .await;
-            }
-            Message::Text(text) => {
-                let payload = sanitize_coordination_payload(
-                    text.as_str().as_bytes().to_vec(),
-                    actor.as_deref(),
-                );
-                state
-                    .coordination
-                    .publish(
-                        &wiki_id,
-                        CoordinationEnvelope {
-                            sender_id: client_id,
-                            payload,
-                        },
-                    )
-                    .await;
-            }
+        let payload = match message {
+            Message::Binary(bytes) => bytes.to_vec(),
+            Message::Text(text) => text.as_str().as_bytes().to_vec(),
             Message::Close(_) => break,
-            Message::Ping(_) | Message::Pong(_) => {}
-        }
+            Message::Ping(_) | Message::Pong(_) => continue,
+        };
+        state
+            .coordination
+            .publish_as(
+                &wiki_id,
+                CoordinationEnvelope {
+                    sender_id: client_id,
+                    payload,
+                },
+                actor.as_deref(),
+            )
+            .await;
     }
 
     send_task.abort();
@@ -1075,37 +1059,6 @@ async fn store_capabilities_for_session(
 
 fn cache_is_fresh(cache: &CachedCapabilityReport, current_time_ms: i64) -> bool {
     current_time_ms.saturating_sub(cache.fetched_at_ms) < CAPABILITY_CACHE_TTL_MS
-}
-
-fn sanitize_coordination_payload(payload: Vec<u8>, actor: Option<&str>) -> Vec<u8> {
-    let Some(actor) = actor else {
-        return payload;
-    };
-    let Ok(message) = sp42_coordination::decode_message(&payload) else {
-        warn!("received undecodable coordination payload while rewriting actor");
-        return payload;
-    };
-    let rewritten = match message {
-        sp42_coordination::CoordinationMessage::ActionBroadcast(mut action) => {
-            action.actor = actor.to_string();
-            sp42_coordination::CoordinationMessage::ActionBroadcast(action)
-        }
-        sp42_coordination::CoordinationMessage::EditClaim(mut claim) => {
-            claim.actor = actor.to_string();
-            sp42_coordination::CoordinationMessage::EditClaim(claim)
-        }
-        sp42_coordination::CoordinationMessage::PresenceHeartbeat(mut presence) => {
-            presence.actor = actor.to_string();
-            sp42_coordination::CoordinationMessage::PresenceHeartbeat(presence)
-        }
-        sp42_coordination::CoordinationMessage::RaceResolution(mut resolution) => {
-            resolution.winning_actor = actor.to_string();
-            sp42_coordination::CoordinationMessage::RaceResolution(resolution)
-        }
-        other => other,
-    };
-
-    sp42_coordination::encode_message(&rewritten).unwrap_or(payload)
 }
 
 fn config_for_state_wiki(

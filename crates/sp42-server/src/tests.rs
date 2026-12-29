@@ -3191,31 +3191,53 @@ fn validate_accepts_inline_edit_with_node_locator() {
         None,
         Some("{{lang|fr|x}}".to_string()),
     );
-    let report = capability_report_allowing_edit();
-    assert!(crate::action_routes::validate_action_request(&payload, &report).is_ok());
+    assert!(crate::action_routes::validate_action_request(&payload).is_ok());
 }
 
 #[test]
-fn validate_rejects_patrol_with_an_empty_batch() {
-    // A present-but-empty batch_rev_ids would index rev_ids[0] on an empty
-    // Vec and panic in execute_session_action; validation must reject it.
-    let report = sp42_core::DevAuthCapabilityReport {
-        checked: true,
-        wiki_id: "frwiki".to_string(),
-        capabilities: sp42_core::DevAuthDerivedCapabilities {
-            moderation: sp42_core::DevAuthModerationCapabilities {
-                can_patrol: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+fn action_permissions_are_checked_independently_of_payload_shape() {
+    let report = capability_report_allowing_edit();
+    for kind in [SessionActionKind::Rollback, SessionActionKind::Patrol] {
+        let (status, _) = crate::action_routes::authorize_action(kind, &report)
+            .expect_err("editing permissions do not authorize moderation");
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    for kind in [
+        SessionActionKind::InlineEdit,
+        SessionActionKind::TagCitationNeeded,
+        SessionActionKind::FlagCitation,
+        SessionActionKind::Undo,
+    ] {
+        assert!(crate::action_routes::authorize_action(kind, &report).is_ok());
+    }
+}
+
+#[test]
+fn validate_rejects_an_invalid_undo_range() {
+    let mut payload = inline_edit_request(None, None, None);
+    payload.kind = sp42_core::SessionActionKind::Undo;
+    for after in [
+        None,
+        Some(0),
+        Some(payload.rev_id),
+        Some(payload.rev_id + 1),
+    ] {
+        payload.undo_after_rev_id = after;
+        let (status, _) = crate::action_routes::validate_action_request(&payload)
+            .expect_err("undo requires a positive, strictly earlier revision");
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    payload.undo_after_rev_id = Some(payload.rev_id - 1);
+    assert!(crate::action_routes::validate_action_request(&payload).is_ok());
+}
+
+#[test]
+fn validate_rejects_empty_or_partly_invalid_patrol_batches() {
     let mut payload = inline_edit_request(None, None, None);
     payload.kind = sp42_core::SessionActionKind::Patrol;
     payload.batch_rev_ids = Some(vec![]);
 
-    let (status, body) = crate::action_routes::validate_action_request(&payload, &report)
+    let (status, body) = crate::action_routes::validate_action_request(&payload)
         .expect_err("an empty patrol batch must be rejected");
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     assert!(
@@ -3225,16 +3247,22 @@ fn validate_rejects_patrol_with_an_empty_batch() {
             .contains("batch_rev_ids")
     );
 
+    payload.batch_rev_ids = Some(vec![41, 42, 0]);
+    let (status, _) = crate::action_routes::validate_action_request(&payload)
+        .expect_err("even an invalid final ID must fail preflight");
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    payload.batch_rev_ids = Some(vec![41, 42]);
+    assert!(crate::action_routes::validate_action_request(&payload).is_ok());
+
     // A missing batch (None) still falls back to the single rev_id.
     payload.batch_rev_ids = None;
-    assert!(crate::action_routes::validate_action_request(&payload, &report).is_ok());
+    assert!(crate::action_routes::validate_action_request(&payload).is_ok());
 }
 
 #[test]
 fn validate_rejects_inline_edit_without_selected_text_or_locator() {
     let payload = inline_edit_request(None, None, Some("x".to_string()));
-    let report = capability_report_allowing_edit();
-    let (status, body) = crate::action_routes::validate_action_request(&payload, &report)
+    let (status, body) = crate::action_routes::validate_action_request(&payload)
         .expect_err("missing target must be rejected");
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     assert!(
@@ -3250,8 +3278,7 @@ fn validate_rejects_node_locator_with_empty_expected_text() {
     let mut locator = template_locator();
     locator.expected_text = "   ".to_string();
     let payload = inline_edit_request(Some(locator), None, Some("x".to_string()));
-    let report = capability_report_allowing_edit();
-    let (status, _body) = crate::action_routes::validate_action_request(&payload, &report)
+    let (status, _body) = crate::action_routes::validate_action_request(&payload)
         .expect_err("empty expected_text must be rejected");
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
 }
@@ -3259,8 +3286,7 @@ fn validate_rejects_node_locator_with_empty_expected_text() {
 #[test]
 fn validate_rejects_node_locator_without_replacement_text() {
     let payload = inline_edit_request(Some(template_locator()), None, None);
-    let report = capability_report_allowing_edit();
-    let (status, body) = crate::action_routes::validate_action_request(&payload, &report)
+    let (status, body) = crate::action_routes::validate_action_request(&payload)
         .expect_err("missing replacement_text must be rejected");
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     assert!(
@@ -3279,8 +3305,7 @@ fn validate_rejects_node_locator_for_citation_tagging() {
         None,
     );
     payload.kind = sp42_core::SessionActionKind::TagCitationNeeded;
-    let report = capability_report_allowing_edit();
-    let (status, body) = crate::action_routes::validate_action_request(&payload, &report)
+    let (status, body) = crate::action_routes::validate_action_request(&payload)
         .expect_err("citation tagging must reject locators");
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     assert!(
@@ -3753,8 +3778,7 @@ async fn flag_citation_refuses_ambiguous_claim_text() {
 #[test]
 fn validate_flag_citation_requires_concern_kind() {
     let payload = flag_citation_request(None, Some("une phrase".to_string()), None);
-    let report = capability_report_allowing_edit();
-    let (status, body) = crate::action_routes::validate_action_request(&payload, &report)
+    let (status, body) = crate::action_routes::validate_action_request(&payload)
         .expect_err("flag citation without concern_kind must be rejected");
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     assert!(
@@ -3773,8 +3797,7 @@ fn validate_rejects_node_locator_for_flag_citation() {
         None,
     );
     payload.node_locator = Some(template_locator());
-    let report = capability_report_allowing_edit();
-    let (status, body) = crate::action_routes::validate_action_request(&payload, &report)
+    let (status, body) = crate::action_routes::validate_action_request(&payload)
         .expect_err("flag citation must reject locators");
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     assert!(

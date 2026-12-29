@@ -4,8 +4,8 @@ use std::sync::Arc;
 use tokio::sync::{RwLock, broadcast};
 
 use sp42_coordination::{
-    CoordinationMessage, CoordinationRoomSummary, CoordinationSnapshot, CoordinationState,
-    CoordinationStateSummary, decode_message,
+    CodecError, CoordinationMessage, CoordinationRoomSummary, CoordinationSnapshot,
+    CoordinationState, CoordinationStateSummary, decode_message, encode_message,
 };
 use sp42_types::{Clock, SystemClock};
 
@@ -23,6 +23,31 @@ pub struct CoordinationRegistry {
 pub struct CoordinationEnvelope {
     pub sender_id: u64,
     pub payload: Vec<u8>,
+}
+
+impl CoordinationEnvelope {
+    /// Keep the reduced message and the bytes relayed to peers in sync.
+    /// A failed authenticated rewrite must never fall back to the original bytes.
+    fn decode_as(&mut self, actor: Option<&str>) -> Result<CoordinationMessage, CodecError> {
+        let mut message = decode_message(&self.payload)?;
+        if let Some(actor) = actor {
+            match &mut message {
+                CoordinationMessage::ActionBroadcast(action) => actor.clone_into(&mut action.actor),
+                CoordinationMessage::EditClaim(claim) => actor.clone_into(&mut claim.actor),
+                CoordinationMessage::PresenceHeartbeat(presence) => {
+                    actor.clone_into(&mut presence.actor);
+                }
+                CoordinationMessage::RaceResolution(resolution) => {
+                    actor.clone_into(&mut resolution.winning_actor);
+                }
+                CoordinationMessage::ScoreDelta(_)
+                | CoordinationMessage::FlaggedEdit(_)
+                | CoordinationMessage::ReviewSignal(_) => {}
+            }
+            self.payload = encode_message(&message)?;
+        }
+        Ok(message)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -70,40 +95,36 @@ impl CoordinationRegistry {
     }
 
     pub async fn publish(&self, wiki_id: &str, envelope: CoordinationEnvelope) -> usize {
-        let sender = self.room_sender(wiki_id).await;
-        let decoded = {
-            let mut rooms = self.rooms.write().await;
-            let current_time_ms = self.current_time_ms();
-            prune_inactive_rooms(&mut rooms, current_time_ms);
-            if let Some(room) = rooms.get_mut(wiki_id) {
-                room.published_messages = room.published_messages.saturating_add(1);
-                room.last_activity_ms = Some(current_time_ms);
-                if let Ok(message) = decode_message(&envelope.payload) {
-                    room.accepted_messages = room.accepted_messages.saturating_add(1);
-                    track_presence_heartbeat(room, &message, current_time_ms);
-                    let _applied = room.state.apply(message);
-                    prune_stale_presence(room, current_time_ms);
-                    true
-                } else {
-                    room.invalid_messages = room.invalid_messages.saturating_add(1);
-                    false
-                }
-            } else {
-                false
-            }
-        };
-        // Fail-closed (SP42#146): only relay a payload the server itself decoded.
-        // The authenticated actor-rewrite (`sanitize_coordination_payload`) runs
-        // on the same `decode_message`; a payload the server can't decode never
-        // passed that rewrite, so fanning it out verbatim would let a client
-        // smuggle an unsanitized `actor`/`winning_actor` to peers that decode
-        // more leniently — a spoofing path. Drop it; `invalid_messages` already
-        // recorded it for observability.
-        if decoded {
-            sender.send(envelope).unwrap_or(0)
-        } else {
-            0
+        self.publish_as(wiki_id, envelope, None).await
+    }
+
+    pub(crate) async fn publish_as(
+        &self,
+        wiki_id: &str,
+        mut envelope: CoordinationEnvelope,
+        actor: Option<&str>,
+    ) -> usize {
+        let decoded = envelope.decode_as(actor);
+        if decoded.is_err() && actor.is_some() {
+            tracing::warn!("failed to decode or rewrite authenticated coordination payload");
         }
+        let mut rooms = self.rooms.write().await;
+        let current_time_ms = self.current_time_ms();
+        prune_inactive_rooms(&mut rooms, current_time_ms);
+        let room = rooms
+            .entry(wiki_id.to_string())
+            .or_insert_with(|| new_room_state(wiki_id));
+        let accepted = decoded.is_ok_and(|message| apply_to_room(room, message, current_time_ms));
+        // Published counts all attempts, including malformed frames (SP42#146).
+        room.published_messages = room.published_messages.saturating_add(1);
+        room.last_activity_ms = Some(current_time_ms);
+        if !accepted {
+            room.invalid_messages = room.invalid_messages.saturating_add(1);
+            return 0;
+        }
+        room.accepted_messages = room.accepted_messages.saturating_add(1);
+        prune_stale_presence(room, current_time_ms);
+        room.sender.send(envelope).unwrap_or(0)
     }
 
     pub async fn connect_client(&self, wiki_id: &str) {
@@ -289,19 +310,32 @@ fn room_summary(wiki_id: &str, room: &CoordinationRoomState) -> CoordinationRoom
     }
 }
 
-fn track_presence_heartbeat(
+fn apply_to_room(
     room: &mut CoordinationRoomState,
-    message: &CoordinationMessage,
+    message: CoordinationMessage,
     current_time_ms: i64,
-) {
-    if let CoordinationMessage::PresenceHeartbeat(heartbeat) = message {
-        if heartbeat.active_edit_count == 0 {
-            room.presence_last_seen_ms.remove(&heartbeat.actor);
+) -> bool {
+    let presence = match &message {
+        CoordinationMessage::ReviewSignal(hint) if hint.session.wiki_id != hint.wiki_id => {
+            return false;
+        }
+        CoordinationMessage::PresenceHeartbeat(heartbeat) => {
+            Some((heartbeat.actor.clone(), heartbeat.active_edit_count))
+        }
+        _ => None,
+    };
+    // The reducer checks the outer wiki ID for every message, including stateless review hints.
+    if !room.state.apply(message) {
+        return false;
+    }
+    if let Some((actor, count)) = presence {
+        if count == 0 {
+            room.presence_last_seen_ms.remove(&actor);
         } else {
-            room.presence_last_seen_ms
-                .insert(heartbeat.actor.clone(), current_time_ms);
+            room.presence_last_seen_ms.insert(actor, current_time_ms);
         }
     }
+    true
 }
 
 fn prune_stale_presence(room: &mut CoordinationRoomState, current_time_ms: i64) {
@@ -374,8 +408,7 @@ mod tests {
         let registry = CoordinationRegistry::default();
         let mut receiver = registry.subscribe("frwiki").await;
 
-        // A decodable payload is relayed verbatim (fail-closed only drops
-        // undecodable payloads — see `drops_undecodable_payload_without_relaying`).
+        // Relay same-room anonymous payloads verbatim.
         let payload = encode_message(&CoordinationMessage::EditClaim(EditClaim {
             wiki_id: "frwiki".to_string(),
             rev_id: 4242,
@@ -431,6 +464,46 @@ mod tests {
             .expect("inspection should exist");
         assert_eq!(inspection.metrics.invalid_messages, 1);
         assert_eq!(inspection.metrics.accepted_messages, 0);
+    }
+
+    #[tokio::test]
+    async fn rejects_mismatched_room_and_nested_review_without_relay_or_presence() {
+        let registry = CoordinationRegistry::default();
+        let mut receiver = registry.subscribe("frwiki").await;
+        let heartbeat =
+            CoordinationMessage::PresenceHeartbeat(sp42_coordination::PresenceHeartbeat {
+                wiki_id: "enwiki".into(),
+                actor: "spoof".into(),
+                active_edit_count: 1,
+            });
+        let review = CoordinationMessage::ReviewSignal(sp42_coordination::ReviewSignal {
+            wiki_id: "frwiki".into(),
+            session: sp42_core::ReviewSession::open("enwiki", "Example", 42, 1000).snapshot(),
+        });
+        for message in [heartbeat, review] {
+            let envelope = CoordinationEnvelope {
+                sender_id: 7,
+                payload: encode_message(&message).expect("message should encode"),
+            };
+            assert_eq!(
+                registry.publish_as("frwiki", envelope, Some("Alice")).await,
+                0
+            );
+        }
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        let inspection = registry.room_inspection("frwiki").await.expect("room");
+        assert_eq!(inspection.metrics.published_messages, 2);
+        assert_eq!(inspection.metrics.invalid_messages, 2);
+        assert_eq!(inspection.metrics.accepted_messages, 0);
+        assert_eq!(inspection.room.presence_count, 0);
+        assert!(
+            registry.rooms.read().await["frwiki"]
+                .presence_last_seen_ms
+                .is_empty()
+        );
     }
 
     #[tokio::test]

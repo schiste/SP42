@@ -9,7 +9,14 @@ use rmcp::transport::stdio;
 use sp42_mcp::Sp42McpServer;
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // stdout belongs to MCP. Limit diagnostics to the redacted label lookup.
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(tracing_subscriber::EnvFilter::try_new(
+            "off,sp42_mcp::wikidata=warn",
+        )?)
+        .try_init()?;
     let server = Sp42McpServer::from_env()?;
     let running = server.serve(stdio()).await?;
     running.waiting().await?;

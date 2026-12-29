@@ -4,13 +4,16 @@ use sp42_core::{
 };
 
 #[cfg(target_arch = "wasm32")]
-use super::{config::api_url, http::post_json_bytes};
+use super::{
+    config::api_url,
+    http::{post_json_bytes, post_query_bytes},
+};
 #[cfg(target_arch = "wasm32")]
 use sp42_core::PageVerificationRequest;
 
 /// Verify every URL-bearing citation on a revision and return the page report.
 ///
-/// The `/dev/citation/verify-page` route is session+CSRF gated; `post_json_bytes`
+/// The `/dev/citation/verify-page` route is session+CSRF gated; `post_query_bytes`
 /// already attaches the remembered CSRF token and includes credentials, so the
 /// call rides the app's established bridge session.
 #[cfg(target_arch = "wasm32")]
@@ -26,7 +29,7 @@ pub async fn fetch_page_report(
     };
     let body = serde_json::to_string(&request)
         .map_err(|error| format!("encode verify-page request: {error}"))?;
-    let bytes = post_json_bytes(
+    let bytes = post_query_bytes(
         &api_url(routes::DEV_CITATION_VERIFY_PAGE_PATH),
         body,
         "verify page citations",
@@ -50,7 +53,7 @@ pub async fn reverify_finding(
 ) -> Result<ReverifyFindingResponse, String> {
     let body = serde_json::to_string(request)
         .map_err(|error| format!("encode reverify request: {error}"))?;
-    let bytes = post_json_bytes(
+    let bytes = post_query_bytes(
         &api_url(routes::DEV_CITATION_REVERIFY_PATH),
         body,
         "re-verify citation finding",
@@ -81,7 +84,7 @@ pub async fn fetch_bare_url_proposals(
     };
     let body = serde_json::to_string(&request)
         .map_err(|error| format!("encode bare-url proposals request: {error}"))?;
-    let bytes = post_json_bytes(
+    let bytes = post_query_bytes(
         &api_url(routes::DEV_CITATION_BARE_URL_PROPOSALS_PATH),
         body,
         "fetch bare-URL repair proposals",

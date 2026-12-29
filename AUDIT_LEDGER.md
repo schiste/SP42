@@ -31,7 +31,7 @@ Green topics go directly to a worker. For Yellow topics, scope each turn to one 
 - [ ] #3 Data fetching, I/O cascades and sequential async work — Yellow · A–D verified locally, merge pending
 - [ ] #6 Over-fetching and payload bloat — Green · A–D verified locally, merge pending
 - [ ] #10 CPU hotspots and render thrashing — Yellow · A–D verified locally, merge pending
-- [ ] #15 Cache invalidation, stampedes and memory bounds — Yellow
+- [ ] #15 Cache invalidation, stampedes and memory bounds — Yellow · A recorded
 
 ## #4 · Phase A — Discovery manifest
 
@@ -662,3 +662,30 @@ Additional traces in the same modules
 The hot path gate fell from 16 to zero in 0.10 s. The CSS gate now recognizes Leptos reactive class directives and still rejects commented examples. All other source checks, clone detection (1.25% of lines), secret scan, dependency checks and eight service worker tests passed. Host Clippy caught a 25,464-byte future. After boxing the offloaded JSON work the host build, 1,408 tests and strict workspace Clippy passed, with one live test ignored. All 161 Wasm tests passed, including repeated-arrival and 200-row selection tests. Release size was 1,592,312 bytes raw and 668,761 gzip. Chromium reached all 102 findings with the same editor node and unsaved draft, plus passed the previous overlap, stream-limit, session and disposal tests. Review checked exact score and trust ordering, expiration at equality, cancellation ownership, cold/warm JSON shapes and quote evidence offsets.
 
 A separate strict Wasm-target Clippy run outside the existing CI suite still reports 132 findings across the app plus a target-dependent file-drop lint in `sp42-types`. Track these for correction before the final grade assessment.
+
+## Audit #15 · Cache invalidation, stampedes and memory bounds
+
+### A · Discovery at `7cf359f`
+
+Paths below are relative to `crates/` except for the root HTML. Investigate one module per worker. No GraphQL query client, IndexedDB store or SPA tenant client exists. Authorization is enforced by Wikimedia for the current credential. A shared revision ID does not imply the same access rights.
+
+| Location | Defect or risk | Design |
+| --- | --- | --- |
+| `sp42-server/src/revision_artifacts.rs:41–114,221–230,284–329,463–474`, `wiki_reads.rs:135–138`, `state.rs:138–140,201–202` | High. Cached text, media, entity data and rendered sections were shared across credentials. Five-minute hit checks never reclaim unrelated keys. Concurrent misses repeat reads. | Scope values and in-flight work to a session generation or the local principal, wiki, pair and optional hunk. Bound entries and weight. Fence old fills on removal, release waits after failure and never retain errors. |
+| `sp42-server/src/auth_routes.rs:252–268,451–455`, `session_runtime.rs:162–181,306–324`, `revision_artifacts.rs:174–198,452–460` | Logout/rotation leaves cached content, a failed label lookup freezes raw IDs. | Tie retention to session lifetime and let failed enrichment recover without losing raw-ID output. Historical revisions use new keys after saves. |
+| `sp42-server/src/main.rs:849–881,916–971,1034–1076`, `state.rs:257`, `action_routes.rs:84–86,278–312` | Probes race, stale grants survive permission rejection and failures are cached for 30 s. Negative elapsed times extend freshness. | Coalesce per subject and wiki, order explicit refreshes, purge revoked grants, bound the session set and reject future timestamps. Preserve local-only fallback. |
+| `sp42-app/src/pages/patrol/revision_artifacts.rs:66–77,96–132,155–222,285–356,404–465`, `action_controller.rs:239–273` | Distinct pairs survive queue turnover without an entry or byte cap. Only text invalidates on inline writes. | Bound successful fills, keep active oversized results visible, invalidate both maps on accepted actions and discard late prefetches. Keep foreground/prefetch coalescing. |
+| `sp42-app/src/components/rendered_hunk_preview.rs:63–75,92–134`, `diff_viewer.rs:165` | Every closed preview retains heavy HTML including late completions. | Bound retained closed previews and errors without evicting visible work. Test reopening after collapse and concurrent siblings. |
+| `sp42-app/src/app.rs:38–50,92–161,453–457`, `platform/config.rs:36–50`, `lib.rs:78–95`, `platform/runtime.rs:141–193` | Logout remounts the workspace and switching wikis reloads. No proven leak from these flows. Check retained diagnostics, back/forward restore and legacy unversioned bytes. | Test owner cleanup and identity changes. Keep legacy decoding and never persist credentials. |
+| `sp42-app/static/sw.js:4–29,41–48,93–151,163–202`, `index.html:43–60` | GET fallback caches arbitrary same-origin routes, redirects and query strings. Reads span unrelated cache names. Activation and local cleanup delete unrelated data. | Explicit same-origin shell list, bounded hashed assets, current namespace only, no private or dynamic response reads or writes. Retire prior SP42 caches only. |
+| `sp42-ui/src/theme.rs:11,125–135,147–159`, `index.html:17–25` | Unversioned preference, ignored storage errors and duplicate boot decoding. | Preserve the exported key and legacy theme tokens, version the saved preference and use the same fallback before first paint. Keep this non-user-specific device preference through logout. |
+| `sp42-platform/src/user_analyzer.rs:61–112`, `lib.rs:186` | Exported entry-bounded LRU lacks revision and wiki context. No production caller found. | Keep legacy methods, add explicit scoped access and invalidation without a runtime clock dependency. |
+| `sp42-types/src/traits.rs:28–37,137–178,245–274`, `timestamp.rs:15–46` | No shared eviction primitive. `MemoryStorage` has an explicit durable-until-remove contract. | Share an entry, byte and age bounded helper with caller-injected time. Do not evict underlying storage. |
+
+Review sessions (`review_routes.rs:152–184`) are live state, including durable-in-process end decisions and pending feedback. Do not silently evict them. Citation page reads, repair proposals and Open Library lane discovery are request/owner scoped. Static wiki identifiers and the embedded policy are immutable. No incident or past disclosure was observed.
+
+Trace additions. `sp42-server/src/auth_routes.rs:151–189` also seeds failed probes. `live_queue.rs:134–164,403–407,461` must use the same session owner as direct routes and check supervisor freshness. `sp42-app/src/pages/patrol/load_controller.rs:189–219` can seed a removed pair on refresh. `app.rs:64–89,115–117` retains workspace data if an unauthorized recheck fails. Test these cases without losing a valid session on a transient background failure.
+
+### B · Static gate
+
+`scripts/check-caches.py` took 0.19 s on the original code and identified 16 sites. Seven synthetic violations and four permitted cases passed. The rules distinguish module caches from local indexes, restrict browser writes and flag unsafe worker defaults. Runtime verification must prove isolation, invalidation and coalescing.

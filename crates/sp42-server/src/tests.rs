@@ -44,6 +44,8 @@ use tokio_tungstenite::{
     tungstenite::{Message as WebSocketMessage, client::IntoClientRequest, http::HeaderValue},
 };
 
+mod cache_revocation;
+
 type TestWebSocket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 

@@ -290,7 +290,9 @@ pub(crate) async fn operator_runtime_inspection(
     state: &AppState,
     wiki_id: &str,
 ) -> Result<OperatorRuntimeInspection, String> {
-    if let Some(snapshot) = state.ingestion_supervisor.read().await.get(wiki_id) {
+    if let Some(snapshot) = state.ingestion_supervisor.read().await.get(wiki_id)
+        && snapshot.visible()
+    {
         let mut notes = snapshot.status.notes.clone();
         notes.push(
             "Runtime inspection is backed by the continuous ingestion supervisor.".to_string(),

@@ -8,30 +8,30 @@ Green topics go directly to a worker. For Yellow topics, scope each turn to one 
 
 ## Wave 1 · Subtract first
 
-- [ ] #4 Dead code, zombie exports and orphan artifacts — Green · A–D verified locally, merge pending
-- [ ] #13 Bundle, dependency and supply-chain bloat — Green · A–D verified locally, merge pending
+- [x] #4 Dead code, zombie exports and orphan artifacts — Green · A–D verified at `ec8f6e7`
+- [x] #13 Bundle, dependency and supply-chain bloat — Green · A–D verified at `03d13e9`
 
 ## Wave 2 · Trust and architectural boundaries
 
-- [ ] #11 Configuration hygiene and secret isolation — Green · A–D verified locally, Tauri check passed, merge pending
-- [ ] #5 Type safety and boundary validation — Green · A–D verified locally, merge pending
-- [ ] #12 Redundant defensive checks — Green · A–D verified locally, merge pending
-- [ ] #14 Architectural layer violations — Red · A–D verified locally, merge pending
+- [x] #11 Configuration hygiene and secret isolation — Green · A–D verified at `0f6ebc2`
+- [x] #5 Type safety and boundary validation — Green · A–D verified at `db6a017`
+- [x] #12 Redundant defensive checks — Green · A–D verified at `2f2c8b1`
+- [x] #14 Architectural layer violations — Red · A–D verified at `6f935b1`
 
 ## Wave 3 · Domain correctness and concurrency
 
-- [ ] #1 Implicit state machines and lifecycle flags — Red · A–D verified locally, merge pending
-- [ ] #7 Error swallowing and silent failures — Green · A–D verified locally, merge pending
-- [ ] #8 Races and concurrency hazards — Red · A–D verified locally, merge pending
-- [ ] #9 Duplicate business logic and semantic drift — Red · A–D verified locally, merge pending
+- [x] #1 Implicit state machines and lifecycle flags — Red · A–D verified at `bda7b48`
+- [x] #7 Error swallowing and silent failures — Green · A–D verified at `eb9dd8e`
+- [x] #8 Races and concurrency hazards — Red · A–D verified at `98b2c11`
+- [x] #9 Duplicate business logic and semantic drift — Red · A–D verified at `a4ba9ae`
 
 ## Wave 4 · Latency, CPU and memory
 
-- [ ] #2 Memory leaks and resource cleanup — Yellow · A–D verified locally, merge pending
-- [ ] #3 Data fetching, I/O cascades and sequential async work — Yellow · A–D verified locally, merge pending
-- [ ] #6 Over-fetching and payload bloat — Green · A–D verified locally, merge pending
-- [ ] #10 CPU hotspots and render thrashing — Yellow · A–D verified locally, merge pending
-- [ ] #15 Cache invalidation, stampedes and memory bounds — Yellow · review follow-up
+- [x] #2 Memory leaks and resource cleanup — Yellow · A–D verified at `5eb610a`
+- [x] #3 Data fetching, I/O cascades and sequential async work — Yellow · A–D verified at `ee4d0d0`
+- [x] #6 Over-fetching and payload bloat — Green · A–D verified at `cfb6463`
+- [x] #10 CPU hotspots and render thrashing — Yellow · A–D verified at `7cf359f`
+- [x] #15 Cache invalidation, stampedes and memory bounds — Yellow · A–D verified at `8d99424` and in the revocation follow-up below
 
 ## #4 · Phase A — Discovery manifest
 
@@ -778,3 +778,21 @@ All locations below are in `crates/sp42-server/src/`. Local review used the comp
 ### B · Extended gate
 
 The four additional cache checks found eight sites in 0.22 s on the reviewed server. Synthetic examples also failed as expected. Dynamic tests must cover revocation while a result is already available and concurrent cancellation.
+
+### C · Changes
+
+Every probe recipient rechecks its sign-in and wiki grant before accepting a result. The bounded registry permits 128 wiki grants and 64 KiB of estimated entry weight per owner for five minutes. Each grant has a unique process-local identifier. Renewal cannot join an old probe or revision fill. Revocation retires the grant before purging associated reports, revisions and hunks. Sign-out retires all of them. The local token keeps its own single-report health view and cannot supply a browser user's grant.
+
+Read clients observe 401/403 before awaiting a body. On successful HTTP responses only a typed top-level permission error revokes access. This includes token responses even if the parallel userinfo request fails. It excludes incidental page text and transient label outages. A supervisor snapshot cannot be reused after its own credential loses the grant. Runtime inspection borrows only status fields. Waiter accounting happens under the same registry lock as removal.
+
+### D · Verification and review
+
+The delayed-waiter test reproduced a positive grant after logout on the earlier code. The regression and all 13 focused tests passed on the fixed server. Coverage includes cancellation, denied label lookup versus transient retry, fresh reads after revocation, overlapping token and userinfo errors, another wiki and another sign-in. A separate transport suite of 13 tests passed. The full workspace build, 1,439 host tests, both strict Clippy targets, rustdoc with warnings denied, formatting, secrets, links and static checks passed. The live inference smoke test requires external credentials and remains ignored. The eight findings cleared in 0.20 s. The unchanged browser tree passed 171 Wasm tests, 14 worker tests and the release Chromium fixtures.
+
+Review checked registry and value lock ordering, eviction on expiry and rollback, grants held across awaits, callback lifetime, direct and live final response checks, sanitized errors and compatibility of HTTP payloads. In-flight work already accepted by an upstream system cannot be recalled. No claim is made about other replicas or provider-side consistency.
+
+## Verification record
+
+Checked items record completion of phases A–D. Consult the commit and workflow history for merge and remote check status. A green check is evidence for its tested scope. The repository has no A+ grading rubric. Open limits include the constitutional size target, unmaintained transitive crates recorded under #13 and the credentialed live smoke test. These results do not certify every possible input, race or deployment.
+
+The first cache checkpoint's GitHub coverage run measured 94.52% of platform-independent lines, 82.09% of server lines and 89.41% of workspace lines. Those figures predate the final browser and server follow-ups.

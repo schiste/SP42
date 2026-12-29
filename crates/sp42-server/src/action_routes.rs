@@ -1,3 +1,5 @@
+mod validated;
+
 use axum::{
     Json,
     extract::{Query, State},
@@ -17,7 +19,10 @@ use sp42_core::{
 };
 use sp42_types::HttpResponse;
 
-use crate::http_errors::{forbidden_error, invalid_payload, unauthorized_error};
+pub(crate) use validated::validate_action_request;
+use validated::{InlineTarget, PageEdit, SelectedText, ValidatedAction};
+
+use crate::http_errors::{forbidden_error, unauthorized_error};
 use crate::runtime_adapters::BearerHttpClient;
 use crate::session_runtime::{
     current_session_snapshot, prune_expired_sessions, validate_csrf_header,
@@ -59,7 +64,7 @@ pub(crate) async fn post_execute_action(
         ));
     };
     validate_csrf_header(&headers, &session)?;
-    validate_action_request(&payload)?;
+    let action = validate_action_request(&payload)?;
 
     let capabilities =
         capability_report_for_session(&state, &session, &payload.wiki_id, false).await;
@@ -74,7 +79,7 @@ pub(crate) async fn post_execute_action(
         "executing session action"
     );
     let outcome =
-        execute_session_action(&client, &config, &payload, state.wikitext_editor.as_ref()).await;
+        execute_session_action(&client, &config, action, state.wikitext_editor.as_ref()).await;
 
     match outcome {
         Ok(response) => {
@@ -244,175 +249,145 @@ async fn handle_action_failure(
     }
 }
 
-async fn execute_session_action(
+pub(crate) async fn execute_session_action(
     client: &BearerHttpClient,
     config: &sp42_core::WikiConfig,
-    payload: &SessionActionExecutionRequest,
+    action: ValidatedAction<'_>,
     editor: &dyn WikitextEditor,
 ) -> Result<HttpResponse, ActionError> {
-    match payload.kind {
-        SessionActionKind::Rollback => {
+    match action {
+        ValidatedAction::Rollback {
+            title,
+            user,
+            summary,
+        } => {
             let token = execute_fetch_token(client, config, TokenKind::Rollback).await?;
             execute_rollback(
                 client,
                 config,
                 &RollbackRequest {
-                    title: payload.title.clone().unwrap_or_default(),
-                    user: payload.target_user.clone().unwrap_or_default(),
+                    title: title.to_owned(),
+                    user: user.to_owned(),
                     token,
-                    summary: payload.summary.clone(),
+                    summary: summary.map(str::to_owned),
                 },
             )
             .await
         }
-        SessionActionKind::Patrol => {
+        ValidatedAction::Patrol { first, rest } => {
             let token = execute_fetch_token(client, config, TokenKind::Patrol).await?;
-            let rev_ids = payload
-                .batch_rev_ids
-                .clone()
-                .filter(|ids| !ids.is_empty())
-                .unwrap_or_else(|| vec![payload.rev_id]);
-            let (first, rest) = rev_ids
-                .split_first()
-                .expect("rev_ids is non-empty: the empty fallback yields [payload.rev_id]");
-            let mut response = execute_patrol(
-                client,
-                config,
-                &PatrolRequest {
-                    rev_id: *first,
-                    token: token.clone(),
-                },
-            )
-            .await?;
-            for rid in rest {
-                response = execute_patrol(
-                    client,
-                    config,
-                    &PatrolRequest {
-                        rev_id: *rid,
-                        token: token.clone(),
-                    },
-                )
-                .await?;
+            let mut request = PatrolRequest {
+                rev_id: first,
+                token,
+            };
+            let mut response = execute_patrol(client, config, &request).await?;
+            for &rev_id in rest {
+                request.rev_id = rev_id;
+                response = execute_patrol(client, config, &request).await?;
             }
             Ok(response)
         }
-        SessionActionKind::Undo => {
+        ValidatedAction::Undo { page, after } => {
             let token = execute_fetch_token(client, config, TokenKind::Csrf).await?;
-            let Some(undo_after_rev_id) = payload.undo_after_rev_id else {
-                return Err(ActionError::Execution {
-                    message: "undo actions require undo_after_rev_id to be present".to_string(),
-                    code: Some("invalid-input".to_string()),
-                    http_status: None,
-                    retryable: false,
-                });
-            };
             execute_undo(
                 client,
                 config,
                 &UndoRequest {
-                    title: payload.title.clone().unwrap_or_default(),
-                    undo_rev_id: payload.rev_id,
-                    undo_after_rev_id,
+                    title: page.title.to_owned(),
+                    undo_rev_id: page.rev_id,
+                    undo_after_rev_id: after,
                     token,
-                    summary: payload.summary.clone(),
+                    summary: page.summary.map(str::to_owned),
                 },
             )
             .await
         }
-        SessionActionKind::TagCitationNeeded => {
-            execute_tag_citation_needed_action(client, config, payload).await
+        ValidatedAction::TagCitationNeeded { page, selected } => {
+            execute_tag_citation_needed_action(client, config, page, selected).await
         }
-        SessionActionKind::InlineEdit => {
-            execute_inline_edit_action(client, config, payload, editor).await
-        }
-        SessionActionKind::FlagCitation => {
-            execute_flag_citation_action(client, config, payload).await
-        }
+        ValidatedAction::InlineEdit {
+            page,
+            target,
+            replacement,
+        } => execute_inline_edit_action(client, config, page, target, replacement, editor).await,
+        ValidatedAction::FlagCitation {
+            page,
+            selected,
+            kind,
+            reason,
+        } => execute_flag_citation_action(client, config, page, selected, kind, reason).await,
     }
 }
 
 async fn execute_tag_citation_needed_action(
     client: &BearerHttpClient,
     config: &sp42_core::WikiConfig,
-    payload: &SessionActionExecutionRequest,
+    page: PageEdit<'_>,
+    selected_text: SelectedText<'_>,
 ) -> Result<HttpResponse, ActionError> {
     let token = execute_fetch_token(client, config, TokenKind::Csrf).await?;
-    let title = payload.title.clone().unwrap_or_default();
-    let selected_text = payload.selected_text.clone().unwrap_or_default();
-    if selected_text.trim().is_empty() {
-        return Err(ActionError::Execution {
-            message: "selected_text is required for citation tagging".to_string(),
-            code: Some("invalid-input".to_string()),
-            http_status: None,
-            retryable: false,
-        });
-    }
+    let selected_text =
+        selected_text.for_execution("selected_text is required for citation tagging")?;
     let template = citation_needed_template(config)?;
     let date = current_french_date();
-    let page_text = crate::fetch_page_wikitext(client, config, &title).await?;
-    let updated_text = apply_citation_template(&page_text, &selected_text, template, &date)?;
-    let summary = payload
-        .summary
-        .clone()
-        .unwrap_or_else(|| format!("SP42: {{{{{template}|date={date}}}}}"));
-    let save_response = execute_wiki_page_save(
-        client,
-        config,
-        &WikiPageSaveRequest {
-            title,
-            text: updated_text,
-            token,
-            summary: Some(summary),
-            baserevid: Some(payload.rev_id),
-            tags: Vec::new(),
-            watchlist: None,
-            create_only: FlagState::Disabled,
-            minor: FlagState::Disabled,
-        },
-    )
-    .await?;
-    patrol_original_edit_if_possible(client, config, payload.rev_id).await;
-    Ok(save_response)
+    let page_text = crate::fetch_page_wikitext(client, config, page.title).await?;
+    let updated_text = apply_citation_template(&page_text, selected_text, template, &date)?;
+    let summary = page.summary.map_or_else(
+        || format!("SP42: {{{{{template}|date={date}}}}}"),
+        str::to_owned,
+    );
+    save_page_edit(client, config, page, token, updated_text, summary).await
 }
 
-pub(crate) async fn execute_inline_edit_action(
+async fn execute_inline_edit_action(
     client: &BearerHttpClient,
     config: &sp42_core::WikiConfig,
-    payload: &SessionActionExecutionRequest,
+    page: PageEdit<'_>,
+    target: InlineTarget<'_>,
+    replacement: &str,
     editor: &dyn WikitextEditor,
 ) -> Result<HttpResponse, ActionError> {
     let token = execute_fetch_token(client, config, TokenKind::Csrf).await?;
-    let title = payload.title.clone().unwrap_or_default();
-    let updated_text = if let Some(locator) = payload.node_locator.as_ref() {
-        node_anchored_replacement(config, &title, payload, locator, editor).await?
-    } else {
-        let original = payload.selected_text.clone().unwrap_or_default();
-        let replacement = payload.replacement_text.clone().unwrap_or_default();
-        if original.trim().is_empty() {
-            return Err(ActionError::Execution {
-                message: "selected_text (original) is required for inline edit".to_string(),
-                code: Some("invalid-input".to_string()),
-                http_status: None,
-                retryable: false,
-            });
+    let updated_text = match target {
+        InlineTarget::Node(locator) => {
+            replace_node_or_refuse(
+                config,
+                page.title,
+                page.rev_id,
+                locator,
+                replacement,
+                editor,
+            )
+            .await?
         }
-        let page_text = crate::fetch_page_wikitext(client, config, &title).await?;
-        replace_exactly_once(&page_text, &original, &replacement)?
+        InlineTarget::Literal(original) => {
+            let original =
+                original.for_execution("selected_text (original) is required for inline edit")?;
+            let page_text = crate::fetch_page_wikitext(client, config, page.title).await?;
+            replace_exactly_once(&page_text, original, replacement)?
+        }
     };
-    let summary = payload
-        .summary
-        .clone()
-        .unwrap_or_else(|| "SP42: inline edit".to_string());
+    let summary = page.summary.unwrap_or("SP42: inline edit").to_owned();
+    save_page_edit(client, config, page, token, updated_text, summary).await
+}
+
+async fn save_page_edit(
+    client: &BearerHttpClient,
+    config: &sp42_core::WikiConfig,
+    page: PageEdit<'_>,
+    token: String,
+    text: String,
+    summary: String,
+) -> Result<HttpResponse, ActionError> {
     let save_response = execute_wiki_page_save(
         client,
         config,
         &WikiPageSaveRequest {
-            title,
-            text: updated_text,
+            title: page.title.to_owned(),
+            text,
             token,
             summary: Some(summary),
-            baserevid: Some(payload.rev_id),
+            baserevid: Some(page.rev_id),
             tags: Vec::new(),
             watchlist: None,
             create_only: FlagState::Disabled,
@@ -420,28 +395,8 @@ pub(crate) async fn execute_inline_edit_action(
         },
     )
     .await?;
-    patrol_original_edit_if_possible(client, config, payload.rev_id).await;
+    patrol_original_edit_if_possible(client, config, page.rev_id).await;
     Ok(save_response)
-}
-
-/// Dispatches only `replace_node` today. `set_template_params` is deferred to
-/// the citation-repair integration path (ADR-0008; tracked in SP42#26).
-async fn node_anchored_replacement(
-    config: &sp42_core::WikiConfig,
-    title: &str,
-    payload: &SessionActionExecutionRequest,
-    locator: &WikitextNodeLocator,
-    editor: &dyn WikitextEditor,
-) -> Result<String, ActionError> {
-    let Some(replacement) = payload.replacement_text.clone() else {
-        return Err(ActionError::Execution {
-            message: "replacement_text is required for node-anchored inline edit".to_string(),
-            code: Some("invalid-input".to_string()),
-            http_status: Some(400),
-            retryable: false,
-        });
-    };
-    replace_node_or_refuse(config, title, payload.rev_id, locator, &replacement, editor).await
 }
 
 /// Replace one node-anchored target, mapping editor failures to `editor-*`
@@ -532,19 +487,14 @@ fn apply_citation_template(
 /// (insert-after-`<ref>`) needs a new insert-at-position primitive this slice
 /// doesn't yet ship (PRD-0014 Risks: "may close in a follow-on PR"), so it
 /// refuses informatively rather than silently doing nothing.
-pub(crate) async fn execute_flag_citation_action(
+async fn execute_flag_citation_action(
     client: &BearerHttpClient,
     config: &sp42_core::WikiConfig,
-    payload: &SessionActionExecutionRequest,
+    page: PageEdit<'_>,
+    selected_text: SelectedText<'_>,
+    kind: CitationConcernKind,
+    reason: Option<&str>,
 ) -> Result<HttpResponse, ActionError> {
-    let Some(kind) = payload.concern_kind else {
-        return Err(ActionError::Execution {
-            message: "concern_kind is required for flag citation".to_string(),
-            code: Some("invalid-input".to_string()),
-            http_status: None,
-            retryable: false,
-        });
-    };
     if kind == CitationConcernKind::FailedVerification {
         return Err(ActionError::Execution {
             message: format!(
@@ -557,49 +507,18 @@ pub(crate) async fn execute_flag_citation_action(
         });
     }
 
-    let title = payload.title.clone().unwrap_or_default();
-    let selected_text = payload.selected_text.clone().unwrap_or_default();
-    if selected_text.trim().is_empty() {
-        return Err(ActionError::Execution {
-            message: "selected_text is required for flag citation".to_string(),
-            code: Some("invalid-input".to_string()),
-            http_status: None,
-            retryable: false,
-        });
-    }
+    let selected_text =
+        selected_text.for_execution("selected_text is required for flag citation")?;
     let template = citation_concern_template(config, kind)?;
     let token = execute_fetch_token(client, config, TokenKind::Csrf).await?;
     let date = current_french_date();
-    let page_text = crate::fetch_page_wikitext(client, config, &title).await?;
-    let updated_text = apply_concern_template(
-        &page_text,
-        &selected_text,
-        template,
-        &date,
-        payload.reason.as_deref(),
-    )?;
-    let summary = payload
-        .summary
-        .clone()
-        .unwrap_or_else(|| format!("SP42: {{{{{template}|date={date}}}}} ({})", kind.label()));
-    let save_response = execute_wiki_page_save(
-        client,
-        config,
-        &WikiPageSaveRequest {
-            title,
-            text: updated_text,
-            token,
-            summary: Some(summary),
-            baserevid: Some(payload.rev_id),
-            tags: Vec::new(),
-            watchlist: None,
-            create_only: FlagState::Disabled,
-            minor: FlagState::Disabled,
-        },
-    )
-    .await?;
-    patrol_original_edit_if_possible(client, config, payload.rev_id).await;
-    Ok(save_response)
+    let page_text = crate::fetch_page_wikitext(client, config, page.title).await?;
+    let updated_text = apply_concern_template(&page_text, selected_text, template, &date, reason)?;
+    let summary = page.summary.map_or_else(
+        || format!("SP42: {{{{{template}|date={date}}}}} ({})", kind.label()),
+        str::to_owned,
+    );
+    save_page_edit(client, config, page, token, updated_text, summary).await
 }
 
 /// The configured maintenance template for `kind` on `config`, or a refusal.
@@ -1008,125 +927,6 @@ pub(crate) fn authorize_action(
         return Err(forbidden_error(&format!(
             "The authenticated session does not currently have {permission} capability on this wiki."
         )));
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_action_request(
-    payload: &SessionActionExecutionRequest,
-) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
-    if payload.wiki_id.trim().is_empty() {
-        return Err(invalid_payload("wiki_id is required"));
-    }
-    if payload.rev_id == 0 {
-        return Err(invalid_payload("rev_id must be non-zero"));
-    }
-
-    match payload.kind {
-        SessionActionKind::Rollback => {
-            if payload.title.as_deref().is_none_or(str::is_empty) {
-                return Err(invalid_payload("title is required for rollback"));
-            }
-            if payload.target_user.as_deref().is_none_or(str::is_empty) {
-                return Err(invalid_payload("target_user is required for rollback"));
-            }
-        }
-        SessionActionKind::Patrol => {
-            // Validate the entire batch before a single patrol can be written.
-            // A missing batch uses the already-checked rev_id.
-            if let Some(ids) = &payload.batch_rev_ids {
-                if ids.is_empty() {
-                    return Err(invalid_payload(
-                        "batch_rev_ids must be non-empty when present",
-                    ));
-                }
-                if ids.contains(&0) {
-                    return Err(invalid_payload(
-                        "batch_rev_ids must contain only non-zero revision IDs",
-                    ));
-                }
-            }
-        }
-        SessionActionKind::Undo => {
-            if payload.title.as_deref().is_none_or(str::is_empty) {
-                return Err(invalid_payload("title is required for undo"));
-            }
-            let Some(after) = payload.undo_after_rev_id else {
-                return Err(invalid_payload("undo_after_rev_id is required for undo"));
-            };
-            if after == 0 || after >= payload.rev_id {
-                return Err(invalid_payload(
-                    "undo_after_rev_id must be non-zero and older than rev_id",
-                ));
-            }
-        }
-        SessionActionKind::TagCitationNeeded => {
-            if payload.title.as_deref().is_none_or(str::is_empty) {
-                return Err(invalid_payload("title is required for citation tagging"));
-            }
-            if payload.selected_text.as_deref().is_none_or(str::is_empty) {
-                return Err(invalid_payload(
-                    "selected_text is required for citation tagging",
-                ));
-            }
-            if payload.node_locator.is_some() {
-                return Err(invalid_payload(
-                    "node_locator is not supported for citation tagging",
-                ));
-            }
-        }
-        SessionActionKind::InlineEdit => {
-            if payload.title.as_deref().is_none_or(str::is_empty) {
-                return Err(invalid_payload("title is required for inline edit"));
-            }
-            match payload.node_locator.as_ref() {
-                Some(locator) => {
-                    if locator.expected_text.trim().is_empty() {
-                        return Err(invalid_payload(
-                            "node_locator.expected_text must not be empty",
-                        ));
-                    }
-                    if payload.replacement_text.is_none() {
-                        return Err(invalid_payload(
-                            "replacement_text is required for node-anchored inline edit",
-                        ));
-                    }
-                }
-                None => {
-                    if payload.selected_text.as_deref().is_none_or(str::is_empty) {
-                        return Err(invalid_payload(
-                            "selected_text or node_locator is required for inline edit",
-                        ));
-                    }
-                }
-            }
-        }
-        SessionActionKind::FlagCitation => validate_flag_citation_payload(payload)?,
-    }
-
-    Ok(())
-}
-
-fn validate_flag_citation_payload(
-    payload: &SessionActionExecutionRequest,
-) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
-    if payload.title.as_deref().is_none_or(str::is_empty) {
-        return Err(invalid_payload("title is required for flag citation"));
-    }
-    if payload.selected_text.as_deref().is_none_or(str::is_empty) {
-        return Err(invalid_payload(
-            "selected_text is required for flag citation",
-        ));
-    }
-    if payload.concern_kind.is_none() {
-        return Err(invalid_payload(
-            "concern_kind is required for flag citation",
-        ));
-    }
-    if payload.node_locator.is_some() {
-        return Err(invalid_payload(
-            "node_locator is not supported for flag citation",
-        ));
     }
     Ok(())
 }

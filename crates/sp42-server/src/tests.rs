@@ -3195,6 +3195,91 @@ fn validate_accepts_inline_edit_with_node_locator() {
 }
 
 #[test]
+fn action_preflight_rejects_empty_or_missing_literal_selections() {
+    let mut payload = inline_edit_request(None, None, Some("text".to_string()));
+    payload.concern_kind = Some(sp42_core::CitationConcernKind::PartialSupport);
+    for kind in [
+        SessionActionKind::InlineEdit,
+        SessionActionKind::TagCitationNeeded,
+        SessionActionKind::FlagCitation,
+    ] {
+        payload.kind = kind;
+        for selected in [None, Some(String::new())] {
+            payload.selected_text = selected;
+            let (status, body) = crate::action_routes::validate_action_request(&payload)
+                .expect_err("literal actions require a nonempty selection");
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(
+                body.0["error"]
+                    .as_str()
+                    .expect("error")
+                    .contains("selected_text")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn whitespace_only_selection_remains_a_logged_execution_error() {
+    let backend = spawn_mock_wiki_backend("unused").await;
+    let config = wiki_config_for_backend(&backend.base_url);
+    let editor = sp42_core::ScriptedWikitextEditor::default();
+    let client = crate::runtime_adapters::BearerHttpClient::new(
+        reqwest::Client::new(),
+        "test-access-token".to_string(),
+    );
+    let mut payload =
+        inline_edit_request(None, Some("  \n  ".to_string()), Some("text".to_string()));
+    payload.concern_kind = Some(sp42_core::CitationConcernKind::PartialSupport);
+    for (kind, message, requests) in [
+        (
+            SessionActionKind::InlineEdit,
+            "selected_text (original) is required for inline edit",
+            1,
+        ),
+        (
+            SessionActionKind::TagCitationNeeded,
+            "selected_text is required for citation tagging",
+            2,
+        ),
+        (
+            SessionActionKind::FlagCitation,
+            "selected_text is required for flag citation",
+            2,
+        ),
+    ] {
+        payload.kind = kind;
+        let action =
+            crate::action_routes::validate_action_request(&payload).expect("nonempty selection");
+        let error = crate::action_routes::execute_session_action(&client, &config, action, &editor)
+            .await
+            .expect_err("whitespace is rejected during execution");
+        let (status, body) = crate::action_routes::action_error_response(&error);
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            body.0,
+            serde_json::json!({
+                "error": format!("wiki action failed: {message}"),
+                "code": "invalid-input",
+                "http_status": null,
+                "retryable": false,
+            })
+        );
+        // Inline edits and tags fetch a token first. Flags check the anchor first.
+        assert_eq!(backend.total_requests.load(Ordering::SeqCst), requests);
+    }
+    payload.concern_kind = Some(sp42_core::CitationConcernKind::FailedVerification);
+    let action =
+        crate::action_routes::validate_action_request(&payload).expect("nonempty selection");
+    let error = crate::action_routes::execute_session_action(&client, &config, action, &editor)
+        .await
+        .expect_err("the unsupported anchor takes precedence");
+    let (status, body) = crate::action_routes::action_error_response(&error);
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(body.0["code"], "citation-concern-anchor-not-implemented");
+}
+
+#[test]
 fn action_permissions_are_checked_independently_of_payload_shape() {
     let report = capability_report_allowing_edit();
     for kind in [SessionActionKind::Rollback, SessionActionKind::Patrol] {
@@ -3397,6 +3482,65 @@ fn wiki_config_for_backend(base_url: &str) -> sp42_core::WikiConfig {
 }
 
 #[tokio::test]
+async fn literal_inline_edit_preserves_target_spaces_and_omitted_replacement_deletes() {
+    let backend = spawn_mock_wiki_backend("A word B").await;
+    let config = wiki_config_for_backend(&backend.base_url);
+    let editor = sp42_core::ScriptedWikitextEditor::new(Vec::new(), String::new());
+    let client = crate::runtime_adapters::BearerHttpClient::new(
+        reqwest::Client::new(),
+        "test-access-token".to_string(),
+    );
+    let payload = inline_edit_request(None, Some(" word ".to_string()), None);
+    let action = crate::action_routes::validate_action_request(&payload).expect("literal deletion");
+    crate::action_routes::execute_session_action(&client, &config, action, &editor)
+        .await
+        .expect("delete the exact span including its spaces");
+    let edits = backend
+        .edit_bodies
+        .lock()
+        .expect("mock edit log should lock");
+    assert_eq!(edits.len(), 1);
+    assert_eq!(decoded_form_field(&edits[0], "text").as_deref(), Some("AB"));
+}
+
+#[tokio::test]
+async fn node_inline_edit_takes_precedence_and_allows_explicit_empty_replacement() {
+    let backend = spawn_mock_wiki_backend("literal").await;
+    let config = wiki_config_for_backend(&backend.base_url);
+    let locator = template_locator();
+    let editor = sp42_core::ScriptedWikitextEditor::new(
+        vec![sp42_core::ScriptedWikitextNode {
+            kind: sp42_core::WikitextNodeKind::Template,
+            anchor_text: locator.expected_text.clone(),
+        }],
+        "node removed".to_string(),
+    );
+    let client = crate::runtime_adapters::BearerHttpClient::new(
+        reqwest::Client::new(),
+        "test-access-token".to_string(),
+    );
+    let payload = inline_edit_request(
+        Some(locator),
+        Some("literal".to_string()),
+        Some(String::new()),
+    );
+    let action = crate::action_routes::validate_action_request(&payload).expect("node deletion");
+    crate::action_routes::execute_session_action(&client, &config, action, &editor)
+        .await
+        .expect("delete the specified node");
+    assert_eq!(editor.invocations()[0].payload, "");
+    let edits = backend
+        .edit_bodies
+        .lock()
+        .expect("mock edit log should lock");
+    assert_eq!(edits.len(), 1);
+    assert_eq!(
+        decoded_form_field(&edits[0], "text").as_deref(),
+        Some("node removed")
+    );
+}
+
+#[tokio::test]
 async fn inline_edit_with_locator_saves_editor_output() {
     let backend = spawn_mock_wiki_backend("unused page text").await;
     let config = wiki_config_for_backend(&backend.base_url);
@@ -3417,10 +3561,11 @@ async fn inline_edit_with_locator_saves_editor_output() {
         Some("{{cite web|url=https://example.org/b|title=Example B}}".to_string()),
     );
 
-    let response =
-        crate::action_routes::execute_inline_edit_action(&client, &config, &payload, &editor)
-            .await
-            .expect("node-anchored inline edit should succeed");
+    let action =
+        crate::action_routes::validate_action_request(&payload).expect("valid inline edit");
+    let response = crate::action_routes::execute_session_action(&client, &config, action, &editor)
+        .await
+        .expect("node-anchored inline edit should succeed");
 
     assert_eq!(response.status, 200);
     let invocations = editor.invocations();
@@ -3464,10 +3609,11 @@ async fn inline_edit_with_drifted_locator_refuses_without_saving() {
     );
     let payload = inline_edit_request(Some(template_locator()), None, Some("x".to_string()));
 
-    let error =
-        crate::action_routes::execute_inline_edit_action(&client, &config, &payload, &editor)
-            .await
-            .expect_err("drifted locator must refuse");
+    let action =
+        crate::action_routes::validate_action_request(&payload).expect("valid inline edit");
+    let error = crate::action_routes::execute_session_action(&client, &config, action, &editor)
+        .await
+        .expect_err("drifted locator must refuse");
 
     let sp42_core::ActionError::Execution {
         code,
@@ -3503,10 +3649,11 @@ async fn inline_edit_without_locator_refuses_ambiguous_literal_target() {
         Some("la phrase".to_string()),
     );
 
-    let error =
-        crate::action_routes::execute_inline_edit_action(&client, &config, &payload, &editor)
-            .await
-            .expect_err("ambiguous literal target must refuse");
+    let action =
+        crate::action_routes::validate_action_request(&payload).expect("valid inline edit");
+    let error = crate::action_routes::execute_session_action(&client, &config, action, &editor)
+        .await
+        .expect_err("ambiguous literal target must refuse");
 
     let sp42_core::ActionError::Execution { code, .. } = error;
     assert_eq!(code.as_deref(), Some("text-ambiguous"));
@@ -3642,7 +3789,10 @@ async fn flag_citation_partial_support_saves_wrapped_template_with_baserevid() {
         Some("source says 7%".to_string()),
     );
 
-    let response = crate::action_routes::execute_flag_citation_action(&client, &config, &payload)
+    let action =
+        crate::action_routes::validate_action_request(&payload).expect("valid citation flag");
+    let editor = sp42_core::ScriptedWikitextEditor::new(Vec::new(), String::new());
+    let response = crate::action_routes::execute_session_action(&client, &config, action, &editor)
         .await
         .expect("configured partial-support flag should succeed");
 
@@ -3684,7 +3834,10 @@ async fn flag_citation_refuses_when_wiki_has_no_configured_template() {
         None,
     );
 
-    let error = crate::action_routes::execute_flag_citation_action(&client, &config, &payload)
+    let action =
+        crate::action_routes::validate_action_request(&payload).expect("valid citation flag");
+    let editor = sp42_core::ScriptedWikitextEditor::new(Vec::new(), String::new());
+    let error = crate::action_routes::execute_session_action(&client, &config, action, &editor)
         .await
         .expect_err("unconfigured wiki must refuse rather than insert a wrong-language template");
 
@@ -3720,7 +3873,10 @@ async fn flag_citation_failed_verification_refuses_as_not_yet_implemented() {
         None,
     );
 
-    let error = crate::action_routes::execute_flag_citation_action(&client, &config, &payload)
+    let action =
+        crate::action_routes::validate_action_request(&payload).expect("valid citation flag");
+    let editor = sp42_core::ScriptedWikitextEditor::new(Vec::new(), String::new());
+    let error = crate::action_routes::execute_session_action(&client, &config, action, &editor)
         .await
         .expect_err("not-supported flag anchor is not implemented yet");
 
@@ -3760,7 +3916,10 @@ async fn flag_citation_refuses_ambiguous_claim_text() {
         None,
     );
 
-    let error = crate::action_routes::execute_flag_citation_action(&client, &config, &payload)
+    let action =
+        crate::action_routes::validate_action_request(&payload).expect("valid citation flag");
+    let editor = sp42_core::ScriptedWikitextEditor::new(Vec::new(), String::new());
+    let error = crate::action_routes::execute_session_action(&client, &config, action, &editor)
         .await
         .expect_err("ambiguous claim text must refuse rather than guess");
 

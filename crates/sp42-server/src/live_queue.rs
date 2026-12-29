@@ -32,27 +32,8 @@ use crate::runtime_status::{
 use crate::session_runtime::current_status;
 pub(crate) use crate::state::supervisor_snapshot_for_wiki;
 use crate::state::{AppState, IngestionSupervisorSnapshot};
-use crate::{
-    PublicStorageDocumentQuery, PublicStorageDocumentRouteKind, ResolvedPublicStorageDocument,
-    capability_report_for_request, live_operator_backend_status, resolved_wiki_config,
-};
-
-#[derive(Debug, Clone, Default)]
-pub(crate) struct LiveOperatorPublicContextState {
-    pub(crate) preferences: Option<ResolvedPublicStorageDocument>,
-    pub(crate) registry: Option<ResolvedPublicStorageDocument>,
-    pub(crate) active_team: Option<ResolvedPublicStorageDocument>,
-    pub(crate) active_rule_set: Option<ResolvedPublicStorageDocument>,
-    pub(crate) audit_period_slug: Option<String>,
-    pub(crate) notes: Vec<String>,
-}
-
-pub(crate) struct LivePublicDocumentLoadSpec {
-    pub(crate) kind: PublicStorageDocumentRouteKind,
-    pub(crate) query: PublicStorageDocumentQuery,
-    pub(crate) resolved_label: &'static str,
-    pub(crate) plan_label: &'static str,
-}
+use crate::storage_routes::LiveOperatorPublicContextState;
+use crate::{capability_report_for_request, live_operator_backend_status, resolved_wiki_config};
 
 #[derive(Debug, Default, serde::Deserialize)]
 pub(crate) struct LiveViewFilterParams {

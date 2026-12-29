@@ -44,13 +44,26 @@ pub(super) async fn bootstrap_bridge_session(base_url: &str) -> Result<BridgeSes
         .await
         .map_err(|error| format!("bridge request failed: {}", error.without_url()))?;
     let cookie = session_cookie(response.status(), response.headers())?;
-    let bytes = response.bytes().await.map_err(|error| {
-        format!(
-            "bridge response body could not be read: {}",
-            error.without_url()
-        )
-    })?;
+    let bytes = sp42_fetch::read_bounded(response, sp42_fetch::AUTH_BODY_BYTES)
+        .await
+        .map_err(|error| format!("bridge response body could not be read: {error}"))?;
     session(client, base_url, cookie, &bytes)
+}
+
+/// Keep error responses small even when a bridge returns an HTML error page.
+/// Never include a URL, request body or a serde error containing a private value.
+pub(super) async fn decode<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+) -> Result<T, &'static str> {
+    let limit = if response.status().is_success() {
+        sp42_fetch::DOCUMENT_BODY_BYTES
+    } else {
+        sp42_fetch::AUTH_BODY_BYTES
+    };
+    let bytes = sp42_fetch::read_bounded(response, limit)
+        .await
+        .map_err(|_| "unreadable or oversized response")?;
+    serde_json::from_slice(&bytes).map_err(|_| "invalid response body")
 }
 
 fn session_cookie(status: StatusCode, headers: &HeaderMap) -> Result<HeaderValue, String> {

@@ -2815,12 +2815,9 @@ async fn fetch_server_json(
         )
     })?;
 
-    response.json::<Value>().await.map_err(|error| {
-        format!(
-            "server endpoint {path} payload was invalid: {}",
-            error.without_url()
-        )
-    })
+    bridge::decode::<Value>(response)
+        .await
+        .map_err(|error| format!("server endpoint {path} payload was invalid: {error}"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2875,10 +2872,9 @@ async fn execute_bridge_action(
     let response = response
         .error_for_status()
         .map_err(|error| format!("bridge action request failed: {}", error.without_url()))?;
-    let action_response = response
-        .json::<SessionActionExecutionResponse>()
+    let action_response = bridge::decode::<SessionActionExecutionResponse>(response)
         .await
-        .map_err(|error| format!("bridge action payload was invalid: {}", error.without_url()))?;
+        .map_err(|error| format!("bridge action payload was invalid: {error}"))?;
 
     Ok(LocalBridgeActionExecutionReport {
         bridge_base_url: base_url.to_string(),
@@ -2917,15 +2913,9 @@ async fn fetch_bare_url_proposals(
         .map_err(|error| format!("bare-url proposals request failed: {}", error.without_url()))?
         .error_for_status()
         .map_err(|error| format!("bare-url proposals request failed: {}", error.without_url()))?;
-    response
-        .json::<sp42_core::BareUrlProposalsResponse>()
+    bridge::decode::<sp42_core::BareUrlProposalsResponse>(response)
         .await
-        .map_err(|error| {
-            format!(
-                "bare-url proposals payload was invalid: {}",
-                error.without_url()
-            )
-        })
+        .map_err(|error| format!("bare-url proposals payload was invalid: {error}"))
 }
 
 fn render_verify_page(
@@ -2998,10 +2988,9 @@ async fn fetch_page_report_via_bridge(
         .map_err(|error| format!("verify-page request failed: {}", error.without_url()))?
         .error_for_status()
         .map_err(|error| format!("verify-page request failed: {}", error.without_url()))?;
-    response
-        .json::<PageVerificationReport>()
+    bridge::decode::<PageVerificationReport>(response)
         .await
-        .map_err(|error| format!("verify-page payload was invalid: {}", error.without_url()))
+        .map_err(|error| format!("verify-page payload was invalid: {error}"))
 }
 
 /// Select a proposal from the response by ordinal. Returns the proposal if
@@ -3061,15 +3050,9 @@ async fn execute_bare_url_via_bridge(
         .map_err(|error| format!("bare-url apply request failed: {}", error.without_url()))?
         .error_for_status()
         .map_err(|error| format!("bare-url apply request failed: {}", error.without_url()))?;
-    let apply = response
-        .json::<sp42_core::BareUrlApplyResponse>()
+    let apply = bridge::decode::<sp42_core::BareUrlApplyResponse>(response)
         .await
-        .map_err(|error| {
-            format!(
-                "bare-url apply payload was invalid: {}",
-                error.without_url()
-            )
-        })?;
+        .map_err(|error| format!("bare-url apply payload was invalid: {error}"))?;
 
     Ok(BareUrlExecuteReport {
         bridge_base_url: bridge_base_url.to_string(),
@@ -3122,7 +3105,7 @@ where
         struct Refusal {
             code: String,
         }
-        let detail = match response.json::<Refusal>().await {
+        let detail = match bridge::decode::<Refusal>(response).await {
             Ok(refusal) => review_refusal(&refusal.code),
             Err(_) => "no recognized review error code",
         };
@@ -3130,12 +3113,9 @@ where
             "review request to {path} failed: HTTP {status}: {detail}"
         ));
     }
-    response.json::<Response>().await.map_err(|error| {
-        format!(
-            "review response from {path} was invalid: {}",
-            error.without_url()
-        )
-    })
+    bridge::decode::<Response>(response)
+        .await
+        .map_err(|error| format!("review response from {path} was invalid: {error}"))
 }
 
 /// Route a `review` subcommand to its runner on a fresh Tokio runtime
@@ -3377,15 +3357,9 @@ async fn run_review_sessions(args: &ReviewSessionsArgs) -> Result<ReviewSessions
         .map_err(|error| format!("review sessions request failed: {}", error.without_url()))?
         .error_for_status()
         .map_err(|error| format!("review sessions request failed: {}", error.without_url()))?;
-    response
-        .json::<ReviewSessionsResponse>()
+    bridge::decode::<ReviewSessionsResponse>(response)
         .await
-        .map_err(|error| {
-            format!(
-                "review sessions payload was invalid: {}",
-                error.without_url()
-            )
-        })
+        .map_err(|error| format!("review sessions payload was invalid: {error}"))
 }
 
 /// Shared review output shaping: JSON is the machine contract; text and

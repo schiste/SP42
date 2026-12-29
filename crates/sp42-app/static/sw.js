@@ -50,7 +50,7 @@ self.addEventListener("activate", (event) => {
         try {
           await self.registration.navigationPreload.enable();
         } catch (_) {
-          // Ignore browsers that advertise the API but reject enabling it.
+          console.warn("Navigation preload unavailable, using fetch");
         }
       }
 
@@ -105,7 +105,7 @@ self.addEventListener("fetch", (event) => {
   }
 
   if (event.request.mode === "navigate") {
-    event.respondWith(networkFirstNavigate(event.request, event.preloadResponse));
+    event.respondWith(networkFirst(event, true));
     return;
   }
 
@@ -113,7 +113,7 @@ self.addEventListener("fetch", (event) => {
     url.origin === self.location.origin &&
     (url.pathname.endsWith(".wasm") || url.pathname.endsWith(".js"))
   ) {
-    event.respondWith(staleWhileRevalidate(event.request));
+    event.respondWith(staleWhileRevalidate(event));
     return;
   }
 
@@ -124,94 +124,92 @@ self.addEventListener("fetch", (event) => {
     url.pathname.endsWith(".svg") ||
     url.pathname.endsWith(".ico")
   ) {
-    event.respondWith(cacheFirst(event.request));
+    event.respondWith(cacheFirst(event));
     return;
   }
 
   if (url.origin === self.location.origin) {
-    event.respondWith(networkFirst(event.request));
+    event.respondWith(networkFirst(event, false));
   }
 });
 
-async function networkFirstNavigate(request, preloadResponsePromise) {
+// Storage failures must not replace a successful response with an offline page.
+// Keep URLs, request data and browser exception messages out of diagnostics.
+async function cachedResponse(request) {
   try {
-    const preloadResponse = await preloadResponsePromise;
-    if (preloadResponse) {
-      return preloadResponse;
-    }
-
-    const response = await fetch(request);
-    if (response.ok) {
-      const cache = await caches.open(CACHE_NAME);
-      cache.put(request, response.clone());
-      return response;
-    }
-
-    const cached = await caches.match(request);
-    return cached || response;
+    return await caches.match(request);
   } catch (_) {
-    const cached = await caches.match(request);
-    if (cached) return cached;
-    const offline = await caches.match(OFFLINE_FALLBACK);
-    return (
-      offline ||
-      new Response("SP42 is offline.", {
-        status: 503,
-        headers: { "Content-Type": "text/plain; charset=utf-8" },
-      })
-    );
+    console.warn("Shell cache read failed");
+    return undefined;
   }
 }
 
-async function networkFirst(request) {
+async function storeResponse(request, response) {
+  if (request.method !== "GET" || !response.ok || response.status === 206) return;
   try {
-    const response = await fetch(request);
-    if (response.ok) {
-      const cache = await caches.open(CACHE_NAME);
-      cache.put(request, response.clone());
+    const copy = response.clone();
+    const cache = await caches.open(CACHE_NAME);
+    await cache.put(request, copy);
+  } catch (_) {
+    console.warn("Shell cache update failed");
+  }
+}
+
+async function networkResponse(request) {
+  try {
+    return await fetch(request);
+  } catch (error) {
+    if (error?.name !== "AbortError") console.warn("Shell network request failed");
+    return undefined;
+  }
+}
+
+async function networkFirst(event, navigate) {
+  if (navigate) {
+    try {
+      const preload = await event.preloadResponse;
+      if (preload) return preload;
+    } catch (_) {
+      console.warn("Navigation preload failed, retrying via fetch");
     }
+  }
+
+  const response = await networkResponse(event.request);
+  if (response?.ok) {
+    event.waitUntil(storeResponse(event.request, response));
     return response;
-  } catch (_) {
-    const cached = await caches.match(request);
-    return (
-      cached ||
-      new Response("SP42 is offline.", {
-        status: 503,
-        headers: { "Content-Type": "text/plain; charset=utf-8" },
-      })
-    );
   }
+  if (response && !navigate) return response;
+  const cached = await cachedResponse(event.request);
+  if (cached || response) return cached || response;
+  if (navigate) {
+    const offline = await cachedResponse(OFFLINE_FALLBACK);
+    if (offline) return offline;
+  }
+  return new Response("SP42 is offline.", {
+    status: 503,
+    headers: { "Content-Type": "text/plain; charset=utf-8" },
+  });
 }
 
-async function staleWhileRevalidate(request) {
-  const cache = await caches.open(CACHE_NAME);
-  const cached = await cache.match(request);
-  const fetchPromise = fetch(request)
-    .then((response) => {
-      if (response.ok) {
-        cache.put(request, response.clone());
-      }
-      return response;
-    })
-    .catch(() => cached ?? new Response("", { status: 503 }));
-
-  return cached ?? fetchPromise;
+async function staleWhileRevalidate(event) {
+  const cached = cachedResponse(event.request);
+  const refresh = networkResponse(event.request);
+  // A cache hit resolves respondWith early. Keep the refresh alive independently.
+  event.waitUntil(refresh.then((response) =>
+    response ? storeResponse(event.request, response) : undefined,
+  ));
+  return (await cached) ?? (await refresh) ?? new Response("", { status: 503 });
 }
 
-async function cacheFirst(request) {
-  const cached = await caches.match(request);
+async function cacheFirst(event) {
+  const cached = await cachedResponse(event.request);
   if (cached) return cached;
 
-  try {
-    const response = await fetch(request);
-    if (response.ok) {
-      const cache = await caches.open(CACHE_NAME);
-      cache.put(request, response.clone());
-    }
-    return response;
-  } catch (_) {
-    return new Response("", { status: 503 });
-  }
+  const response = await networkResponse(event.request);
+  if (!response) return new Response("", { status: 503 });
+  event.waitUntil(storeResponse(event.request, response));
+  return response;
 }
 
 async function notifyClients(message) {

@@ -1,12 +1,14 @@
+mod actions;
+mod repair;
+
 use leptos::prelude::*;
 use sp42_citation::{
     FindingGroup, finding_is_problem, page_verification_report_to_document, panel_agreement_label,
     render_page_verification_text, source_unavailable_detail,
 };
 use sp42_core::{
-    BareUrlApplyRequest, CitationConcernKind, CitationFinding, CitationVerdict, CitoidMetadata,
-    DevAuthBootstrapRequest, GroundingStatus, PageVerificationReport, ReverifyFindingRequest,
-    SessionActionExecutionRequest, SessionActionKind, SupportLevel, apply_reverified_finding,
+    CitationConcernKind, CitationFinding, CitationVerdict, CitoidMetadata, DevAuthBootstrapRequest,
+    GroundingStatus, PageVerificationReport, SupportLevel, apply_reverified_finding,
     parse_page_target,
 };
 use sp42_reporting::ReportSection;
@@ -28,9 +30,7 @@ use crate::components::ui_children;
 use crate::platform::auth::{
     bootstrap_dev_auth_session, execute_dev_auth_action, fetch_dev_auth_session_status,
 };
-use crate::platform::citation::{
-    apply_bare_url_proposal, fetch_bare_url_proposals, fetch_page_report, reverify_finding,
-};
+use crate::platform::citation::{fetch_bare_url_proposals, fetch_page_report, reverify_finding};
 use crate::platform::config::{is_local_deployment, selected_wiki_id};
 
 /// A re-verify result to fold into the page report: the card's stable identity
@@ -645,8 +645,7 @@ fn FindingActionRow(
                                 .with_disabled(Signal::derive(move || busy.get()))
                                 .on_click(move |_| {
                                     let current = finding.get_untracked();
-                                    let ref_id = current.ref_id.clone();
-                                    if ref_id.is_empty() {
+                                    if current.ref_id.is_empty() {
                                         set_status.set(
                                             "Re-verify needs an existing citation reference on the page."
                                                 .to_string(),
@@ -657,29 +656,7 @@ fn FindingActionRow(
                                     // the fresh verdict back in (and regroup) on success.
                                     let apply_ref_id = current.ref_id.clone();
                                     let apply_ordinal = current.use_site_ordinal;
-                                    let request = ReverifyFindingRequest {
-                                        wiki_id: wiki_id.clone(),
-                                        title: title.clone(),
-                                        rev_id: 0,
-                                        ref_id,
-                                        // The stable cross-revision key: the original cited URL
-                                        // (`archive_of` when verified via an archive, else the
-                                        // fetched provenance URL — both equal the use-site's
-                                        // `request.source_url`). Re-verify runs against the latest
-                                        // revision, where the page-global ordinal may have shifted,
-                                        // so match on the URL, not the position.
-                                        source_url: Some(
-                                            current
-                                                .archive_of
-                                                .as_ref()
-                                                .map_or_else(
-                                                    || current.provenance.url.to_string(),
-                                                    ToString::to_string,
-                                                ),
-                                        ),
-                                        // Positional fallback for older servers only.
-                                        use_site_ordinal: Some(current.use_site_ordinal),
-                                    };
+                                    let request = actions::reverify_request(&wiki_id, &title, &current);
                                     set_busy.set(true);
                                     set_status
                                         .set("Re-verifying against the current article state...".to_string());
@@ -763,21 +740,13 @@ fn FindingActionRow(
                                                         );
                                                         return;
                                                     }
-                                                    let request = SessionActionExecutionRequest {
-                                                        wiki_id: wiki_id.clone(),
-                                                        kind: SessionActionKind::InlineEdit,
-                                                        rev_id: base_rev_id.get_untracked(),
-                                                        title: Some(title.clone()),
-                                                        target_user: None,
-                                                        undo_after_rev_id: None,
-                                                        summary: Some("SP42: inline edit".to_string()),
-                                                        selected_text: Some(claim),
-                                                        batch_rev_ids: None,
-                                                        replacement_text: Some(replacement),
-                                                        node_locator: None,
-                                                        concern_kind: None,
-                                                        reason: None,
-                                                    };
+                                                    let request = actions::claim_request(
+                                                        &wiki_id,
+                                                        &title,
+                                                        base_rev_id.get_untracked(),
+                                                        claim,
+                                                        actions::ClaimAction::Edit { replacement },
+                                                    );
                                                     set_busy.set(true);
                                                     set_status.set("Saving edit...".to_string());
                                                     wasm_bindgen_futures::spawn_local(async move {
@@ -895,22 +864,13 @@ fn FindingActionRow(
                                                                 return;
                                                             }
                                                             let reason = textarea_value(&reason_id_for_confirm);
-                                                            let request = SessionActionExecutionRequest {
-                                                                wiki_id: wiki_id.clone(),
-                                                                kind: SessionActionKind::FlagCitation,
-                                                                rev_id: base_rev_id.get_untracked(),
-                                                                title: Some(title.clone()),
-                                                                target_user: None,
-                                                                undo_after_rev_id: None,
-                                                                summary: None,
-                                                                selected_text: Some(current.claim.clone()),
-                                                                batch_rev_ids: None,
-                                                                replacement_text: None,
-                                                                node_locator: None,
-                                                                concern_kind: Some(kind),
-                                                                reason: (!reason.trim().is_empty())
-                                                                    .then_some(reason),
-                                                            };
+                                                            let request = actions::claim_request(
+                                                                &wiki_id,
+                                                                &title,
+                                                                base_rev_id.get_untracked(),
+                                                                current.claim,
+                                                                actions::ClaimAction::Flag { kind, reason },
+                                                            );
                                                             set_busy.set(true);
                                                             set_status.set("Flagging citation...".to_string());
                                                             wasm_bindgen_futures::spawn_local(async move {
@@ -1023,72 +983,41 @@ fn FixCitationPanel(
             .into_any()
         }
         FixCitationRoute::Replace => {
-            let (proposal, set_proposal) = signal(None::<BareUrlApplyRequest>);
-            let (preview, set_preview) = signal(None::<(String, String)>);
+            let (proposal, set_proposal) = signal(None::<repair::PreparedRepair>);
             let (loading, set_loading) = signal(true);
             let (busy, set_busy) = signal(false);
-            // The original cited URL (the bare URL on the page), not the archive it may have been
-            // verified through — that's what the bare-URL proposals are keyed by.
-            let source_url = {
-                let f = finding.get_untracked();
-                f.archive_of
-                    .as_ref()
-                    .map_or_else(|| f.provenance.url.to_string(), ToString::to_string)
-            };
-
-            let wiki_for_load = wiki_id.clone();
-            let title_for_load = title.clone();
-            let source_url_for_load = source_url.clone();
+            let source_url = actions::source_url(&finding.get_untracked());
             wasm_bindgen_futures::spawn_local(async move {
-                match fetch_bare_url_proposals(&wiki_for_load, &title_for_load, rev_id).await {
-                    Ok(response) => {
-                        // A URL can appear on more than one reference; each yields its own
-                        // proposal with its own locator. The finding identifies only the source
-                        // URL, so if two references cite it, we can't tell which locator this card
-                        // belongs to — applying the first would repair the wrong reference. Proceed
-                        // only when the match is unique; otherwise refuse and point at the CLI,
-                        // which addresses a reference by locator.
-                        let mut matching = response
-                            .proposals
-                            .into_iter()
-                            .filter(|p| p.url == source_url_for_load);
-                        match (matching.next(), matching.next()) {
-                            (Some(found), None) => {
-                                set_preview.set(Some((
-                                    found.current_anchor.clone(),
-                                    found.replacement_wikitext.clone(),
-                                )));
-                                set_proposal.set(Some(BareUrlApplyRequest {
-                                    wiki_id: wiki_for_load.clone(),
-                                    title: title_for_load.clone(),
-                                    rev_id,
-                                    locator: found.locator,
-                                    replacement_wikitext: found.replacement_wikitext,
-                                    summary: None,
-                                }));
-                            }
-                            (Some(_), Some(_)) => set_status.set(
+                match fetch_bare_url_proposals(&wiki_id, &title, rev_id).await {
+                    Ok(response) => match repair::select(
+                        wiki_id,
+                        title,
+                        rev_id,
+                        &source_url,
+                        response.proposals,
+                    ) {
+                        repair::Selection::Unique(repair) => set_proposal.set(Some(repair)),
+                        repair::Selection::Ambiguous => set_status.set(
                                 "Fix citation: this page has more than one reference to the same \
                                  bare URL, so SP42 can't tell which one this finding points to. \
                                  Repair it from the CLI, which targets the reference by locator."
                                     .to_string(),
                             ),
-                            (None, _) => {}
-                        }
-                    }
+                        repair::Selection::Missing => {}
+                    },
                     Err(error) => set_status.set(format!("Fix citation: {error}")),
                 }
                 set_loading.set(false);
             });
 
             let confirm_replace = move |_: leptos::ev::MouseEvent| {
-                let Some(request) = proposal.get_untracked() else {
+                let Some(repair) = proposal.get_untracked() else {
                     return;
                 };
                 set_busy.set(true);
                 set_status.set("Applying bare-URL repair...".to_string());
                 wasm_bindgen_futures::spawn_local(async move {
-                    match apply_bare_url_proposal(&request).await {
+                    match repair.apply().await {
                         Ok(response) if response.accepted => {
                             set_status.set(
                                 "Citation repaired. Click Re-verify to check the fresh result."
@@ -1116,7 +1045,7 @@ fn FixCitationPanel(
                             })))
                                 .into_any();
                         }
-                        match preview.get() {
+                        match proposal.with(|value| value.as_ref().map(repair::PreparedRepair::preview)) {
                             Some((before, after)) => {
                                 view! {
                                     {EvidenceBlock(EvidenceBlockProps::new("Current", before))}
@@ -1444,6 +1373,23 @@ mod action_row_tests {
             book_scan: None,
             schema_version: 1,
         }
+    }
+
+    #[wasm_bindgen_test]
+    fn reverify_uses_original_url_and_retains_legacy_position() {
+        let mut current = finding(CitationVerdict::SourceUnavailable);
+        current.use_site_ordinal = 5;
+        let direct = super::actions::reverify_request("frwiki", "Title", &current);
+        assert_eq!(direct.source_url.as_deref(), Some("https://example.org/a"));
+        current.archive_of = Some(url::Url::parse("https://example.org/original").unwrap());
+        let archived = super::actions::reverify_request("frwiki", "Title", &current);
+        assert_eq!(archived.rev_id, 0);
+        assert_eq!(archived.ref_id, current.ref_id);
+        assert_eq!(
+            archived.source_url.as_deref(),
+            Some("https://example.org/original")
+        );
+        assert_eq!(archived.use_site_ordinal, Some(5));
     }
 
     #[wasm_bindgen_test]

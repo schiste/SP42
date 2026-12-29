@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use tokio::sync::{RwLock, broadcast};
 
@@ -70,11 +71,36 @@ struct CoordinationRoomState {
     sender: broadcast::Sender<CoordinationEnvelope>,
     state: CoordinationState,
     presence_last_seen_ms: HashMap<String, i64>,
-    connected_clients: u32,
     published_messages: u64,
     accepted_messages: u64,
     invalid_messages: u64,
-    last_activity_ms: Option<i64>,
+    last_activity_ms: Arc<AtomicI64>,
+}
+
+// A receiver is the registration. Dropping it updates the sender's live
+// count synchronously, including on cancellation while the room map is locked.
+#[must_use]
+pub(crate) struct RoomClient {
+    receiver: broadcast::Receiver<CoordinationEnvelope>,
+    last_activity_ms: Arc<AtomicI64>,
+    clock: Arc<dyn Clock>,
+}
+
+impl RoomClient {
+    pub(crate) async fn recv(
+        &mut self,
+    ) -> Result<CoordinationEnvelope, broadcast::error::RecvError> {
+        self.receiver.recv().await
+    }
+}
+
+impl Drop for RoomClient {
+    fn drop(&mut self) {
+        // Start the idle period when the connection ends, before releasing
+        // the receiver. A concurrent publication may have a later timestamp.
+        self.last_activity_ms
+            .fetch_max(self.clock.now_ms(), Ordering::Relaxed);
+    }
 }
 
 impl CoordinationRegistry {
@@ -87,11 +113,6 @@ impl CoordinationRegistry {
 
     fn current_time_ms(&self) -> i64 {
         self.clock.now_ms()
-    }
-
-    pub async fn subscribe(&self, wiki_id: &str) -> broadcast::Receiver<CoordinationEnvelope> {
-        let sender = self.room_sender(wiki_id).await;
-        sender.subscribe()
     }
 
     pub async fn publish(&self, wiki_id: &str, envelope: CoordinationEnvelope) -> usize {
@@ -113,11 +134,12 @@ impl CoordinationRegistry {
         prune_inactive_rooms(&mut rooms, current_time_ms);
         let room = rooms
             .entry(wiki_id.to_string())
-            .or_insert_with(|| new_room_state(wiki_id));
+            .or_insert_with(|| new_room_state(wiki_id, current_time_ms));
         let accepted = decoded.is_ok_and(|message| apply_to_room(room, message, current_time_ms));
         // Published counts all attempts, including malformed frames (SP42#146).
         room.published_messages = room.published_messages.saturating_add(1);
-        room.last_activity_ms = Some(current_time_ms);
+        room.last_activity_ms
+            .fetch_max(current_time_ms, Ordering::Relaxed);
         if !accepted {
             room.invalid_messages = room.invalid_messages.saturating_add(1);
             return 0;
@@ -127,36 +149,20 @@ impl CoordinationRegistry {
         room.sender.send(envelope).unwrap_or(0)
     }
 
-    pub async fn connect_client(&self, wiki_id: &str) {
+    pub(crate) async fn connect_client(&self, wiki_id: &str) -> RoomClient {
         let mut rooms = self.rooms.write().await;
         let current_time_ms = self.current_time_ms();
         prune_inactive_rooms(&mut rooms, current_time_ms);
         let room = rooms
             .entry(wiki_id.to_string())
-            .or_insert_with(|| new_room_state(wiki_id));
-        room.connected_clients = room.connected_clients.saturating_add(1);
-        room.last_activity_ms = Some(current_time_ms);
+            .or_insert_with(|| new_room_state(wiki_id, current_time_ms));
+        room.last_activity_ms
+            .fetch_max(current_time_ms, Ordering::Relaxed);
         prune_stale_presence(room, current_time_ms);
-    }
-
-    pub async fn disconnect_client(&self, wiki_id: &str) {
-        let mut rooms = self.rooms.write().await;
-        let current_time_ms = self.current_time_ms();
-        prune_inactive_rooms(&mut rooms, current_time_ms);
-        let should_remove = if let Some(room) = rooms.get_mut(wiki_id) {
-            room.connected_clients = room.connected_clients.saturating_sub(1);
-            room.last_activity_ms = Some(current_time_ms);
-            prune_stale_presence(room, current_time_ms);
-            room.connected_clients == 0
-                && room.published_messages == 0
-                && room.accepted_messages == 0
-                && room.invalid_messages == 0
-        } else {
-            false
-        };
-
-        if should_remove {
-            rooms.remove(wiki_id);
+        RoomClient {
+            receiver: room.sender.subscribe(),
+            last_activity_ms: room.last_activity_ms.clone(),
+            clock: self.clock.clone(),
         }
     }
 
@@ -197,7 +203,7 @@ impl CoordinationRegistry {
             room: room_summary(wiki_id, room),
             state: Some(room.state.summary()),
             metrics: CoordinationRoomMetrics {
-                last_activity_ms: room.last_activity_ms,
+                last_activity_ms: Some(room.last_activity_ms.load(Ordering::Relaxed)),
                 published_messages: room.published_messages,
                 accepted_messages: room.accepted_messages,
                 invalid_messages: room.invalid_messages,
@@ -218,7 +224,7 @@ impl CoordinationRegistry {
                 room: room_summary(wiki_id, room),
                 state: Some(room.state.summary()),
                 metrics: CoordinationRoomMetrics {
-                    last_activity_ms: room.last_activity_ms,
+                    last_activity_ms: Some(room.last_activity_ms.load(Ordering::Relaxed)),
                     published_messages: room.published_messages,
                     accepted_messages: room.accepted_messages,
                     invalid_messages: room.invalid_messages,
@@ -235,14 +241,6 @@ impl CoordinationRegistry {
     }
 
     #[cfg(test)]
-    pub async fn set_last_activity_for_test(&self, wiki_id: &str, last_activity_ms: i64) {
-        let mut rooms = self.rooms.write().await;
-        if let Some(room) = rooms.get_mut(wiki_id) {
-            room.last_activity_ms = Some(last_activity_ms);
-        }
-    }
-
-    #[cfg(test)]
     pub async fn set_presence_last_seen_for_test(
         &self,
         wiki_id: &str,
@@ -255,23 +253,6 @@ impl CoordinationRegistry {
                 .insert(actor.to_string(), last_seen_ms);
         }
     }
-
-    async fn room_sender(&self, wiki_id: &str) -> broadcast::Sender<CoordinationEnvelope> {
-        {
-            let rooms = self.rooms.read().await;
-            if let Some(room) = rooms.get(wiki_id) {
-                return room.sender.clone();
-            }
-        }
-
-        let mut rooms = self.rooms.write().await;
-        prune_inactive_rooms(&mut rooms, self.current_time_ms());
-        rooms
-            .entry(wiki_id.to_string())
-            .or_insert_with(|| new_room_state(wiki_id))
-            .sender
-            .clone()
-    }
 }
 
 impl Default for CoordinationRegistry {
@@ -280,17 +261,16 @@ impl Default for CoordinationRegistry {
     }
 }
 
-fn new_room_state(wiki_id: &str) -> CoordinationRoomState {
+fn new_room_state(wiki_id: &str, now_ms: i64) -> CoordinationRoomState {
     let (sender, _) = broadcast::channel(ROOM_CAPACITY);
     CoordinationRoomState {
         sender,
         state: CoordinationState::new(wiki_id),
         presence_last_seen_ms: HashMap::new(),
-        connected_clients: 0,
         published_messages: 0,
         accepted_messages: 0,
         invalid_messages: 0,
-        last_activity_ms: None,
+        last_activity_ms: Arc::new(AtomicI64::new(now_ms)),
     }
 }
 
@@ -299,7 +279,7 @@ fn room_summary(wiki_id: &str, room: &CoordinationRoomState) -> CoordinationRoom
 
     CoordinationRoomSummary {
         wiki_id: wiki_id.to_string(),
-        connected_clients: room.connected_clients,
+        connected_clients: u32::try_from(room.sender.receiver_count()).unwrap_or(u32::MAX),
         published_messages: room.published_messages,
         claim_count: summary.claims.len(),
         presence_count: summary.presence.len(),
@@ -359,15 +339,15 @@ fn prune_inactive_rooms(rooms: &mut HashMap<String, CoordinationRoomState>, curr
 }
 
 fn room_is_stale(room: &CoordinationRoomState, current_time_ms: i64) -> bool {
-    if room.connected_clients != 0 {
+    if room.sender.receiver_count() != 0 {
         return false;
     }
 
-    let Some(last_activity_ms) = room.last_activity_ms else {
-        return false;
-    };
-
-    current_time_ms.saturating_sub(last_activity_ms) >= ROOM_IDLE_EVICT_AFTER_MS
+    // Empty rooms are removed on the very next access. Keep rooms with
+    // history available for inspection throughout the idle period.
+    room.published_messages == 0
+        || current_time_ms.saturating_sub(room.last_activity_ms.load(Ordering::Relaxed))
+            >= ROOM_IDLE_EVICT_AFTER_MS
 }
 
 #[cfg(test)]
@@ -406,7 +386,7 @@ mod tests {
     #[tokio::test]
     async fn publishes_to_all_subscribers_in_room() {
         let registry = CoordinationRegistry::default();
-        let mut receiver = registry.subscribe("frwiki").await;
+        let mut receiver = registry.connect_client("frwiki").await;
 
         // Relay same-room anonymous payloads verbatim.
         let payload = encode_message(&CoordinationMessage::EditClaim(EditClaim {
@@ -436,8 +416,7 @@ mod tests {
         // Fail-closed (SP42#146): an undecodable payload is counted but never fanned
         // out, so it cannot bypass the authenticated actor-rewrite.
         let registry = CoordinationRegistry::default();
-        registry.connect_client("frwiki").await;
-        let mut receiver = registry.subscribe("frwiki").await;
+        let mut receiver = registry.connect_client("frwiki").await;
 
         let delivered = registry
             .publish(
@@ -452,7 +431,7 @@ mod tests {
         assert_eq!(delivered, 0, "undecodable payload must not be relayed");
         assert!(
             matches!(
-                receiver.try_recv(),
+                receiver.receiver.try_recv(),
                 Err(tokio::sync::broadcast::error::TryRecvError::Empty)
             ),
             "subscriber must receive nothing"
@@ -469,7 +448,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_mismatched_room_and_nested_review_without_relay_or_presence() {
         let registry = CoordinationRegistry::default();
-        let mut receiver = registry.subscribe("frwiki").await;
+        let mut receiver = registry.connect_client("frwiki").await;
         let heartbeat =
             CoordinationMessage::PresenceHeartbeat(sp42_coordination::PresenceHeartbeat {
                 wiki_id: "enwiki".into(),
@@ -491,7 +470,7 @@ mod tests {
             );
         }
         assert!(matches!(
-            receiver.try_recv(),
+            receiver.receiver.try_recv(),
             Err(tokio::sync::broadcast::error::TryRecvError::Empty)
         ));
         let inspection = registry.room_inspection("frwiki").await.expect("room");
@@ -509,8 +488,8 @@ mod tests {
     #[tokio::test]
     async fn isolates_rooms() {
         let registry = CoordinationRegistry::default();
-        let _fr = registry.subscribe("frwiki").await;
-        let _en = registry.subscribe("enwiki").await;
+        let _fr = registry.connect_client("frwiki").await;
+        let _en = registry.connect_client("enwiki").await;
 
         assert_eq!(registry.room_count().await, 2);
     }
@@ -518,7 +497,7 @@ mod tests {
     #[tokio::test]
     async fn reports_room_snapshot() {
         let registry = CoordinationRegistry::default();
-        registry.connect_client("frwiki").await;
+        let _client = registry.connect_client("frwiki").await;
         registry
             .publish(
                 "frwiki",
@@ -569,7 +548,7 @@ mod tests {
     #[tokio::test]
     async fn records_invalid_payloads_and_last_activity() {
         let registry = CoordinationRegistry::default();
-        registry.connect_client("frwiki").await;
+        let _client = registry.connect_client("frwiki").await;
         registry
             .publish(
                 "frwiki",
@@ -595,10 +574,26 @@ mod tests {
     #[tokio::test]
     async fn prunes_empty_rooms_after_disconnect() {
         let registry = CoordinationRegistry::default();
-        registry.connect_client("frwiki").await;
-        registry.disconnect_client("frwiki").await;
+        drop(registry.connect_client("frwiki").await);
+        assert!(registry.snapshot().await.rooms.is_empty());
 
         assert_eq!(registry.room_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn cancellation_releases_only_its_registration_even_under_contention() {
+        let registry = CoordinationRegistry::default();
+        let other = registry.connect_client("frwiki").await;
+        let mut client = registry.connect_client("frwiki").await;
+        let rooms = registry.rooms.write().await;
+        let task = tokio::spawn(async move { client.recv().await });
+        task.abort();
+        assert!(task.await.expect_err("aborted").is_cancelled());
+        assert_eq!(rooms["frwiki"].sender.receiver_count(), 1);
+        drop(rooms);
+        assert_eq!(registry.snapshot().await.rooms[0].connected_clients, 1);
+        drop(other);
+        assert!(registry.snapshot().await.rooms.is_empty());
     }
 
     #[tokio::test]
@@ -612,7 +607,7 @@ mod tests {
         }))
         .expect("message should encode");
 
-        registry.connect_client("frwiki").await;
+        let client = registry.connect_client("frwiki").await;
         registry
             .publish(
                 "frwiki",
@@ -622,9 +617,11 @@ mod tests {
                 },
             )
             .await;
-        registry.disconnect_client("frwiki").await;
-        clock.set_now_ms(10_000 + ROOM_IDLE_EVICT_AFTER_MS + 1);
-        registry.set_last_activity_for_test("frwiki", 10_000).await;
+        let disconnected_at = 10_000 + ROOM_IDLE_EVICT_AFTER_MS + 1;
+        clock.set_now_ms(disconnected_at);
+        drop(client);
+        assert_eq!(registry.snapshot().await.rooms[0].connected_clients, 0);
+        clock.set_now_ms(disconnected_at + ROOM_IDLE_EVICT_AFTER_MS);
 
         let snapshot = registry.snapshot().await;
 

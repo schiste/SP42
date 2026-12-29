@@ -1,7 +1,10 @@
 //! Read-only clients for public citation metadata and wiki revision queries.
 
-use sp42_core::{ActionError, build_citoid_request};
+use reqwest::StatusCode;
+use sp42_core::{ActionError, WikiConfig, build_citoid_request};
 use sp42_types::{HttpClient, HttpMethod, HttpRequest};
+use std::time::Duration;
+use tracing::warn;
 
 /// This public metadata service never receives an operator credential.
 pub(crate) struct Citoid<'a> {
@@ -89,4 +92,176 @@ pub(crate) async fn fetch_latest_revid(
     }
 
     crate::wiki_response::latest(&response.body, title)
+}
+
+const WIKIMEDIA_API_RETRY_ATTEMPTS: usize = 3;
+const WIKIMEDIA_API_RETRY_DELAY_MS: u64 = 150;
+const RESPONSE_BODY_PREVIEW_LIMIT: usize = 1_000;
+
+pub(crate) fn truncate_response_body(body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    if text.chars().count() > RESPONSE_BODY_PREVIEW_LIMIT {
+        let truncated = text
+            .chars()
+            .take(RESPONSE_BODY_PREVIEW_LIMIT)
+            .collect::<String>();
+        format!("{truncated}...")
+    } else {
+        text.into_owned()
+    }
+}
+
+/// Authenticated action API reads. Implementations own transport and retry policy.
+pub(crate) trait WikiQuery {
+    async fn query_bytes(
+        &self,
+        access_token: &str,
+        config: &WikiConfig,
+        query: &[(&str, &str)],
+        label: &str,
+    ) -> Result<Vec<u8>, String>;
+}
+
+impl WikiQuery for reqwest::Client {
+    async fn query_bytes(
+        &self,
+        access_token: &str,
+        config: &WikiConfig,
+        query: &[(&str, &str)],
+        label: &str,
+    ) -> Result<Vec<u8>, String> {
+        let mut last_error = None;
+
+        for attempt in 1..=WIKIMEDIA_API_RETRY_ATTEMPTS {
+            let response = self
+                .get(config.api_url.clone())
+                .bearer_auth(access_token)
+                .query(query)
+                .send()
+                .await;
+
+            match response {
+                Ok(response) => {
+                    let status = response.status();
+                    let body = response
+                        .bytes()
+                        .await
+                        .map_err(|error| format!("{label} body failed: {error}"))?
+                        .to_vec();
+
+                    if status.is_success() {
+                        return Ok(body);
+                    }
+
+                    let retryable = matches!(
+                        status,
+                        StatusCode::TOO_MANY_REQUESTS
+                            | StatusCode::BAD_GATEWAY
+                            | StatusCode::SERVICE_UNAVAILABLE
+                            | StatusCode::GATEWAY_TIMEOUT
+                    );
+                    let message = format!(
+                        "{label} failed with HTTP {} on attempt {attempt}/{}: {}",
+                        status.as_u16(),
+                        WIKIMEDIA_API_RETRY_ATTEMPTS,
+                        truncate_response_body(&body)
+                    );
+                    if retryable && attempt < WIKIMEDIA_API_RETRY_ATTEMPTS {
+                        warn!(
+                            label,
+                            attempt,
+                            status = status.as_u16(),
+                            "retrying wikimedia api request"
+                        );
+                        tokio::time::sleep(Duration::from_millis(WIKIMEDIA_API_RETRY_DELAY_MS))
+                            .await;
+                        last_error = Some(message);
+                        continue;
+                    }
+                    return Err(message);
+                }
+                Err(error) => {
+                    let message = format!(
+                        "{label} transport failed on attempt {attempt}/{WIKIMEDIA_API_RETRY_ATTEMPTS}: {error}"
+                    );
+                    if attempt < WIKIMEDIA_API_RETRY_ATTEMPTS {
+                        warn!(label, attempt, error = %error, "retrying wikimedia api transport failure");
+                        tokio::time::sleep(Duration::from_millis(WIKIMEDIA_API_RETRY_DELAY_MS))
+                            .await;
+                        last_error = Some(message);
+                        continue;
+                    }
+                    return Err(message);
+                }
+            }
+        }
+
+        Err(last_error.unwrap_or_else(|| format!("{label} failed without a response")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::Router;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::get;
+
+    use super::{Citoid, CitoidLookup, WikiQuery};
+
+    #[tokio::test]
+    async fn anonymous_lookup_and_authenticated_retries_share_only_the_pool() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("loopback");
+        let base = format!("http://{}", listener.local_addr().expect("address"));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let attempts = calls.clone();
+        let routes = Router::new()
+            .route(
+                "/api",
+                get(move |headers: HeaderMap| async move {
+                    if headers.get("authorization").and_then(|v| v.to_str().ok())
+                        != Some("Bearer fixture")
+                    {
+                        return (StatusCode::UNAUTHORIZED, "missing");
+                    }
+                    if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                        (StatusCode::SERVICE_UNAVAILABLE, "try again")
+                    } else {
+                        (StatusCode::OK, "ready")
+                    }
+                }),
+            )
+            .fallback(|headers: HeaderMap| async move {
+                if headers.contains_key("authorization") {
+                    return (StatusCode::BAD_REQUEST, "");
+                }
+                (
+                    StatusCode::OK,
+                    include_str!("../../../fixtures/citoid/basic.json"),
+                )
+            });
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await });
+        let client = crate::runtime_adapters::build_http_client().expect("pool");
+        let mut config = sp42_wiki::WikiRegistry::embedded_default()
+            .expect("registry")
+            .default_config();
+        config.api_url = format!("{base}/api").parse().expect("local URL");
+        let body = client
+            .query_bytes("fixture", &config, &[("action", "query")], "test")
+            .await;
+        let object = Citoid::mock(&client, &base)
+            .lookup("https://example.org/item")
+            .await;
+        server.abort();
+        assert_eq!(body.expect("one retry"), b"ready");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(
+            object.is_some(),
+            "anonymous lookup must not forward the wiki credential"
+        );
+    }
 }

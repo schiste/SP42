@@ -25,6 +25,11 @@ pub fn browser_service_worker_container() -> Option<web_sys::ServiceWorkerContai
     browser_navigator().map(|navigator| navigator.service_worker())
 }
 
+/// Read the query string of the current browser location.
+///
+/// # Errors
+///
+/// Returns an error if the window is unavailable or the browser denies access.
 #[cfg(target_arch = "wasm32")]
 pub fn browser_location_search() -> Result<Option<String>, String> {
     let Some(window) = browser_window() else {
@@ -38,12 +43,16 @@ pub fn browser_location_search() -> Result<Option<String>, String> {
 }
 
 #[cfg(target_arch = "wasm32")]
+#[must_use]
 pub fn browser_is_secure_context() -> bool {
-    browser_window()
-        .map(|window| window.is_secure_context())
-        .unwrap_or(false)
+    browser_window().is_some_and(|window| window.is_secure_context())
 }
 
+/// Expose a diagnostic section on the browser window.
+///
+/// # Errors
+///
+/// Returns an error if the window is unavailable or the property cannot be set.
 #[cfg(target_arch = "wasm32")]
 pub fn publish_window_status_lines(key: &str, lines: &[String]) -> Result<(), String> {
     let Some(window) = browser_window() else {
@@ -64,6 +73,7 @@ pub fn publish_window_status_lines(key: &str, lines: &[String]) -> Result<(), St
 }
 
 #[cfg(target_arch = "wasm32")]
+#[must_use]
 pub fn browser_manifest_href() -> Option<String> {
     browser_document()
         .and_then(|document| {

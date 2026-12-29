@@ -179,7 +179,7 @@ impl Storage for LocalStorageBrowserStorage {
         let Some(value) = storage
             .get_item(key)
             .map_err(|error| StorageError::Operation {
-                message: js_error_message(error),
+                message: js_error_message(&error),
             })?
         else {
             return Ok(None);
@@ -199,7 +199,7 @@ impl Storage for LocalStorageBrowserStorage {
         storage
             .set_item(&key, &encoded)
             .map_err(|error| StorageError::Operation {
-                message: js_error_message(error),
+                message: js_error_message(&error),
             })
     }
 
@@ -211,7 +211,7 @@ impl Storage for LocalStorageBrowserStorage {
         storage
             .remove_item(key)
             .map_err(|error| StorageError::Operation {
-                message: js_error_message(error),
+                message: js_error_message(&error),
             })
     }
 }
@@ -346,6 +346,11 @@ struct BrowserWebSocketHandle {
 }
 
 impl BrowserEventSource {
+    /// Open a browser event stream for the given URL.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the stream URL is invalid or the browser cannot create the event source.
     pub fn connect(url: &Url) -> Result<Self, EventSourceError> {
         let queue = Inbox::new(|| {
             Err(EventSourceError::Disconnected {
@@ -389,6 +394,11 @@ impl EventSource for BrowserEventSource {
 }
 
 impl BrowserWebSocket {
+    /// Open a browser `WebSocket` for the given URL.
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport error if the browser rejects the socket constructor.
     pub fn connect(url: &Url) -> Result<Self, WebSocketError> {
         Ok(Self {
             handle: Arc::new(SendWrapper::new(build_websocket_handle(url.as_ref())?)),
@@ -437,7 +447,7 @@ impl WebSocket for BrowserWebSocket {
             WebSocketFrame::Binary(bytes) => handle.socket.send_with_u8_array(&bytes),
         }
         .map_err(|error| WebSocketError::Transport {
-            message: js_error_message(error),
+            message: js_error_message(&error),
         })
     }
 
@@ -490,7 +500,7 @@ fn browser_local_storage() -> Result<Option<web_sys::Storage>, StorageError> {
         })?
         .local_storage()
         .map_err(|error| StorageError::Operation {
-            message: js_error_message(error),
+            message: js_error_message(&error),
         })
 }
 
@@ -502,7 +512,7 @@ fn build_event_source_handle(
     let url = apply_last_event_id_hint(base_url, last_event_id)?;
     let source =
         web_sys::EventSource::new(&url).map_err(|error| EventSourceError::Disconnected {
-            message: js_error_message(error),
+            message: js_error_message(&error),
         })?;
 
     let on_message_queue = Rc::clone(&queue);
@@ -537,7 +547,7 @@ fn build_event_source_handle(
 
 fn build_websocket_handle(url: &str) -> Result<BrowserWebSocketHandle, WebSocketError> {
     let socket = web_sys::WebSocket::new(url).map_err(|error| WebSocketError::Transport {
-        message: js_error_message(error),
+        message: js_error_message(&error),
     })?;
     socket.set_binary_type(web_sys::BinaryType::Arraybuffer);
     let queue = Inbox::new(|| {

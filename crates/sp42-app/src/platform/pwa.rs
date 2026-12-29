@@ -38,6 +38,10 @@ pub struct PwaBrowserContext {
     pub browser_label: Option<String>,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "The public browser status reports independent environment, worker and prompt flags."
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PwaEnvironmentStatus {
     pub secure_context: bool,
@@ -532,7 +536,7 @@ fn browser_service_worker_controlled() -> bool {
 
 #[cfg(target_arch = "wasm32")]
 fn service_worker_update_ready() -> bool {
-    SERVICE_WORKER_UPDATE_READY.with(|cell| cell.get())
+    SERVICE_WORKER_UPDATE_READY.get()
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -564,6 +568,7 @@ thread_local! {
 ///
 /// Returns `true` if the element was appended successfully.
 #[cfg(target_arch = "wasm32")]
+#[must_use]
 pub fn inject_manifest_link() -> bool {
     let Some(document) = globals::browser_document() else {
         return false;
@@ -617,6 +622,7 @@ pub(crate) fn clear_listeners() {
 /// The event is stored in thread-local storage for later use by
 /// [`trigger_install_prompt`].  Returns `true` if the listener was attached.
 #[cfg(target_arch = "wasm32")]
+#[must_use]
 pub fn listen_for_install_prompt() -> bool {
     let Some(window) = globals::browser_window() else {
         return false;
@@ -659,6 +665,7 @@ fn parse_worker_message(kind: &str, cache: Option<String>) -> Option<WorkerMessa
 }
 
 #[cfg(target_arch = "wasm32")]
+#[must_use]
 pub fn listen_for_service_worker_messages() -> bool {
     let Some(container) = globals::browser_service_worker_container() else {
         return false;
@@ -699,30 +706,33 @@ pub fn listen_for_service_worker_messages() -> bool {
 /// Returns `Ok(true)` if the user accepted, `Ok(false)` if dismissed.
 /// The prompt is consumed — subsequent calls return `Err` until the browser
 /// fires a new `beforeinstallprompt`.
+///
+/// # Errors
+///
+/// Returns an error when no prompt is pending or the browser fails to show it.
 #[cfg(target_arch = "wasm32")]
 pub async fn trigger_install_prompt() -> Result<bool, String> {
-    use super::js_error_message;
-
     let prompt = DEFERRED_INSTALL_PROMPT.with(|cell| cell.borrow_mut().take());
 
     let Some(prompt) = prompt else {
         return Err("No install prompt available.".to_string());
     };
 
-    let prompt_fn = js_sys::Reflect::get(&prompt, &"prompt".into()).map_err(js_error_message)?;
+    let prompt_fn = js_sys::Reflect::get(&prompt, &"prompt".into())
+        .map_err(|error| super::js_error_message(&error))?;
     let prompt_fn: js_sys::Function = prompt_fn
         .dyn_into()
         .map_err(|_| "prompt is not a function".to_string())?;
 
     let promise: js_sys::Promise = prompt_fn
         .call0(&prompt)
-        .map_err(js_error_message)?
+        .map_err(|error| super::js_error_message(&error))?
         .dyn_into()
         .map_err(|_| "prompt() did not return a Promise".to_string())?;
 
     let result = wasm_bindgen_futures::JsFuture::from(promise)
         .await
-        .map_err(js_error_message)?;
+        .map_err(|error| super::js_error_message(&error))?;
 
     let outcome = js_sys::Reflect::get(&result, &"outcome".into())
         .ok()
@@ -792,6 +802,11 @@ pub async fn initialize_pwa() -> PwaEnvironmentStatus {
     status
 }
 
+/// Inspect the current browser environment and service worker registration.
+///
+/// # Errors
+///
+/// Returns an error if the browser rejects the registration lookup or returns an invalid registration.
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_pwa_environment_status() -> Result<PwaEnvironmentStatus, String> {
     let secure_context = globals::browser_is_secure_context();
@@ -825,6 +840,12 @@ pub async fn fetch_pwa_environment_status() -> Result<PwaEnvironmentStatus, Stri
     Ok(status)
 }
 
+/// Register the service worker at the supplied script URL.
+///
+/// # Errors
+///
+/// Returns an error if service workers are unavailable, registration fails,
+/// or the browser returns an unexpected object.
 #[cfg(target_arch = "wasm32")]
 pub async fn register_service_worker(
     script_url: &str,
@@ -836,13 +857,19 @@ pub async fn register_service_worker(
     let promise = service_worker_container.register(script_url);
     let registration = wasm_bindgen_futures::JsFuture::from(promise)
         .await
-        .map_err(super::js_error_message)?;
-    let registration: web_sys::ServiceWorkerRegistration =
-        registration.dyn_into().map_err(super::js_error_message)?;
+        .map_err(|error| super::js_error_message(&error))?;
+    let registration: web_sys::ServiceWorkerRegistration = registration
+        .dyn_into()
+        .map_err(|error| super::js_error_message(&error))?;
 
     Ok(service_worker_registration_status(&registration))
 }
 
+/// Return the current registration, or `None` if no worker is registered or supported.
+///
+/// # Errors
+///
+/// Returns an error if the lookup fails or the browser returns an invalid registration.
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_service_worker_registration()
 -> Result<Option<ServiceWorkerRegistrationStatus>, String> {
@@ -853,17 +880,24 @@ pub async fn fetch_service_worker_registration()
     let registration =
         wasm_bindgen_futures::JsFuture::from(service_worker_container.get_registration())
             .await
-            .map_err(super::js_error_message)?;
+            .map_err(|error| super::js_error_message(&error))?;
 
     if registration.is_undefined() || registration.is_null() {
         return Ok(None);
     }
 
-    let registration: web_sys::ServiceWorkerRegistration =
-        registration.dyn_into().map_err(super::js_error_message)?;
+    let registration: web_sys::ServiceWorkerRegistration = registration
+        .dyn_into()
+        .map_err(|error| super::js_error_message(&error))?;
     Ok(Some(service_worker_registration_status(&registration)))
 }
 
+/// Request activation of the waiting worker. Returns `false` when no worker is waiting.
+///
+/// # Errors
+///
+/// Returns an error if workers are unavailable, the registration cannot be read,
+/// or the activation message cannot be delivered.
 #[cfg(target_arch = "wasm32")]
 pub async fn activate_waiting_service_worker() -> Result<bool, String> {
     let Some(service_worker_container) = globals::browser_service_worker_container() else {
@@ -873,14 +907,15 @@ pub async fn activate_waiting_service_worker() -> Result<bool, String> {
     let registration =
         wasm_bindgen_futures::JsFuture::from(service_worker_container.get_registration())
             .await
-            .map_err(super::js_error_message)?;
+            .map_err(|error| super::js_error_message(&error))?;
 
     if registration.is_undefined() || registration.is_null() {
         return Ok(false);
     }
 
-    let registration: web_sys::ServiceWorkerRegistration =
-        registration.dyn_into().map_err(super::js_error_message)?;
+    let registration: web_sys::ServiceWorkerRegistration = registration
+        .dyn_into()
+        .map_err(|error| super::js_error_message(&error))?;
     let Some(worker) = registration.waiting() else {
         return Ok(false);
     };
@@ -891,11 +926,11 @@ pub async fn activate_waiting_service_worker() -> Result<bool, String> {
         &JsValue::from_str("type"),
         &JsValue::from_str("SKIP_WAITING"),
     )
-    .map_err(super::js_error_message)?;
+    .map_err(|error| super::js_error_message(&error))?;
 
     worker
         .post_message(message.as_ref())
-        .map_err(super::js_error_message)?;
+        .map_err(|error| super::js_error_message(&error))?;
 
     Ok(true)
 }

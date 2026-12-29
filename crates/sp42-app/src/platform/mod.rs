@@ -18,11 +18,11 @@ pub mod runtime;
 /// Tries `as_string()` first, then `JSON.stringify()`, and falls back to a
 /// generic message.  Shared by every platform module that handles JS errors.
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn js_error_message(error: wasm_bindgen::JsValue) -> String {
+pub(crate) fn js_error_message(error: &wasm_bindgen::JsValue) -> String {
     error
         .as_string()
         .or_else(|| {
-            js_sys::JSON::stringify(&error)
+            js_sys::JSON::stringify(error)
                 .ok()
                 .and_then(|text| text.as_string())
         })

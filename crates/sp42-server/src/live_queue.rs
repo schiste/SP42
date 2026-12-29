@@ -24,14 +24,14 @@ use sp42_patrol::{
 use sp42_reporting::{DebugSnapshot, DebugSnapshotInputs, build_debug_snapshot};
 
 use crate::action_routes::{action_history_report, action_status_report};
-use crate::ingestion_supervisor;
 use crate::revision_artifacts::{fetch_revision_diff, fetch_revision_media_diff};
 use crate::runtime_adapters::BearerHttpClient;
 use crate::runtime_status::{
     ServerHealthStatus, persisted_stream_status, runtime_storage_for, server_readiness,
 };
 use crate::session_runtime::current_status;
-use crate::state::AppState;
+pub(crate) use crate::state::supervisor_snapshot_for_wiki;
+use crate::state::{AppState, IngestionSupervisorSnapshot};
 use crate::{
     PublicStorageDocumentQuery, PublicStorageDocumentRouteKind, ResolvedPublicStorageDocument,
     capability_report_for_request, live_operator_backend_status, resolved_wiki_config,
@@ -87,13 +87,6 @@ pub(crate) struct LiveQueueState {
     pub(crate) backlog_status: BacklogRuntimeStatus,
     pub(crate) queue: Vec<QueuedEdit>,
     pub(crate) selected_index: Option<usize>,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct IngestionSupervisorSnapshot {
-    pub(crate) status: LiveIngestionSupervisorStatus,
-    pub(crate) queue: Vec<QueuedEdit>,
-    pub(crate) next_continue: Option<String>,
 }
 
 pub(crate) struct SelectedReviewState {
@@ -158,13 +151,6 @@ pub(crate) async fn load_live_operator_bootstrap(
         capabilities: capability_report_for_request(state, headers, wiki_id, false).await,
         stream_status: persisted_stream_status(state, wiki_id).await?,
     })
-}
-
-pub(crate) async fn supervisor_snapshot_for_wiki(
-    state: &AppState,
-    wiki_id: &str,
-) -> Option<IngestionSupervisorSnapshot> {
-    ingestion_supervisor::supervisor_snapshot_for_wiki(state, wiki_id).await
 }
 
 fn apply_public_defaults_to_live_query(

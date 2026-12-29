@@ -7,7 +7,7 @@ use axum::{
 };
 use sp42_coordination::{CoordinationRoomSummary, CoordinationSnapshot, CoordinationState};
 use sp42_core::{
-    DevAuthCapabilityReport, DevAuthSessionStatus, LocalOAuthConfigStatus, LocalOAuthSourceReport,
+    DevAuthCapabilityReport, DevAuthSessionStatus, LocalOAuthConfigStatus,
     routes as route_contracts,
 };
 use sp42_live::{BacklogRuntime, BacklogRuntimeConfig, BacklogRuntimeStatus, StreamRuntimeStatus};
@@ -18,19 +18,10 @@ use crate::coordination::{
     CoordinationRegistry, CoordinationRoomInspection, CoordinationRoomMetrics,
 };
 use crate::endpoint_manifest::{OperatorEndpointDescriptor, operator_endpoint_manifest};
-use crate::live_queue::supervisor_snapshot_for_wiki;
+pub(crate) use crate::session_runtime::DevAuthBootstrapStatus;
 use crate::session_runtime::{bootstrap_status, current_status, prune_expired_sessions};
-use crate::state::AppState;
+use crate::state::{AppState, supervisor_snapshot_for_wiki};
 use crate::{cache_is_fresh, capability_report_for_request, resolved_wiki_config};
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct DevAuthBootstrapStatus {
-    pub(crate) bootstrap_ready: bool,
-    pub(crate) oauth: LocalOAuthConfigStatus,
-    pub(crate) session: DevAuthSessionStatus,
-    pub(crate) source_path: Option<String>,
-    pub(crate) source_report: LocalOAuthSourceReport,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CapabilityProbeHint {

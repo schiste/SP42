@@ -7,11 +7,10 @@ use sp42_live::{
 };
 use sp42_types::StorageError;
 
-use crate::live_queue::IngestionSupervisorSnapshot;
 use crate::resolved_wiki_config;
 use crate::runtime_adapters::BearerHttpClient;
 use crate::runtime_status::{persisted_stream_status, runtime_storage_for};
-use crate::state::AppState;
+use crate::state::{AppState, IngestionSupervisorSnapshot};
 
 pub(crate) fn spawn_ingestion_supervisors(
     state: &AppState,
@@ -203,12 +202,4 @@ pub(crate) async fn perform_supervisor_poll(
         })
     })?;
     Ok((batch, backlog_status, stream_status, queue))
-}
-
-pub(crate) async fn supervisor_snapshot_for_wiki(
-    state: &AppState,
-    wiki_id: &str,
-) -> Option<IngestionSupervisorSnapshot> {
-    let guard = state.ingestion_supervisor.read().await;
-    guard.get(wiki_id).cloned()
 }

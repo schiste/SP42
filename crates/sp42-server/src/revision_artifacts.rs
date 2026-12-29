@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use axum::{
     Json,
@@ -14,7 +15,7 @@ use tracing::warn;
 
 use crate::http_errors::{gateway_error, unauthorized_error};
 use crate::state::{
-    AppState, CachedRenderedHunkPreview, CachedRevisionArtifacts, RevisionArtifacts,
+    AppState, CachedEntity, CachedRenderedHunkPreview, CachedRevisionArtifacts, RevisionArtifacts,
 };
 use crate::wiki_reads::WikiQuery;
 use crate::{access_token_for_request, config_for_state_wiki};
@@ -119,7 +120,9 @@ pub(crate) async fn selected_artifacts(
     let Some(old_rev_id) = event.old_rev_id else {
         return Ok(None);
     };
-    revision_artifacts_for_pair(state, access_token, config, event.rev_id, old_rev_id).await
+    revision_artifacts_for_pair(state, access_token, config, event.rev_id, old_rev_id)
+        .await
+        .map(|pair| pair.map(|cached| cached.artifacts.clone()))
 }
 
 pub(crate) async fn fetch_revision_diff_by_ids(
@@ -131,7 +134,7 @@ pub(crate) async fn fetch_revision_diff_by_ids(
 ) -> Result<Option<sp42_core::StructuredDiff>, String> {
     revision_artifacts_for_pair(state, access_token, config, rev_id, old_rev_id)
         .await
-        .map(|artifacts| artifacts.map(|artifacts| artifacts.diff))
+        .map(|artifacts| artifacts.map(|cached| cached.artifacts.diff.clone()))
 }
 
 pub(crate) async fn fetch_revision_media_diff_by_ids(
@@ -143,7 +146,7 @@ pub(crate) async fn fetch_revision_media_diff_by_ids(
 ) -> Result<Option<sp42_core::MediaDiffReport>, String> {
     revision_artifacts_for_pair(state, access_token, config, rev_id, old_rev_id)
         .await
-        .map(|artifacts| artifacts.and_then(|artifacts| artifacts.media_diff))
+        .map(|artifacts| artifacts.and_then(|cached| cached.artifacts.media_diff.clone()))
 }
 
 pub(crate) async fn fetch_revision_content_diff_by_ids(
@@ -153,15 +156,32 @@ pub(crate) async fn fetch_revision_content_diff_by_ids(
     rev_id: u64,
     old_rev_id: u64,
 ) -> Result<Option<ContentDiffReport>, String> {
-    revision_artifacts_for_pair(state, access_token, config, rev_id, old_rev_id)
-        .await
-        .map(|artifacts| {
-            artifacts.map(|artifacts| {
-                artifacts.content_diff.unwrap_or(ContentDiffReport::Text {
-                    diff: artifacts.diff,
-                })
-            })
-        })
+    let Some(cached) =
+        revision_artifacts_for_pair(state, access_token, config, rev_id, old_rev_id).await?
+    else {
+        return Ok(None);
+    };
+    let report = if let Some(entity) = &cached.entity {
+        // Only concurrent content requests for this pair wait for the lookup.
+        // Cancellation leaves the pending diff available to the next caller.
+        let mut entity = entity.lock().await;
+        let diff = match &*entity {
+            CachedEntity::Ready(report) => report.clone(),
+            CachedEntity::Pending(diff) => {
+                let labels =
+                    resolve_entity_labels(&state.http_client, access_token, config, diff).await;
+                let report = render_entity_diff_report(diff, &labels);
+                *entity = CachedEntity::Ready(report.clone());
+                report
+            }
+        };
+        ContentDiffReport::Entity { diff }
+    } else {
+        ContentDiffReport::Text {
+            diff: cached.artifacts.diff.clone(),
+        }
+    };
+    Ok(Some(report))
 }
 
 pub(crate) async fn fetch_rendered_hunk_preview_by_ids(
@@ -183,12 +203,12 @@ pub(crate) async fn fetch_rendered_hunk_preview_by_ids(
         }
     }
 
-    let Some(artifacts) =
+    let Some(cached) =
         revision_artifacts_for_pair(state, access_token, config, rev_id, old_rev_id).await?
     else {
         return Ok(None);
     };
-    let Some(hunk) = artifacts.diff.hunks.get(hunk_index) else {
+    let Some(hunk) = cached.artifacts.diff.hunks.get(hunk_index) else {
         return Ok(None);
     };
 
@@ -253,7 +273,7 @@ async fn revision_artifacts_for_pair(
     config: &WikiConfig,
     rev_id: u64,
     old_rev_id: u64,
-) -> Result<Option<RevisionArtifacts>, String> {
+) -> Result<Option<Arc<CachedRevisionArtifacts>>, String> {
     let cache_key = revision_artifact_cache_key(&config.wiki_id, rev_id, old_rev_id);
     let now_ms = state.clock.now_ms();
     {
@@ -261,7 +281,7 @@ async fn revision_artifacts_for_pair(
         if let Some(cached) = guard.get(&cache_key)
             && now_ms.saturating_sub(cached.fetched_at_ms) < REVISION_ARTIFACT_CACHE_TTL_MS
         {
-            return Ok(Some(cached.artifacts.clone()));
+            return Ok(Some(Arc::clone(cached)));
         }
     }
 
@@ -275,22 +295,18 @@ async fn revision_artifacts_for_pair(
     // Route on the revision's content model (ADR-0016 Decision 4). The text
     // diff is still computed for every pair — it stays the existing routes'
     // contract — while entity pairs additionally carry the structured diff.
-    let routed = route_content_diff(
+    let before_content = before.as_ref().map(|before| before.content.as_str());
+    let (diff, entity) = match route_content_diff(
         after.content_model.as_deref(),
-        before.as_ref().map(|before| before.content.as_str()),
+        before_content,
         &after.content,
-    );
-    let content_diff = if let ContentDiff::Entity { ref diff } = routed {
-        let labels = resolve_entity_labels(&state.http_client, access_token, config, diff).await;
-        Some(ContentDiffReport::Entity {
-            diff: render_entity_diff_report(diff, &labels),
-        })
-    } else {
-        None
+    ) {
+        ContentDiff::Text { diff } => (diff, None),
+        ContentDiff::Entity { diff } => (
+            diff_lines(before_content.unwrap_or_default(), &after.content),
+            Some(diff),
+        ),
     };
-
-    let before_content = before.map(|before| before.content).unwrap_or_default();
-    let diff = diff_lines(&before_content, &after.content);
     // Media-reference extraction is a wikitext-only signal; the gate keys on
     // the content model itself, not on whether the entity parse succeeded —
     // malformed entity JSON must not fall through to wikitext extraction
@@ -299,7 +315,7 @@ async fn revision_artifacts_for_pair(
         sp42_core::derive_content_model_capabilities(after.content_model.as_deref())
             .wikitext_signals;
     let media_diff = if wikitext_signals {
-        let mut report = build_media_diff(&before_content, &after.content);
+        let mut report = build_media_diff(before_content.unwrap_or_default(), &after.content);
         if report.has_changes() {
             populate_media_preview_urls(config, &mut report);
             Some(report)
@@ -309,22 +325,14 @@ async fn revision_artifacts_for_pair(
     } else {
         None
     };
-    let artifacts = RevisionArtifacts {
-        diff,
-        media_diff,
-        content_diff,
-    };
-
+    let cached = Arc::new(CachedRevisionArtifacts {
+        fetched_at_ms: now_ms,
+        artifacts: RevisionArtifacts { diff, media_diff },
+        entity: entity.map(|diff| tokio::sync::Mutex::new(CachedEntity::Pending(Box::new(diff)))),
+    });
     let mut guard = state.revision_artifacts.write().await;
-    guard.insert(
-        cache_key,
-        CachedRevisionArtifacts {
-            fetched_at_ms: now_ms,
-            artifacts: artifacts.clone(),
-        },
-    );
-
-    Ok(Some(artifacts))
+    guard.insert(cache_key, Arc::clone(&cached));
+    Ok(Some(cached))
 }
 
 /// Fetch the revision pair for a diff. `before` is `None` only for a first

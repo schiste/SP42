@@ -15,7 +15,7 @@ Green topics go directly to a worker. For Yellow topics, scope each turn to one 
 
 - [ ] #11 Configuration hygiene and secret isolation — Green · A–D verified locally for host and browser, Tauri CI and merge pending
 - [ ] #5 Type safety and boundary validation — Green · A–D verified locally, merge pending
-- [ ] #12 Redundant defensive checks — Green
+- [ ] #12 Redundant defensive checks — Green · A recorded
 - [ ] #14 Architectural layer violations — Red
 
 ## Wave 3 · Domain correctness and concurrency
@@ -262,3 +262,25 @@ Preserve zero as the documented latest-revision sentinel where supported. Exclud
 - Passed the workspace build and 1,274 host tests with the credentialed live inference test ignored. All 100 browser tests passed, including a rerun with the final positive revision and nonblank title constraints. Clippy, formatting, static checks, Gitleaks, architecture, design and docs gates passed. The new scan returned zero findings.
 - The packaged browser measured 1,809,815 bytes raw and 683,420 gzip. Six browser paths passed with fixtures. A separate Chromium test returned a malformed session, verified the setup form stayed hidden, clicked Retry and reached the workspace after a valid second response.
 - Diff review confirmed the permission mapping, session and CSRF checks, accepted wire representations and missing-data codes. Rejected frames do not reach peers. A mixed valid and malformed list now fails as a unit. The first Clippy run flagged markup in a new doc comment. Corrected it and reran successfully.
+
+## #12 · Normalize once at the boundary
+
+### A · Manifest at db6a017
+
+Paths start in `crates/`. Preserve actual optional values, guest sessions, missing previous revisions, optional metadata, layout padding, permission checks and the second reopen check under a write lock.
+
+| Location | Risk | Proposed action |
+|---|---|---|
+| `sp42-server/src/action_routes.rs:62,247–451,535–569,1015–1133` | Execution discards validation, reconstructs required fields with defaults and checks undo, node and concern values twice. | Return validated action variants with required fields. Keep empty replacement as an intentional deletion. |
+| `sp42-server/src/review_routes.rs:185–197,229–249` | A second lookup under the same lock can substitute empty history. | Use the selected entry for snapshot, findings and chat. |
+| `sp42-server/src/live_queue.rs:285–300,411–421` | A failed queue rebuild appears to be a healthy empty queue. | Propagate the scoring failure as on the recent-changes path. |
+| `sp42-server/src/local_env.rs:155–157` | Read failures can appear to be a new empty credentials file. | Handle only a missing file as empty. |
+| `sp42-app/src/components/diff_viewer.rs:1041–1048,1251–1263` | An unreadable textarea turns into a deletion request. The line splitter already returns at least one line. | Abort missing-input dispatch with feedback, retain intentionally blank edits and remove redundant padding. |
+| `sp42-app/src/pages/patrol/view_components.rs:348–444`, `components/queue_column.rs:25–33`, `components/media_diff_gallery.rs:13–55`, `pages/patrol/queue_controller.rs:107–133` | Duplicate empty checks hide loaded-empty queues. Group maximum defaults to zero despite a known member. | Normalize queue and media states in the parent and seed the maximum with a real entry. |
+| `sp42-live/src/recent_changes.rs:306–380`, `stream_ingestor.rs:268–335` | Timestamp parsers repeat digit checks then default failures to zero. | Decode bounded components once, retaining fractional precision and malformed-input rejection. |
+| `sp42-platform/src/media_diff.rs:451–474`, `wikitext_editor.rs:142–149`, `sp42-citation/src/citation/enrich.rs:50–109`, `voting.rs:119–138` | Validated lines, bounded check-digit indices and fixed tallies fall back to fabricated values. | Use direct selection and bounded weights. |
+| `sp42-platform/src/scoring_engine.rs:249,281,385–414`, `sp42-cli/src/main.rs:3775–3798` | Invalid denominators, conversion failures and missing selected data become zero. | Encode positive scales, saturate once and decode the selected row once. |
+
+### B · Fallback checks
+
+The new `scripts/check-normalization.py` found 28 matches in 14 files in 0.064 s, including the selected revision and session history checks. Its self-test rejects missing required inputs while allowing optional summaries. These checks cover known Rust fallback patterns. Clippy with warnings denied provides the broader type-aware lint.

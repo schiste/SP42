@@ -3671,6 +3671,8 @@ dependencies = [
  "sp42-types",
  "sp42-wiki",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "url",
 ]
 

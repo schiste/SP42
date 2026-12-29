@@ -75,13 +75,15 @@ where
     if let Some(item) = render_snak_value(&chosen.value).item {
         label_ids.push(item);
     }
-    let labels = match build_label_request(&api_url, &label_ids, RENDER_LANGUAGE) {
-        Ok(request) => match fetch_ok(fetch, request).await {
-            Ok(body) => parse_labels(&body, RENDER_LANGUAGE).unwrap_or_default(),
-            Err(_) => WikibaseLabels::default(),
-        },
-        Err(_) => WikibaseLabels::default(),
-    };
+    let labels = resolve_labels(fetch, &api_url, &label_ids)
+        .await
+        .unwrap_or_else(|stage| {
+            tracing::warn!(
+                stage,
+                "Wikidata label lookup failed, rendering raw identifiers"
+            );
+            WikibaseLabels::default()
+        });
 
     let claim_rendered = render_statement_claim(&subject_label(&entity), chosen, &labels);
 
@@ -122,6 +124,17 @@ where
         ref_url: Some(ref_url),
         result,
     })
+}
+
+// Keep the diagnostic category separate from the provider's error body or URL.
+async fn resolve_labels<C: HttpClient + ?Sized>(
+    fetch: &C,
+    api_url: &Url,
+    ids: &[String],
+) -> Result<WikibaseLabels, &'static str> {
+    let request = build_label_request(api_url, ids, RENDER_LANGUAGE).map_err(|_| "request")?;
+    let body = fetch_ok(fetch, request).await.map_err(|_| "fetch")?;
+    parse_labels(&body, RENDER_LANGUAGE).map_err(|_| "decode")
 }
 
 /// The entity's render-language label, falling back to its id.
@@ -201,6 +214,33 @@ mod tests {
             property: "P800".to_owned(),
             statement_id: None,
         }
+    }
+
+    #[tokio::test]
+    async fn malformed_labels_do_not_disclose_the_body_or_abort_rendering() {
+        let fetch = StubHttpClient::new([Ok(json_response("sensitive malformed response"))]);
+        let url = super::wikidata_api_url().expect("Wikidata API");
+        assert_eq!(
+            super::resolve_labels(&fetch, &url, &["P800".to_owned()])
+                .await
+                .expect_err("bad labels"),
+            "decode"
+        );
+        let fetch = StubHttpClient::new([
+            Ok(json_response(&entity_doc(false))),
+            Ok(json_response("sensitive malformed response")),
+        ]);
+        let outcome = verify_wikidata_statement(
+            &fetch,
+            &StubModelClient::new([]),
+            &FixedClock::new(0),
+            &[],
+            &statement(),
+        )
+        .await
+        .expect("labels are optional");
+        assert!(outcome.claim_rendered.contains("P800"));
+        assert!(!outcome.claim_rendered.contains("sensitive"));
     }
 
     #[tokio::test]

@@ -10,7 +10,7 @@ use sp42_ui::{
 use super::ui_children;
 
 #[component]
-pub fn MediaDiffGallery(report: Option<MediaDiffReport>, loading: Signal<bool>) -> impl IntoView {
+pub fn MediaDiffGallery(report: MediaDiffReport, loading: Signal<bool>) -> impl IntoView {
     MediaGalleryPanel(
         MediaGalleryPanelProps::new(
             "Media diff",
@@ -30,29 +30,9 @@ pub fn MediaDiffGallery(report: Option<MediaDiffReport>, loading: Signal<bool>) 
                         }.into_any();
                     }
 
-                    let Some(report) = report.clone() else {
-                        return view! {
-                            {Text(
-                                TextProps::new(ui_children(|| view! { "No media diff is available for this edit." }.into_any()))
-                                    .with_tone(Tone::Muted)
-                                    .with_size(Size::Small)
-                            )}
-                        }.into_any();
-                    };
-
                     let added = entries_for_kind(&report, MediaDiffKind::Added);
                     let removed = entries_for_kind(&report, MediaDiffKind::Removed);
                     let changed = entries_for_kind(&report, MediaDiffKind::Changed);
-
-                    if added.is_empty() && removed.is_empty() && changed.is_empty() {
-                        return view! {
-                            {Text(
-                                TextProps::new(ui_children(|| view! { "No image additions or removals detected." }.into_any()))
-                                    .with_tone(Tone::Muted)
-                                    .with_size(Size::Small)
-                            )}
-                        }.into_any();
-                    }
 
                     view! {
                         {render_group("Added", Tone::Success, added)}

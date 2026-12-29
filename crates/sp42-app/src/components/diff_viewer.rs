@@ -13,7 +13,8 @@ use sp42_ui::{
     DiffSplitHeaderProps, DiffSplitRow, DiffSplitRowProps, DiffState, DiffStateProps, DiffStatsBar,
     DiffStatsBarProps, DiffTone, DiffViewerShell, DiffViewerShellProps, Gap, Grid, GridColumns,
     GridProps, RenderedHighlightTone, RenderedHtmlHost, RenderedHtmlHostProps, SectionHeader,
-    SectionHeaderProps, Size, Spacer, Stack, StackProps, Surface, Text, TextProps, Tone,
+    SectionHeaderProps, Size, Spacer, Stack, StackProps, StatusRegion, StatusRegionProps, Surface,
+    Text, TextProps, Tone,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -38,6 +39,13 @@ pub struct TagAction {
 pub struct EditAction {
     pub original_text: String,
     pub new_text: String,
+}
+
+fn inline_edit_action(original_text: &str, value: Option<String>) -> Option<EditAction> {
+    Some(EditAction {
+        original_text: original_text.trim_end().to_string(),
+        new_text: value?.trim_end().to_string(),
+    })
 }
 
 /// Describes whether a segment should be rendered or collapsed into a separator.
@@ -1045,7 +1053,7 @@ fn expand_segment_cells(
         .max(text_lines.len())
         .max(highlight_lines.len());
 
-    (0..cell_count.max(1))
+    (0..cell_count)
         .map(|index| SideBySideCell {
             kind: segment.kind,
             text: text_lines.get(index).cloned().unwrap_or_default(),
@@ -1240,10 +1248,10 @@ fn render_segment_data(
         {move || {
             if let Some((edit_idx, _)) = editing_line.get() {
                 if edit_idx == line_idx {
-                    let orig = text.clone();
+                    let (save_failed, set_save_failed) = signal(false);
                     let cancel = move |_| set_editing_line.set(None);
                     let save = {
-                        let orig = orig.clone();
+                        let orig = text.clone();
                         move |_: leptos::ev::Event| {
                             #[cfg(target_arch = "wasm32")]
                             {
@@ -1252,13 +1260,13 @@ fn render_segment_data(
                                     .and_then(|w| w.document())
                                     .and_then(|d| d.get_element_by_id(&format!("sp42-edit-{line_idx}")))
                                     .and_then(|el| el.dyn_into::<web_sys::HtmlTextAreaElement>().ok())
-                                    .map(|ta| ta.value())
-                                    .unwrap_or_default();
+                                    .map(|ta| ta.value());
+                                let Some(action) = inline_edit_action(&orig, new_text) else {
+                                    set_save_failed.set(true);
+                                    return;
+                                };
                                 if let Some(on_edit) = on_edit {
-                                    on_edit.set(Some(EditAction {
-                                        original_text: orig.trim_end().to_string(),
-                                        new_text: new_text.trim_end().to_string(),
-                                    }));
+                                    on_edit.set(Some(action));
                                 }
                                 set_editing_line.set(None);
                             }
@@ -1282,6 +1290,11 @@ fn render_segment_data(
                             format!("sp42-edit-{line_idx}"),
                             text.trim_end().to_string(),
                             ui_children(move || view! {
+                                {move || save_failed.get().then(|| StatusRegion(
+                                    StatusRegionProps::new(ui_children(|| view! {
+                                        "Could not read the edit. Nothing was saved. Try again."
+                                    }.into_any())).with_tone(Tone::Danger)
+                                ))}
                                 {Button(
                                     ButtonProps::new("Save edit (Ctrl+Enter)")
                                         .with_tone(Tone::Success)
@@ -1425,6 +1438,22 @@ mod tests {
             }),
             inline_highlights: Vec::new(),
         }
+    }
+
+    #[wasm_bindgen_test]
+    fn unreadable_edit_is_distinct_from_an_intentional_deletion() {
+        assert!(super::inline_edit_action("old", None).is_none());
+        let action = super::inline_edit_action("old\n", Some(String::new())).unwrap();
+        assert_eq!(action.original_text, "old");
+        assert_eq!(action.new_text, "");
+    }
+
+    #[wasm_bindgen_test]
+    fn empty_text_still_renders_a_cell_without_labels_or_highlights() {
+        let data = segment_data(DiffSegmentKind::Insert, "", None, None);
+        let cells = super::expand_segment_cells(&data, true, DiffMode::Chars);
+        assert_eq!(cells.len(), 1);
+        assert!(cells[0].text.is_empty());
     }
 
     #[wasm_bindgen_test]

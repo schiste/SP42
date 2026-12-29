@@ -5,13 +5,14 @@ use sp42_core::{MediaDiffReport, QueuedEdit, SessionActionKind, StructuredDiff};
 use sp42_patrol::LiveOperatorView;
 use sp42_ui::{
     ActionBarShell, ActionBarShellProps, Button, ButtonProps, ButtonSurface, DataPanel,
-    DataPanelProps, Density, FullscreenOverlay, FullscreenOverlayProps, Gap, Heading, HeadingLevel,
-    HeadingProps, Inline, InlineProps, KeyboardShortcutModal, KeyboardShortcutModalProps,
-    LoadingRegion, LoadingRegionProps, MetaText, MetaTextProps, ResultCard, ResultCardProps,
-    ResultList, ResultListProps, ShortcutDefinition, Size, Spacer, SplitWorkArea,
-    SplitWorkAreaProps, Stack, StackProps, StatusBadge, StatusBadgeProps, StatusBar,
-    StatusBarProps, StatusDot, StatusDotProps, StatusRegion, StatusRegionProps, Text, TextElement,
-    TextInput, TextInputProps, TextProps, Tone, Width, WorkspaceMain, WorkspaceMainProps,
+    DataPanelProps, Density, EmptyState, EmptyStateProps, FullscreenOverlay,
+    FullscreenOverlayProps, Gap, Heading, HeadingLevel, HeadingProps, Inline, InlineProps,
+    KeyboardShortcutModal, KeyboardShortcutModalProps, LoadingRegion, LoadingRegionProps, MetaText,
+    MetaTextProps, ResultCard, ResultCardProps, ResultList, ResultListProps, ShortcutDefinition,
+    Size, Spacer, SplitWorkArea, SplitWorkAreaProps, Stack, StackProps, StatusBadge,
+    StatusBadgeProps, StatusBar, StatusBarProps, StatusDot, StatusDotProps, StatusRegion,
+    StatusRegionProps, Text, TextElement, TextInput, TextInputProps, TextProps, Tone, Width,
+    WorkspaceMain, WorkspaceMainProps,
 };
 
 use crate::components::action_bar::ActionBar;
@@ -334,6 +335,25 @@ pub(super) fn SessionBar(
     })))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum EmptyQueueState {
+    Loading,
+    Failed(String),
+    Loaded,
+}
+
+fn empty_queue_state(pending: bool, version: usize, error: Option<String>) -> EmptyQueueState {
+    if pending {
+        EmptyQueueState::Loading
+    } else if let Some(error) = error {
+        EmptyQueueState::Failed(error)
+    } else if version == 0 {
+        EmptyQueueState::Loading
+    } else {
+        EmptyQueueState::Loaded
+    }
+}
+
 #[component]
 pub(super) fn QueuePane(
     queue: Memo<Vec<QueuedEdit>>,
@@ -343,11 +363,13 @@ pub(super) fn QueuePane(
     load_error: ReadSignal<Option<String>>,
     load_action: Action<(), ()>,
 ) -> impl IntoView {
+    let pending = load_action.pending();
+    let version = load_action.version();
     view! {
         {move || {
             let visible_queue = queue.get();
             if !visible_queue.is_empty() {
-                view! {
+                return view! {
                     <QueueColumn
                         queue=visible_queue
                         selected_rev_id=Signal::derive(move || selected_rev_id.get())
@@ -359,9 +381,16 @@ pub(super) fn QueuePane(
                             .collect()
                     />
                 }
-                .into_any()
-            } else if let Some(error) = load_error.get() {
-                StatusRegion(
+                .into_any();
+            }
+
+            match empty_queue_state(pending.get(), version.get(), load_error.get()) {
+                EmptyQueueState::Loading => LoadingRegion(LoadingRegionProps::new("Loading queue...")).into_any(),
+                EmptyQueueState::Loaded => EmptyState(EmptyStateProps::new(
+                    "No edits in queue",
+                    "Adjust filters or load older.",
+                )).into_any(),
+                EmptyQueueState::Failed(error) => StatusRegion(
                     StatusRegionProps::new(ui_children(move || {
                         view! {
                             {Heading(
@@ -383,9 +412,7 @@ pub(super) fn QueuePane(
                     }))
                     .with_tone(Tone::Danger),
                 )
-                .into_any()
-            } else {
-                LoadingRegion(LoadingRegionProps::new("Loading queue...")).into_any()
+                .into_any(),
             }
         }}
     }
@@ -408,8 +435,7 @@ pub(super) fn DiffPane(
                 view! { <ContextHeader edit=selected_edit.get() /> }.into_any()
             }}
             {move || {
-                let report = current_media_diff.get();
-                let show_media_diff = report.as_ref().is_some_and(MediaDiffReport::has_changes);
+                let report = current_media_diff.get().filter(MediaDiffReport::has_changes);
                 let primary = ui_children(move || {
                     view! {
                         {move || {
@@ -435,7 +461,7 @@ pub(super) fn DiffPane(
                     .into_any()
                 });
 
-                if show_media_diff {
+                if let Some(report) = report {
                     SplitWorkArea(
                         SplitWorkAreaProps::new(primary).with_aside(ui_children(move || {
                             view! {
@@ -527,5 +553,29 @@ pub(super) fn ActionFooter(
                 .into_any()
             }
         }}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EmptyQueueState::*, empty_queue_state};
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn queue_without_rows_distinguishes_first_load_and_completed_empty() {
+        assert_eq!(empty_queue_state(false, 0, None), Loading);
+        assert_eq!(empty_queue_state(true, 0, None), Loading);
+        assert_eq!(empty_queue_state(false, 1, None), Loaded);
+    }
+
+    #[wasm_bindgen_test]
+    fn queue_refresh_hides_previous_failure_until_retry_completes() {
+        let error = Some("offline".to_string());
+        assert_eq!(
+            empty_queue_state(false, 1, error.clone()),
+            Failed("offline".to_string())
+        );
+        assert_eq!(empty_queue_state(true, 1, error), Loading);
+        assert_eq!(empty_queue_state(false, 2, None), Loaded);
     }
 }

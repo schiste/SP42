@@ -1,10 +1,10 @@
 use leptos::prelude::*;
 use sp42_core::{EditorIdentity, QueuedEdit};
 use sp42_ui::{
-    Align, DeltaText, DeltaTextProps, EmptyState, EmptyStateProps, Gap, Inline, InlineProps,
-    InlineState, NavigationItem, NavigationItemProps, NavigationItemState, NavigationPane,
-    NavigationPaneProps, ScoreText, ScoreTextProps, ScoreTextState, Size, Stack, StackProps,
-    StatusBadgeProps, Text, TextOverflow, TextProps, Tone,
+    Align, DeltaText, DeltaTextProps, Gap, Inline, InlineProps, InlineState, NavigationItem,
+    NavigationItemProps, NavigationItemState, NavigationPane, NavigationPaneProps, ScoreText,
+    ScoreTextProps, ScoreTextState, Size, Stack, StackProps, StatusBadgeProps, Text, TextOverflow,
+    TextProps, Tone,
 };
 
 use super::style::score_tone_for_score;
@@ -22,16 +22,6 @@ pub fn QueueColumn(
         "Edit queue",
         format!("Queue ({count})"),
         ui_children(move || {
-            if queue.is_empty() {
-                return view! {
-                    {EmptyState(EmptyStateProps::new(
-                        "No edits in queue",
-                        "Adjust filters or load older.",
-                    ))}
-                }
-                .into_any();
-            }
-
             view! {
                 {Stack(
                     StackProps::new(ui_children(move || {

@@ -206,12 +206,26 @@ enum PublicStorageDocumentRouteKind {
     AuditPeriod,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-struct PublicStorageDocumentQuery {
-    username: Option<String>,
-    home_wiki_id: Option<String>,
-    shared_owner_username: Option<String>,
-    slug: Option<String>,
+// The routes accept identical query fields. Only the path and permitted kinds differ.
+type PublicStorageDocumentQuery = LogicalStorageDocumentQuery;
+
+enum StorageRoute<'a> {
+    Logical(&'a StorageDocumentRealmInput, &'a StorageDocumentKindInput),
+    Public(&'a PublicStorageDocumentRouteKind),
+}
+
+impl PublicStorageDocumentRouteKind {
+    fn logical_key(&self) -> (StorageDocumentRealmInput, StorageDocumentKindInput) {
+        use StorageDocumentKindInput as Kind;
+        use StorageDocumentRealmInput::{Personal, Shared};
+        match self {
+            Self::Preferences => (Personal, Kind::Preferences),
+            Self::Registry => (Shared, Kind::Registry),
+            Self::Team => (Shared, Kind::Team),
+            Self::RuleSet => (Shared, Kind::RuleSet),
+            Self::AuditPeriod => (Shared, Kind::AuditPeriod),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -666,12 +680,11 @@ async fn storage_plan_input(
     })
 }
 
-async fn resolve_logical_storage_document(
+async fn resolve_storage_document(
     state: &AppState,
     headers: &HeaderMap,
     wiki_id: &str,
-    realm: &StorageDocumentRealmInput,
-    kind: &StorageDocumentKindInput,
+    route: StorageRoute<'_>,
     query: &LogicalStorageDocumentQuery,
 ) -> Result<WikiStorageDocument, String> {
     let slug = query
@@ -690,16 +703,31 @@ async fn resolve_logical_storage_document(
             shared_owner_username_override: query.shared_owner_username.clone(),
             team_slugs: slug.clone().into_iter().collect(),
             rule_set_slugs: slug.clone().into_iter().collect(),
-            training_dataset_slugs: slug.clone().into_iter().collect(),
+            training_dataset_slugs: match route {
+                StorageRoute::Logical(..) => slug.clone().into_iter().collect(),
+                StorageRoute::Public(_) => Vec::new(),
+            },
             audit_period_slugs: slug.clone().into_iter().collect(),
         },
     )
     .await?;
     let plan = build_wiki_storage_plan(&WikiStorageConfig::default(), &input);
-    let document_kind = logical_storage_document_kind(wiki_id, realm, kind, slug)?;
+    let (scope, document_kind) = match route {
+        StorageRoute::Logical(realm, kind) => (
+            "canonical",
+            logical_storage_document_kind(wiki_id, realm, kind, slug)?,
+        ),
+        StorageRoute::Public(public) => {
+            let (realm, kind) = public.logical_key();
+            (
+                "public",
+                logical_storage_document_kind(wiki_id, &realm, &kind, slug)?,
+            )
+        }
+    };
 
     resolve_wiki_storage_document(&plan, &document_kind)
-        .ok_or_else(|| format!("no canonical storage document matched `{document_kind:?}`"))
+        .ok_or_else(|| format!("no {scope} storage document matched `{document_kind:?}`"))
 }
 
 fn logical_storage_document_kind(

@@ -6,11 +6,10 @@ use axum::{
 use sp42_core::{
     ActionExecutionLogEntry, DevAuthCapabilityReport, DevAuthSessionStatus, FlagState,
     PublicAuditLedgerEntry, PublicAuditLedgerReasoning, PublicStorageDocumentData,
-    SessionActionExecutionRequest, TokenKind, WikiConfig, WikiStorageConfig, WikiStorageDocument,
+    SessionActionExecutionRequest, TokenKind, WikiConfig, WikiStorageDocument,
     WikiStorageDocumentKind, WikiStorageLoadedDocument, WikiStorageWriteOutcome,
-    WikiStorageWriteRequest, build_wiki_storage_plan, default_public_storage_document,
-    execute_fetch_token, load_wiki_storage_document, parse_public_storage_document,
-    resolve_wiki_storage_document, save_wiki_storage_document,
+    WikiStorageWriteRequest, default_public_storage_document, execute_fetch_token,
+    load_wiki_storage_document, parse_public_storage_document, save_wiki_storage_document,
 };
 use sp42_live::LiveOperatorPublicDocuments;
 
@@ -24,10 +23,10 @@ use crate::{
     LogicalStorageDocumentWriteView, PublicStorageDocumentQuery, PublicStorageDocumentRouteKind,
     PublicStorageDocumentSavePayload, PublicStorageDocumentView, PublicStorageDocumentWriteView,
     ResolvedPublicStorageDocument, StorageDocumentKindInput, StorageDocumentQuery,
-    StorageDocumentRealmInput, StorageDocumentSavePayload, StoragePlanRequest,
-    authenticated_wiki_context, load_storage_document_with_context, require_logical_storage_slug,
-    required_csrf_token, resolve_logical_storage_document, resolved_wiki_config,
-    save_storage_document_with_context, storage_plan_input, wiki_context_for_token,
+    StorageDocumentRealmInput, StorageDocumentSavePayload, StorageRoute,
+    authenticated_wiki_context, load_storage_document_with_context, required_csrf_token,
+    resolve_storage_document, resolved_wiki_config, save_storage_document_with_context,
+    wiki_context_for_token,
 };
 
 pub(crate) async fn get_storage_document(
@@ -101,10 +100,15 @@ pub(crate) async fn get_logical_storage_document(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<LogicalStorageDocumentView>, (StatusCode, Json<serde_json::Value>)> {
-    let document =
-        resolve_logical_storage_document(&state, &headers, &wiki_id, &realm, &kind, &query)
-            .await
-            .map_err(|message| invalid_payload(&message))?;
+    let document = resolve_storage_document(
+        &state,
+        &headers,
+        &wiki_id,
+        StorageRoute::Logical(&realm, &kind),
+        &query,
+    )
+    .await
+    .map_err(|message| invalid_payload(&message))?;
     let context = authenticated_wiki_context(&state, &headers, &wiki_id).await?;
     let loaded = load_storage_document_with_context(&context, &document.title).await?;
 
@@ -125,10 +129,15 @@ pub(crate) async fn put_logical_storage_document(
     let session = require_session_csrf(&state, &headers).await?;
     query.username.get_or_insert(session.username);
 
-    let document =
-        resolve_logical_storage_document(&state, &headers, &wiki_id, &realm, &kind, &query)
-            .await
-            .map_err(|message| invalid_payload(&message))?;
+    let document = resolve_storage_document(
+        &state,
+        &headers,
+        &wiki_id,
+        StorageRoute::Logical(&realm, &kind),
+        &query,
+    )
+    .await
+    .map_err(|message| invalid_payload(&message))?;
     let context = wiki_context_for_token(&state, &wiki_id, session.access_token)?;
     let csrf_token = required_csrf_token(&context).await?;
     let request = WikiStorageWriteRequest {
@@ -149,38 +158,6 @@ pub(crate) async fn put_logical_storage_document(
         .map(|outcome| Json(LogicalStorageDocumentWriteView { document, outcome }))
 }
 
-pub(crate) fn public_storage_document_kind(
-    wiki_id: &str,
-    kind: &PublicStorageDocumentRouteKind,
-    slug: Option<String>,
-) -> Result<WikiStorageDocumentKind, String> {
-    match kind {
-        PublicStorageDocumentRouteKind::Preferences => {
-            Ok(WikiStorageDocumentKind::PersonalPreferences)
-        }
-        PublicStorageDocumentRouteKind::Registry => Ok(WikiStorageDocumentKind::SharedRegistry {
-            wiki_id: wiki_id.to_string(),
-        }),
-        PublicStorageDocumentRouteKind::Team => Ok(WikiStorageDocumentKind::SharedTeam {
-            wiki_id: wiki_id.to_string(),
-            team_slug: require_logical_storage_slug(&StorageDocumentKindInput::Team, slug)?,
-        }),
-        PublicStorageDocumentRouteKind::RuleSet => Ok(WikiStorageDocumentKind::SharedRuleSet {
-            wiki_id: wiki_id.to_string(),
-            rule_set_slug: require_logical_storage_slug(&StorageDocumentKindInput::RuleSet, slug)?,
-        }),
-        PublicStorageDocumentRouteKind::AuditPeriod => {
-            Ok(WikiStorageDocumentKind::SharedAuditPeriod {
-                wiki_id: wiki_id.to_string(),
-                period_slug: require_logical_storage_slug(
-                    &StorageDocumentKindInput::AuditPeriod,
-                    slug,
-                )?,
-            })
-        }
-    }
-}
-
 pub(crate) async fn resolve_public_storage_document(
     state: &AppState,
     headers: &HeaderMap,
@@ -188,32 +165,7 @@ pub(crate) async fn resolve_public_storage_document(
     kind: &PublicStorageDocumentRouteKind,
     query: &PublicStorageDocumentQuery,
 ) -> Result<WikiStorageDocument, String> {
-    let slug = query
-        .slug
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned);
-    let input = storage_plan_input(
-        state,
-        headers,
-        wiki_id,
-        StoragePlanRequest {
-            username_override: query.username.clone(),
-            home_wiki_id_override: query.home_wiki_id.clone(),
-            shared_owner_username_override: query.shared_owner_username.clone(),
-            team_slugs: slug.clone().into_iter().collect(),
-            rule_set_slugs: slug.clone().into_iter().collect(),
-            training_dataset_slugs: Vec::new(),
-            audit_period_slugs: slug.clone().into_iter().collect(),
-        },
-    )
-    .await?;
-    let plan = build_wiki_storage_plan(&WikiStorageConfig::default(), &input);
-    let document_kind = public_storage_document_kind(wiki_id, kind, slug)?;
-
-    resolve_wiki_storage_document(&plan, &document_kind)
-        .ok_or_else(|| format!("no public storage document matched `{document_kind:?}`"))
+    resolve_storage_document(state, headers, wiki_id, StorageRoute::Public(kind), query).await
 }
 
 pub(crate) fn public_payload_for_loaded_document(

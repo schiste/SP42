@@ -1520,6 +1520,69 @@ fn operator_endpoint_manifest_contains_core_endpoints() {
     assert!(endpoints.iter().all(|entry| entry.available));
 }
 
+#[tokio::test]
+async fn public_documents_share_logical_names_only_for_the_allowed_subset() {
+    use crate::{
+        PublicStorageDocumentRouteKind as Public, StorageDocumentKindInput as Kind,
+        StorageDocumentRealmInput as Realm, StorageRoute,
+    };
+
+    let state = test_state();
+    let headers = HeaderMap::new();
+    let query = crate::LogicalStorageDocumentQuery {
+        username: Some("Reviewer".into()),
+        slug: Some("  sample  ".into()),
+        ..Default::default()
+    };
+    for (public, realm, kind) in [
+        (Public::Preferences, Realm::Personal, Kind::Preferences),
+        (Public::Registry, Realm::Shared, Kind::Registry),
+        (Public::Team, Realm::Shared, Kind::Team),
+        (Public::RuleSet, Realm::Shared, Kind::RuleSet),
+        (Public::AuditPeriod, Realm::Shared, Kind::AuditPeriod),
+    ] {
+        let logical = crate::resolve_storage_document(
+            &state,
+            &headers,
+            "frwiki",
+            StorageRoute::Logical(&realm, &kind),
+            &query,
+        )
+        .await
+        .expect("logical document");
+        let projected = crate::storage_routes::resolve_public_storage_document(
+            &state, &headers, "frwiki", &public, &query,
+        )
+        .await
+        .expect("public subset");
+        assert_eq!(logical, projected);
+    }
+    for restricted in [
+        "training_dataset",
+        "index",
+        "queue",
+        "labels",
+        "profile",
+        "workspace",
+    ] {
+        assert!(serde_json::from_value::<Public>(serde_json::json!(restricted)).is_err());
+    }
+    let missing_slug = crate::PublicStorageDocumentQuery {
+        slug: Some("   ".into()),
+        ..query
+    };
+    let error = crate::storage_routes::resolve_public_storage_document(
+        &state,
+        &headers,
+        "frwiki",
+        &Public::Team,
+        &missing_slug,
+    )
+    .await
+    .expect_err("slug required");
+    assert_eq!(error, "slug is required for shared `Team` documents");
+}
+
 #[test]
 fn oauth_grants_match_and_callback_keeps_the_pending_redirect() {
     let path = temp_local_env_file("WIKIMEDIA_CLIENT_APPLICATION_KEY=fixture\n");

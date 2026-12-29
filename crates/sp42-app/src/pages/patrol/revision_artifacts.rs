@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::pages::{accepted_notice, refusal_detail};
 use leptos::prelude::*;
 use sp42_core::{
     ContentDiffReport, MediaDiffReport, QueuedEdit, SessionActionExecutionRequest,
@@ -141,7 +142,11 @@ pub(super) fn prefetch_queue_diffs(view: &LiveOperatorView, artifacts: RevisionA
                     });
                 }
                 Ok(None) => continue,
-                Err(error) => console::debug(&format!("Diff prefetch failed: {error}")),
+                Err(error) => console::debug(&format!(
+                    "[SP42] Diff prefetch failed for rev {} (HTTP status {:?})",
+                    key.rev,
+                    crate::platform::http::diagnostic_status(&error)
+                )),
             }
         }
     });
@@ -290,6 +295,7 @@ fn install_inline_edit_effect(
         };
         artifacts.set_edit_action.set(None);
         let Some(edit) = selected_edit.get_untracked() else {
+            set_action_status.set("No selected revision. Nothing was submitted.".into());
             return;
         };
         let request = SessionActionExecutionRequest {
@@ -312,12 +318,19 @@ fn install_inline_edit_effect(
         wasm_bindgen_futures::spawn_local(async move {
             match execute_dev_auth_action(&request).await {
                 Ok(response) if response.accepted => {
-                    set_action_status.set(format!("Edit saved on rev {}", request.rev_id));
+                    set_action_status.set(accepted_notice(
+                        format!("Edit saved on rev {}", request.rev_id),
+                        &response.warnings,
+                    ));
                     invalidate_current_diff(selected_edit, artifacts, request.rev_id);
                 }
                 Ok(response) => set_action_status.set(format!(
                     "Edit rejected: {}",
-                    response.message.unwrap_or_default()
+                    refusal_detail(
+                        response.message.as_deref(),
+                        response.api_code.as_deref(),
+                        &response.warnings
+                    )
                 )),
                 Err(error) => set_action_status.set(format!("Edit error: {error}")),
             }
@@ -339,6 +352,7 @@ fn install_tag_action_effect(
         artifacts.set_tag_action.set(None);
 
         let Some(edit) = selected_edit.get_untracked() else {
+            set_action_status.set("No selected revision. Nothing was submitted.".into());
             return;
         };
 
@@ -362,9 +376,9 @@ fn install_tag_action_effect(
         wasm_bindgen_futures::spawn_local(async move {
             match execute_dev_auth_action(&request).await {
                 Ok(response) if response.accepted => {
-                    set_action_status.set(format!(
-                        "Citation needed + patrolled rev {}",
-                        request.rev_id
+                    set_action_status.set(accepted_notice(
+                        format!("Citation needed tag saved on rev {}", request.rev_id),
+                        &response.warnings,
                     ));
                     let mut edits = all_edits.get_untracked();
                     if let Some(pos) = edits
@@ -379,7 +393,11 @@ fn install_tag_action_effect(
                 Ok(response) => {
                     set_action_status.set(format!(
                         "Citation needed rejected: {}",
-                        response.message.unwrap_or_default()
+                        refusal_detail(
+                            response.message.as_deref(),
+                            response.api_code.as_deref(),
+                            &response.warnings
+                        )
                     ));
                 }
                 Err(error) => {
@@ -410,7 +428,15 @@ fn set_hash_rev(rev_id: u64) {
     #[cfg(target_arch = "wasm32")]
     {
         if let Some(window) = web_sys::window() {
-            let _ = window.location().set_hash(&format!("rev={rev_id}"));
+            if window
+                .location()
+                .set_hash(&format!("rev={rev_id}"))
+                .is_err()
+            {
+                console::warn(
+                    "[SP42] Revision selected, but the address bar could not be updated.",
+                );
+            }
         }
     }
 }

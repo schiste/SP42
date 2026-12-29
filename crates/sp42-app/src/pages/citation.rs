@@ -2,6 +2,7 @@ mod actions;
 mod repair;
 mod report;
 
+use crate::pages::{accepted_notice, refusal_detail};
 use leptos::prelude::*;
 use sp42_citation::{
     FindingGroup, finding_is_problem, page_verification_report_to_document, panel_agreement_label,
@@ -678,12 +679,10 @@ fn FindingActionRow(
                                                     }
                                                     wasm_bindgen_futures::spawn_local(async move {
                                                         let result = match execute_dev_auth_action(&request).await {
-                                                            Ok(response) if response.accepted => Ok(
-                                                                "Edit saved. Click Re-verify to check whether it resolved the mismatch.".to_string()
-                                                            ),
+                                                            Ok(response) if response.accepted => Ok(accepted_notice("Edit saved. Click Re-verify to check whether it resolved the mismatch.".to_string(), &response.warnings)),
                                                             Ok(response) => Err(format!(
                                                                 "Edit rejected: {}",
-                                                                response.message.unwrap_or_default()
+                                                                refusal_detail(response.message.as_deref(), response.api_code.as_deref(), &response.warnings)
                                                             )),
                                                             Err(error) => Err(format!("Edit error: {error}")),
                                                         };
@@ -794,12 +793,10 @@ fn FindingActionRow(
                                                             }
                                                             wasm_bindgen_futures::spawn_local(async move {
                                                                 let result = match execute_dev_auth_action(&request).await {
-                                                                    Ok(response) if response.accepted => Ok(
-                                                                        "Citation flagged.".to_string()
-                                                                    ),
+                                                                    Ok(response) if response.accepted => Ok(accepted_notice("Citation flagged.".to_string(), &response.warnings)),
                                                                     Ok(response) => Err(format!(
                                                                         "Flag rejected: {}",
-                                                                        response.message.unwrap_or_default()
+                                                                        refusal_detail(response.message.as_deref(), response.api_code.as_deref(), &response.warnings)
                                                                     )),
                                                                     Err(error) => Err(format!("Flag error: {error}")),
                                                                 };
@@ -912,12 +909,10 @@ fn FixCitationPanel(
                 }) else { return; };
                 wasm_bindgen_futures::spawn_local(async move {
                     let result = match repair.apply().await {
-                        Ok(response) if response.accepted => Ok(
-                            "Citation repaired. Click Re-verify to check the fresh result.".to_string()
-                        ),
+                        Ok(response) if response.accepted => Ok(accepted_notice("Citation repaired. Click Re-verify to check the fresh result.".to_string(), &response.warnings)),
                         Ok(response) => Err(format!(
                             "Repair rejected: {}",
-                            response.message.unwrap_or_default()
+                            refusal_detail(response.message.as_deref(), response.api_code.as_deref(), &response.warnings)
                         )),
                         Err(error) => Err(format!("Repair error: {error}")),
                     };

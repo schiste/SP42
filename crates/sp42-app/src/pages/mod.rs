@@ -61,10 +61,69 @@ impl<T: Send + Sync + 'static> LoadState<T> {
     }
 }
 
+// Upstream warning strings can include request or response details. Give
+// operators the outcome and safe next step without echoing those strings.
+pub(super) fn accepted_notice(success: String, warnings: &[String]) -> String {
+    if warnings.is_empty() {
+        return success;
+    }
+    let audit_failed = warnings
+        .iter()
+        .any(|w| w.starts_with("public audit write failed"));
+    let patrol_failed = warnings.iter().any(|w| w.starts_with("auto-patrol failed"));
+    let mut message = success;
+    if audit_failed {
+        message.push_str(" Warning: the public audit entry could not be saved.");
+    }
+    if patrol_failed {
+        message.push_str(" Warning: automatic patrol failed. Check the revision.");
+    }
+    if !audit_failed && !patrol_failed {
+        message.push_str(
+            " Warning: the wiki returned a warning. Check the revision before continuing.",
+        );
+    }
+    message
+}
+
+pub(super) fn refusal_detail(
+    message: Option<&str>,
+    code: Option<&str>,
+    warnings: &[String],
+) -> String {
+    if message
+        .into_iter()
+        .chain(warnings.iter().map(String::as_str))
+        .any(|text| text.trim().starts_with("no change"))
+    {
+        return "no change — the edit may have already been reverted".into();
+    }
+    code.and_then(crate::platform::http::public_code)
+        .unwrap_or("the server did not confirm the change")
+        .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{InvalidStateTransitionError, LoadState};
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn action_feedback_preserves_outcomes_without_private_warning_details() {
+        assert_eq!(super::accepted_notice("saved".into(), &[]), "saved");
+        let text = super::accepted_notice(
+            "saved".into(),
+            &["public audit write failed: private-canary".into()],
+        );
+        assert!(text.contains("saved") && text.contains("audit"));
+        assert!(!text.contains("private-canary"));
+        assert_eq!(
+            super::refusal_detail(None, Some("editconflict"), &[]),
+            "editconflict"
+        );
+        assert!(super::refusal_detail(Some(" "), None, &[]).contains("did not confirm"));
+        assert!(super::refusal_detail(None, None, &["no change".into()]).contains("no change"));
+    }
 
     #[wasm_bindgen_test]
     fn only_a_pending_load_can_resolve_and_retries_drop_old_results() {

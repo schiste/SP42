@@ -7,11 +7,9 @@ pub mod inspector;
 // wasm runner only collects `wasm_bindgen_test` functions. CI merely
 // type-checked them, so 88 tests were reported as covered while never running.
 //
-// No `run_in_browser` is declared: these tests exercise pure presentation logic
-// (diff shaping, label formatting, highlight extraction, config joining) and do
-// not touch the DOM, so the Node runner executes them deterministically and
-// without a browser download — see ADR-0034 for why that matters for CI
-// reliability. Node is wasm-bindgen-test's default when no rule is set.
+// The Node runner exercises presentation logic and browser adapter lifetimes
+// using EventTarget and local transport fixtures. It needs no DOM or browser
+// download (ADR-0034).
 
 #[cfg(target_arch = "wasm32")]
 pub mod app;
@@ -23,22 +21,77 @@ pub mod pages;
 pub mod platform;
 
 #[cfg(target_arch = "wasm32")]
+thread_local! {
+    static UNMOUNT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+#[cfg(target_arch = "wasm32")]
 pub fn run_app() {
     use leptos::prelude::*;
-    use wasm_bindgen_futures::spawn_local;
 
+    mount_once(|| {
+        install_panic_hook();
+        leptos::mount::mount_to(root_or_body(), || {
+            use crate::platform::globals::EventListener;
+            if let Some(window) = crate::platform::globals::browser_window() {
+                if let Ok(listener) =
+                    EventListener::new(&window, "pagehide", |event| on_page_hide(&event))
+                {
+                    let listener = send_wrapper::SendWrapper::new(listener);
+                    on_cleanup(move || drop(listener));
+                } else {
+                    platform::console::warn("[SP42] Could not register page cleanup.");
+                }
+            }
+            on_cleanup(platform::pwa::clear_listeners);
+            start_diagnostics();
+            view! { <app::App /> }
+        })
+    });
+}
+
+// The binary main and the Wasm start export can both reach this page.
+#[cfg(target_arch = "wasm32")]
+fn mount_once<M: 'static>(mount: impl FnOnce() -> M) {
+    UNMOUNT.with_borrow_mut(|current| {
+        if current.is_none() {
+            let handle = mount();
+            *current = Some(Box::new(move || drop(handle)));
+        }
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
+fn on_page_hide(event: &web_sys::Event) {
+    // A back/forward-cache restore resumes the same document without restarting Wasm.
+    if js_sys::Reflect::get(event, &"persisted".into()).is_ok_and(|value| value.is_truthy()) {
+        return;
+    }
+    if let Some(unmount) = UNMOUNT.take() {
+        unmount();
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn start_diagnostics() {
     use crate::platform::bootstrap;
 
-    install_panic_hook();
-
-    spawn_local(async move {
-        let snapshot = bootstrap::collect_browser_bootstrap_snapshot().await;
+    // As with session reads, disposing the root cancels even a not-yet-polled
+    // request. The task holds a ticket, not a strong reference to its owner.
+    let ticket = pages::concurrency::ReadSlot::new().begin();
+    wasm_bindgen_futures::spawn_local(async move {
+        let Some(snapshot) = ticket
+            .run(bootstrap::collect_browser_bootstrap_snapshot())
+            .await
+        else {
+            return;
+        };
         for (key, lines) in bootstrap::bootstrap_status_sections(&snapshot) {
             publish_status(key, &lines);
         }
     });
-
-    mount_root_or_body(|| view! { <app::App /> });
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -66,11 +119,7 @@ fn publish_status(key: &str, lines: &[String]) {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn mount_root_or_body<F, N>(f: F)
-where
-    F: FnOnce() -> N + 'static,
-    N: leptos::prelude::IntoView,
-{
+fn root_or_body() -> web_sys::HtmlElement {
     let document = crate::platform::globals::browser_document();
     let root = document
         .as_ref()
@@ -78,13 +127,52 @@ where
         .and_then(|element| wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(element).ok());
 
     if let Some(root) = root {
-        leptos::mount::mount_to(root, f).forget();
-        return;
+        return root;
     }
 
     let body = document
         .and_then(|doc| doc.body())
         .expect("browser document body should exist for SP42 mount");
     body.set_inner_html("");
-    leptos::mount::mount_to(body, f).forget();
+    body
+}
+
+#[cfg(all(test, target_arch = "wasm32"))]
+mod tests {
+    use leptos::prelude::*;
+    use std::{cell::Cell, rc::Rc};
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn both_entry_paths_share_one_owner_until_final_page_hide() {
+        let mounts = Cell::new(0);
+        let cleanups = Rc::new(Cell::new(0));
+        let launch = || {
+            super::mount_once(|| {
+                mounts.set(mounts.get() + 1);
+                let owner = Owner::new();
+                let count = send_wrapper::SendWrapper::new(cleanups.clone());
+                owner.with(|| on_cleanup(move || count.set(count.get() + 1)));
+                owner
+            });
+        };
+        launch();
+        launch();
+        assert_eq!(mounts.get(), 1);
+        let hide = |persisted: bool| {
+            let event = web_sys::Event::new("pagehide").expect("pagehide event");
+            js_sys::Reflect::set(&event, &"persisted".into(), &persisted.into())
+                .expect("persisted flag");
+            super::on_page_hide(&event);
+        };
+        hide(true);
+        assert_eq!(cleanups.get(), 0);
+        hide(false);
+        hide(false);
+        assert_eq!(cleanups.get(), 1);
+        launch();
+        assert_eq!(mounts.get(), 2);
+        hide(false);
+        assert_eq!(cleanups.get(), 2);
+    }
 }

@@ -766,11 +766,17 @@ fn RenderedHtmlPane(
             #[cfg(target_arch = "wasm32")]
             use wasm_bindgen::JsCast;
             #[cfg(target_arch = "wasm32")]
-            apply_rendered_highlights(
+            if apply_rendered_highlights(
                 container.unchecked_into::<web_sys::Element>(),
                 &highlight_phrases,
                 highlight_class,
-            );
+            )
+            .is_err()
+            {
+                crate::platform::console::warn(
+                    "[SP42] Could not highlight all rendered changes. Original text preserved.",
+                );
+            }
         }
     });
 
@@ -1145,13 +1151,12 @@ fn apply_rendered_highlights(
     root: web_sys::Element,
     phrases: &[RenderedHighlightPhrase],
     highlight_class: &str,
-) {
+) -> Result<(), wasm_bindgen::JsValue> {
     if phrases.is_empty() {
-        return;
+        return Ok(());
     }
-    let Some(document) = crate::platform::globals::browser_document() else {
-        return;
-    };
+    let document =
+        crate::platform::globals::browser_document().ok_or(wasm_bindgen::JsValue::NULL)?;
 
     let mut text_nodes = Vec::new();
     collect_text_nodes(root.as_ref(), &mut text_nodes);
@@ -1172,26 +1177,28 @@ fn apply_rendered_highlights(
             continue;
         }
 
+        // Build off-DOM. A failed operation must not replace the text node
+        // with a partially constructed fragment.
         let fragment = document.create_document_fragment();
         let mut cursor = 0usize;
         for (start, end) in matches {
             if start > cursor {
                 let text = document.create_text_node(&original[cursor..start]);
-                let _ = fragment.append_child(text.as_ref());
+                fragment.append_child(text.as_ref())?;
             }
-            if let Ok(mark) = document.create_element("mark") {
-                let _ = mark.set_attribute("class", highlight_class);
-                mark.set_text_content(Some(&original[start..end]));
-                let _ = fragment.append_child(mark.as_ref());
-            }
+            let mark = document.create_element("mark")?;
+            mark.set_attribute("class", highlight_class)?;
+            mark.set_text_content(Some(&original[start..end]));
+            fragment.append_child(mark.as_ref())?;
             cursor = end;
         }
         if cursor < original.len() {
             let text = document.create_text_node(&original[cursor..]);
-            let _ = fragment.append_child(text.as_ref());
+            fragment.append_child(text.as_ref())?;
         }
-        let _ = parent.replace_child(fragment.as_ref(), text_node.as_ref());
+        parent.replace_child(fragment.as_ref(), text_node.as_ref())?;
     }
+    Ok(())
 }
 
 #[cfg(target_arch = "wasm32")]

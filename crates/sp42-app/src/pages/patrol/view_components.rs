@@ -254,16 +254,27 @@ pub(super) fn ActionHistoryPanel(
     .into_any()
 }
 
+fn show_refresh_retry(queue_len: usize, pending: bool, error: Option<&str>) -> bool {
+    // When no rows are visible, QueuePane owns the retry action.
+    queue_len > 0 && !pending && error.is_some()
+}
+
 #[component]
 pub(super) fn SessionBar(
+    queue_len: Memo<usize>,
+    load_action: Action<(), ()>,
+    namespace_fallback: ReadSignal<bool>,
     view_data: ReadSignal<Option<LiveOperatorView>>,
     load_error: ReadSignal<Option<String>>,
     action_status: ReadSignal<String>,
     set_show_help: WriteSignal<bool>,
 ) -> impl IntoView {
+    let pending = load_action.pending();
     let status_tone = Signal::derive(move || {
         if load_error.get().is_some() {
             Tone::Danger
+        } else if namespace_fallback.get() {
+            Tone::Warning
         } else if view_data.get().is_some() {
             Tone::Success
         } else {
@@ -312,6 +323,23 @@ pub(super) fn SessionBar(
             {StatusDot(
                 StatusDotProps::new("Session status").with_tone(status_tone)
             )}
+            {move || namespace_fallback.get().then(|| Text(
+                TextProps::new(ui_children(|| view! {
+                    "Wiki namespace defaults unavailable. Showing shared defaults."
+                }.into_any())).with_size(Size::XSmall).with_tone(Tone::Warning)
+            ))}
+            {move || show_refresh_retry(queue_len.get(), pending.get(), load_error.get().as_deref()).then(move || {
+                StatusRegion(StatusRegionProps::new(ui_children(move || view! {
+                    "Queue refresh failed. Showing previous edits."
+                    {Button(ButtonProps::new("Retry")
+                        .with_density(Density::Compact)
+                        .on_click(move |_| {
+                            if !pending.get_untracked() {
+                                load_action.dispatch_local(());
+                            }
+                        }))}
+                }.into_any())).with_tone(Tone::Danger))
+            })}
             {move || {
                 let status = action_status.get();
                 if !status.is_empty() {
@@ -406,7 +434,9 @@ pub(super) fn QueuePane(
                                     .with_element(TextElement::Paragraph)
                             )}
                             {Button(ButtonProps::new("Retry").on_click(move |_| {
-                                load_action.dispatch_local(());
+                                if !pending.get_untracked() {
+                                    load_action.dispatch_local(());
+                                }
                             }))}
                         }
                         .into_any()
@@ -564,6 +594,14 @@ pub(super) fn ActionFooter(
 mod tests {
     use super::{EmptyQueueState::*, empty_queue_state};
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn existing_rows_keep_a_visible_retry_only_on_a_failed_refresh() {
+        assert!(super::show_refresh_retry(2, false, Some("offline")));
+        assert!(!super::show_refresh_retry(2, true, Some("offline")));
+        assert!(!super::show_refresh_retry(2, false, None));
+        assert!(!super::show_refresh_retry(0, false, Some("offline")));
+    }
 
     #[wasm_bindgen_test]
     fn queue_without_rows_distinguishes_first_load_and_completed_empty() {

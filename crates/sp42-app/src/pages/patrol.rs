@@ -44,6 +44,7 @@ pub fn PatrolSurface() -> impl IntoView {
     // what the server uses for an unfiltered query (configured wikis like enwiki
     // differ from the universal default). Seeded with the shared default, then
     // refined by a one-shot fetch on mount. Codex review #90.
+    let (namespace_fallback, set_namespace_fallback) = signal(false);
     let (default_namespaces, set_default_namespaces) =
         signal(sp42_core::DEFAULT_PATROL_NAMESPACES.to_vec());
     {
@@ -51,12 +52,11 @@ pub fn PatrolSurface() -> impl IntoView {
         let fetch = Action::new_local(move |(): &()| {
             let wiki = wiki.clone();
             async move {
-                if let Ok(namespaces) =
-                    crate::platform::live::fetch_wiki_namespace_defaults(&wiki).await
-                {
-                    if !namespaces.is_empty() {
-                        set_default_namespaces.set(namespaces);
+                match crate::platform::live::fetch_wiki_namespace_defaults(&wiki).await {
+                    Ok(namespaces) if !namespaces.is_empty() => {
+                        set_default_namespaces.set(namespaces)
                     }
+                    Ok(_) | Err(_) => set_namespace_fallback.set(true),
                 }
             }
         });
@@ -163,6 +163,9 @@ pub fn PatrolSurface() -> impl IntoView {
                     />
 
                     <SessionBar
+                        queue_len=queue_len
+                        load_action=load_action
+                        namespace_fallback=namespace_fallback
                         view_data=view_data
                         load_error=load_error
                         action_status=action_status

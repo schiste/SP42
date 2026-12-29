@@ -44,7 +44,11 @@ pub fn run_app() {
 #[cfg(target_arch = "wasm32")]
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|panic_info| {
-        web_sys::console::error_1(&format!("[SP42] browser panic: {panic_info}").into());
+        let location = panic_info.location().map_or_else(
+            || "unknown location".to_string(),
+            |site| format!("{}:{}", site.file(), site.line()),
+        );
+        web_sys::console::error_1(&format!("[SP42] browser panic at {location}").into());
     }));
 }
 
@@ -56,7 +60,9 @@ pub fn wasm_start() {
 
 #[cfg(target_arch = "wasm32")]
 fn publish_status(key: &str, lines: &[String]) {
-    let _ = crate::platform::globals::publish_window_status_lines(key, lines);
+    if crate::platform::globals::publish_window_status_lines(key, lines).is_err() {
+        crate::platform::console::warn("[SP42] Could not publish browser diagnostics.");
+    }
 }
 
 #[cfg(target_arch = "wasm32")]

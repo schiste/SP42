@@ -11,6 +11,7 @@ mod ingestion_supervisor;
 mod live_queue;
 mod local_env;
 mod oauth_runtime;
+mod operation_locks;
 mod operator_live;
 mod parsoid_editor;
 mod review_routes;
@@ -319,6 +320,7 @@ async fn main() -> Result<(), std::io::Error> {
     );
     let state = AppState {
         verification: settings.verification,
+        operations: Arc::default(),
         capability_cache: Arc::new(RwLock::new(None)),
         sessions: Arc::new(RwLock::new(HashMap::new())),
         pending_oauth_logins: Arc::new(RwLock::new(HashMap::new())),

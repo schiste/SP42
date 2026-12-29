@@ -77,6 +77,7 @@ pub(crate) struct CachedRenderedHunkPreview {
 
 #[derive(Clone)]
 pub(crate) struct AppState {
+    pub(crate) operations: Arc<crate::operation_locks::OperationLocks>,
     pub(crate) verification: Option<Arc<crate::config::Verification>>,
     pub(crate) capability_cache: SharedCapabilityCache,
     pub(crate) sessions: SharedSessions,

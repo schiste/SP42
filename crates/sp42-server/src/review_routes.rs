@@ -186,19 +186,20 @@ pub(crate) async fn post_review_open(
     // lookups. The key from the locally parsed title matches the one built
     // after resolution. Re-gated under the write lock below for the race.
     let parsed_title = sp42_core::parse_page_target(&payload.target).title;
+    let key = ReviewSession::canonical_key(&payload.wiki_id, &parsed_title);
+    // Keep opens in request order, including an intentional return to a historical
+    // revision. End and feedback are still free to commit during the remote read.
+    let _turn = state.operations.lock_open(key.clone()).await;
     {
         let store = state.review_sessions.read().await;
-        let key = ReviewSession::canonical_key(&payload.wiki_id, &parsed_title);
         if let Some(entry) = store.get(&key) {
             reopen_gate_error(&entry.session, payload.reopen, &parsed_title)?;
         }
     }
 
     let (title, rev_id, outline) = resolve_open_target(&state, &session, &payload).await?;
-    let key = ReviewSession::canonical_key(&payload.wiki_id, &title);
-    let now_ms = state.clock.now_ms();
-
     let mut store = state.review_sessions.write().await;
+    let now_ms = state.clock.now_ms();
     let entry = match store.entry(key) {
         Entry::Occupied(entry) => {
             let entry = entry.into_mut();

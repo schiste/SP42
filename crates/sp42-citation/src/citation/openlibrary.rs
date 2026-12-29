@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
-use crate::citation::enrich::EnrichmentCandidate;
+use crate::citation::contracts::EnrichmentCandidate;
 use crate::types::{HttpMethod, HttpRequest};
 use crate::wikitext_editor::{BookIdentifier, BookSource};
 use sp42_types::HttpClient;

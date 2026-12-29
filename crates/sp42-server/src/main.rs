@@ -72,7 +72,7 @@ use crate::runtime_adapters::{BearerHttpClient, build_http_client, init_tracing}
 use crate::runtime_status::{
     RoomInspectionCollection, ServerHealthStatus, empty_room_inspection, room_inspection,
 };
-use crate::session_runtime::{current_session_snapshot, prune_expired_sessions};
+use crate::session_runtime::current_session_snapshot;
 use crate::state::{AppState, CachedCapabilityReport, SessionSnapshot};
 use crate::wikimedia_capabilities::probe_with_targets;
 
@@ -350,8 +350,8 @@ async fn start() -> io::Result<()> {
         verification: settings.verification,
         operations: Arc::default(),
         capability_cache: Arc::new(RwLock::new(None)),
-        sessions: Arc::new(RwLock::new(HashMap::new())),
-        pending_oauth_logins: Arc::new(RwLock::new(HashMap::new())),
+        sessions: Arc::default(),
+        pending_oauth_logins: Arc::default(),
         revision_artifacts: Arc::new(RwLock::new(HashMap::new())),
         rendered_hunks: Arc::new(RwLock::new(HashMap::new())),
         http_client: build_http_client()?,
@@ -1033,16 +1033,17 @@ async fn cached_capabilities_for_session(
 ) -> Option<DevAuthCapabilityReport> {
     let mut sessions = state.sessions.write().await;
     let current_time_ms = state.clock.now_ms();
-    prune_expired_sessions(&mut sessions, current_time_ms);
-    let session = sessions.get_mut(session_id)?;
-    let cache = session.capability_cache.get(wiki_id)?;
-    if cache_is_fresh(cache, current_time_ms) {
-        session.last_seen_at_ms = current_time_ms;
-        Some(cache.report.clone())
-    } else {
-        session.capability_cache.remove(wiki_id);
-        None
-    }
+    sessions.inspect(Some(session_id), current_time_ms, |current| {
+        let (_, session) = current?;
+        let cache = session.capability_cache.get(wiki_id)?;
+        if cache_is_fresh(cache, current_time_ms) {
+            session.last_seen_at_ms = current_time_ms;
+            Some(cache.report.clone())
+        } else {
+            session.capability_cache.remove(wiki_id);
+            None
+        }
+    })
 }
 
 async fn store_capabilities_for_session(
@@ -1052,16 +1053,17 @@ async fn store_capabilities_for_session(
 ) {
     let mut sessions = state.sessions.write().await;
     let current_time_ms = state.clock.now_ms();
-    prune_expired_sessions(&mut sessions, current_time_ms);
-    if let Some(session) = sessions.get_mut(session_id) {
-        session.capability_cache.insert(
-            report.wiki_id.clone(),
-            CachedCapabilityReport {
-                fetched_at_ms: current_time_ms,
-                report: report.clone(),
-            },
-        );
-    }
+    sessions.inspect(Some(session_id), current_time_ms, |current| {
+        if let Some((_, session)) = current {
+            session.capability_cache.insert(
+                report.wiki_id.clone(),
+                CachedCapabilityReport {
+                    fetched_at_ms: current_time_ms,
+                    report: report.clone(),
+                },
+            );
+        }
+    });
 }
 
 fn cache_is_fresh(cache: &CachedCapabilityReport, current_time_ms: i64) -> bool {

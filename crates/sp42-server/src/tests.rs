@@ -86,8 +86,8 @@ pub(crate) fn test_state() -> AppState {
     AppState {
         operations: Arc::default(),
         capability_cache: Arc::new(tokio::sync::RwLock::new(None)),
-        sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-        pending_oauth_logins: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        sessions: Arc::default(),
+        pending_oauth_logins: Arc::default(),
         revision_artifacts: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         rendered_hunks: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         http_client: reqwest::Client::builder()
@@ -530,6 +530,43 @@ async fn session_observe_touch_and_expire_use_the_same_upstream_deadline() {
     assert!(!expired.authenticated);
     assert_eq!(expired.expires_at_ms, None);
     assert!(!state.sessions.read().await.contains_key(&id));
+}
+
+#[tokio::test]
+async fn expiration_index_tracks_touches_counts_and_replaced_oauth_states() {
+    use crate::session_runtime::{
+        session_snapshot_and_count, store_pending_oauth_login, take_pending_oauth_login,
+    };
+    let mut state = test_state();
+    let deadline = 30 * 60 * 1000;
+    state.clock = Arc::new(sp42_types::FixedClock::new(1_000));
+    state.sessions.write().await.extend([
+        ("active".into(), test_session("A", "fixture", 0)),
+        ("idle".into(), test_session("B", "fixture", 0)),
+    ]);
+    let (active, count) = session_snapshot_and_count(&state, Some("active".into()), true).await;
+    assert_eq!(count, 2);
+    assert_eq!(active.unwrap().expires_at_ms, deadline + 1_000);
+    let pending = |expires_at_ms| crate::state::PendingOAuthLogin {
+        wiki_id: "frwiki".into(),
+        state: "one".into(),
+        verifier: "v".into(),
+        redirect_uri: String::new(),
+        redirect_after_login: String::new(),
+        expires_at_ms,
+    };
+    store_pending_oauth_login(&state, pending(deadline)).await;
+    store_pending_oauth_login(&state, pending(deadline + 1_000)).await;
+    state.clock = Arc::new(sp42_types::FixedClock::new(deadline));
+    let (idle, count) = session_snapshot_and_count(&state, Some("idle".into()), true).await;
+    assert!(idle.is_none());
+    assert_eq!(count, 1);
+    assert!(take_pending_oauth_login(&state, "one").await.is_some());
+    assert!(take_pending_oauth_login(&state, "one").await.is_none());
+    store_pending_oauth_login(&state, pending(deadline + 1_000)).await;
+    state.clock = Arc::new(sp42_types::FixedClock::new(deadline + 1_000));
+    assert!(take_pending_oauth_login(&state, "one").await.is_none());
+    assert_eq!(session_snapshot_and_count(&state, None, false).await.1, 0);
 }
 
 #[tokio::test]
@@ -1246,8 +1283,8 @@ async fn healthz_reports_ready_when_local_token_is_loaded() {
     let state = AppState {
         operations: Arc::default(),
         capability_cache: Arc::new(tokio::sync::RwLock::new(None)),
-        sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-        pending_oauth_logins: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        sessions: Arc::default(),
+        pending_oauth_logins: Arc::default(),
         revision_artifacts: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         rendered_hunks: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         http_client: reqwest::Client::builder()
@@ -2112,8 +2149,8 @@ async fn capability_route_uses_injected_targets() {
     let state = AppState {
         operations: Arc::default(),
         capability_cache: Arc::new(tokio::sync::RwLock::new(None)),
-        sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-        pending_oauth_logins: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        sessions: Arc::default(),
+        pending_oauth_logins: Arc::default(),
         revision_artifacts: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         rendered_hunks: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         http_client: reqwest::Client::builder()
@@ -2185,8 +2222,8 @@ async fn live_operator_route_returns_canonical_operator_contract() {
     let state = AppState {
         operations: Arc::default(),
         capability_cache: Arc::new(tokio::sync::RwLock::new(None)),
-        sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-        pending_oauth_logins: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        sessions: Arc::default(),
+        pending_oauth_logins: Arc::default(),
         revision_artifacts: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         rendered_hunks: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         http_client: reqwest::Client::builder()
@@ -2281,8 +2318,8 @@ async fn live_operator_route_surfaces_cached_backlog_state() {
     let state = AppState {
         operations: Arc::default(),
         capability_cache: Arc::new(tokio::sync::RwLock::new(None)),
-        sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-        pending_oauth_logins: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        sessions: Arc::default(),
+        pending_oauth_logins: Arc::default(),
         revision_artifacts: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         rendered_hunks: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         http_client: reqwest::Client::builder()
@@ -2675,8 +2712,8 @@ async fn logical_storage_document_route_resolves_profile_page() {
     let state = AppState {
         operations: Arc::default(),
         capability_cache: Arc::new(tokio::sync::RwLock::new(None)),
-        sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-        pending_oauth_logins: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        sessions: Arc::default(),
+        pending_oauth_logins: Arc::default(),
         revision_artifacts: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         rendered_hunks: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         http_client: reqwest::Client::builder()
@@ -2761,8 +2798,8 @@ async fn public_storage_document_route_returns_typed_preferences() {
     let state = AppState {
         operations: Arc::default(),
         capability_cache: Arc::new(tokio::sync::RwLock::new(None)),
-        sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-        pending_oauth_logins: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        sessions: Arc::default(),
+        pending_oauth_logins: Arc::default(),
         revision_artifacts: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         rendered_hunks: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         http_client: reqwest::Client::builder()
@@ -2853,8 +2890,8 @@ async fn bootstrap_derives_username_and_scopes_from_validated_token() {
     let state = AppState {
         operations: Arc::default(),
         capability_cache: Arc::new(tokio::sync::RwLock::new(None)),
-        sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-        pending_oauth_logins: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        sessions: Arc::default(),
+        pending_oauth_logins: Arc::default(),
         revision_artifacts: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         rendered_hunks: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         http_client: reqwest::Client::builder()

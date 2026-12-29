@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use axum::{
     Json,
     http::{HeaderMap, HeaderValue, StatusCode, header::COOKIE},
@@ -95,13 +93,14 @@ pub(crate) async fn require_session_csrf(
     let session_id = session_cookie_value(headers).ok_or_else(absent)?;
     let mut sessions = state.sessions.write().await;
     let now = state.clock.now_ms();
-    prune_expired_sessions(&mut sessions, now);
-    let session = sessions.get_mut(&session_id).ok_or_else(absent)?;
-    let mut checked = snapshot(session_id, session);
-    validate_csrf_header(headers, &checked)?;
-    session.last_seen_at_ms = now;
-    checked.expires_at_ms = session.expires_at_ms();
-    Ok(checked)
+    sessions.inspect(Some(&session_id), now, |current| {
+        let (id, session) = current.ok_or_else(absent)?;
+        let mut checked = snapshot(id.to_owned(), session);
+        validate_csrf_header(headers, &checked)?;
+        session.last_seen_at_ms = now;
+        checked.expires_at_ms = session.expires_at_ms();
+        Ok(checked)
+    })
 }
 
 pub(crate) fn auth_session_view_without_session(state: &AppState) -> OAuthSessionView {
@@ -147,7 +146,7 @@ pub(crate) async fn auth_session_view(
 
 pub(crate) async fn store_pending_oauth_login(state: &AppState, pending: PendingOAuthLogin) {
     let mut pending_logins = state.pending_oauth_logins.write().await;
-    prune_expired_pending_oauth_logins(&mut pending_logins, state.clock.now_ms());
+    pending_logins.expire(state.clock.now_ms());
     pending_logins.insert(pending.state.clone(), pending);
 }
 
@@ -156,15 +155,8 @@ pub(crate) async fn take_pending_oauth_login(
     state_token: &str,
 ) -> Option<PendingOAuthLogin> {
     let mut pending_logins = state.pending_oauth_logins.write().await;
-    prune_expired_pending_oauth_logins(&mut pending_logins, state.clock.now_ms());
+    pending_logins.expire(state.clock.now_ms());
     pending_logins.remove(state_token)
-}
-
-pub(crate) fn prune_expired_pending_oauth_logins(
-    pending_logins: &mut HashMap<String, PendingOAuthLogin>,
-    current_time_ms: i64,
-) {
-    pending_logins.retain(|_, pending| pending.expires_at_ms > current_time_ms);
 }
 
 pub(crate) async fn install_session(
@@ -180,7 +172,7 @@ pub(crate) async fn install_session(
             "The session expired before sign-in completed.",
         ));
     }
-    prune_expired_sessions(&mut sessions, current_ms);
+    sessions.expire(current_ms);
     if let Some(prior_session_id) = prior_session_id {
         sessions.remove(&prior_session_id);
     }
@@ -290,13 +282,6 @@ fn session_cookie_header_value(
     .ok()
 }
 
-pub(crate) fn prune_expired_sessions(
-    sessions: &mut HashMap<String, StoredSession>,
-    current_time_ms: i64,
-) {
-    sessions.retain(|_, session| !session.is_expired(current_time_ms));
-}
-
 pub(crate) async fn current_session_snapshot(
     state: &AppState,
     headers: &HeaderMap,
@@ -326,16 +311,15 @@ pub(crate) async fn inspect_session<T>(
 ) -> (T, usize) {
     let mut sessions = state.sessions.write().await;
     let now = state.clock.now_ms();
-    prune_expired_sessions(&mut sessions, now);
-    let count = sessions.len();
-    let current = session_id.as_deref().and_then(|id| {
-        let session = sessions.get_mut(id)?;
-        if touch {
-            session.last_seen_at_ms = now;
-        }
-        Some((id, &*session))
+    let result = sessions.inspect(session_id.as_deref(), now, |current| {
+        project(current.map(|(id, session)| {
+            if touch {
+                session.last_seen_at_ms = now;
+            }
+            (id, &*session)
+        }))
     });
-    (project(current), count)
+    (result, sessions.len())
 }
 
 pub(crate) fn snapshot(session_id: String, session: &StoredSession) -> SessionSnapshot {

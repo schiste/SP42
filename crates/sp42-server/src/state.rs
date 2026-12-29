@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,9 +19,120 @@ use crate::deployment::DeploymentConfig;
 use crate::local_env::LocalOAuthConfig;
 use crate::wikimedia_capabilities::CapabilityProbeTargets;
 
-pub(crate) type SharedSessions = Arc<RwLock<HashMap<String, StoredSession>>>;
+/// Keep one ordered deadline per entry. Authorization and counts both see
+/// exact expiry without a full-table scan or accumulating stale touch records.
+pub(crate) struct ExpiringEntries<T> {
+    entries: HashMap<String, T>,
+    deadlines: BTreeSet<(i64, String)>,
+}
+
+pub(crate) trait Expiring {
+    fn deadline(&self) -> i64;
+}
+
+impl Expiring for StoredSession {
+    fn deadline(&self) -> i64 {
+        self.expires_at_ms()
+    }
+}
+
+impl Expiring for PendingOAuthLogin {
+    fn deadline(&self) -> i64 {
+        self.expires_at_ms
+    }
+}
+
+impl<T> Default for ExpiringEntries<T> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            deadlines: BTreeSet::new(),
+        }
+    }
+}
+
+impl<T: Expiring> ExpiringEntries<T> {
+    pub(crate) fn insert(&mut self, id: String, value: T) {
+        self.remove(&id);
+        self.deadlines.insert((value.deadline(), id.clone()));
+        self.entries.insert(id, value);
+    }
+
+    pub(crate) fn remove(&mut self, id: &str) -> Option<T> {
+        let (key, value) = self.entries.remove_entry(id)?;
+        self.deadlines.remove(&(value.deadline(), key));
+        Some(value)
+    }
+
+    pub(crate) fn expire(&mut self, now: i64) {
+        while self
+            .deadlines
+            .first()
+            .is_some_and(|(deadline, _)| *deadline <= now)
+        {
+            let (_, id) = self.deadlines.pop_first().expect("deadline was present");
+            self.entries.remove(&id);
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+impl ExpiringEntries<StoredSession> {
+    /// Run a synchronous projection or mutation. Failed CSRF checks never
+    /// change the deadline. Successful touches replace the old deadline.
+    pub(crate) fn inspect<R>(
+        &mut self,
+        id: Option<&str>,
+        now: i64,
+        project: impl FnOnce(Option<(&str, &mut StoredSession)>) -> R,
+    ) -> R {
+        self.expire(now);
+        let Some((id, session)) = id.and_then(|id| self.entries.get_mut(id).map(|s| (id, s)))
+        else {
+            return project(None);
+        };
+        let old = session.expires_at_ms();
+        let result = project(Some((id, session)));
+        let new = session.expires_at_ms();
+        if old != new {
+            let (_, key) = self
+                .deadlines
+                .take(&(old, id.to_owned()))
+                .expect("indexed deadline");
+            self.deadlines.insert((new, key));
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+impl<T> std::ops::Deref for ExpiringEntries<T> {
+    type Target = HashMap<String, T>;
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+#[cfg(test)]
+impl<T: Expiring> ExpiringEntries<T> {
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.deadlines.clear();
+    }
+
+    pub(crate) fn extend(&mut self, entries: impl IntoIterator<Item = (String, T)>) {
+        for (id, value) in entries {
+            self.insert(id, value);
+        }
+    }
+}
+
+pub(crate) type SharedSessions = Arc<RwLock<ExpiringEntries<StoredSession>>>;
 pub(crate) type SharedCapabilityCache = Arc<RwLock<Option<CachedCapabilityReport>>>;
-pub(crate) type SharedPendingOAuthLogins = Arc<RwLock<HashMap<String, PendingOAuthLogin>>>;
+pub(crate) type SharedPendingOAuthLogins = Arc<RwLock<ExpiringEntries<PendingOAuthLogin>>>;
 pub(crate) type SharedIngestionSupervisor =
     Arc<RwLock<HashMap<String, Arc<IngestionSupervisorSnapshot>>>>;
 pub(crate) type SharedRevisionArtifactCache =

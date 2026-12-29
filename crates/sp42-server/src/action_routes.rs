@@ -25,9 +25,7 @@ use validated::{InlineTarget, PageEdit, SelectedText, ValidatedAction};
 use crate::action_feedback::action_feedback_for_entry;
 use crate::http_errors::forbidden_error;
 use crate::runtime_adapters::BearerHttpClient;
-use crate::session_runtime::{
-    inspect_session, prune_expired_sessions, require_session_csrf, session_cookie_value,
-};
+use crate::session_runtime::{inspect_session, require_session_csrf, session_cookie_value};
 use crate::state::{AppState, SessionSnapshot, StoredSession};
 use crate::{capability_report_for_session, config_for_state_wiki, storage_routes};
 
@@ -853,14 +851,15 @@ async fn record_action_execution(
     entry: ActionExecutionLogEntry,
 ) {
     let mut sessions = state.sessions.write().await;
-    prune_expired_sessions(&mut sessions, state.clock.now_ms());
-    if let Some(session) = sessions.get_mut(session_id) {
-        session.action_history.push(entry);
-        if session.action_history.len() > ACTION_HISTORY_LIMIT {
-            let overflow = session.action_history.len() - ACTION_HISTORY_LIMIT;
-            session.action_history.drain(0..overflow);
+    sessions.inspect(Some(session_id), state.clock.now_ms(), |current| {
+        if let Some((_, session)) = current {
+            session.action_history.push(entry);
+            if session.action_history.len() > ACTION_HISTORY_LIMIT {
+                let overflow = session.action_history.len() - ACTION_HISTORY_LIMIT;
+                session.action_history.drain(0..overflow);
+            }
         }
-    }
+    });
 }
 
 pub(crate) fn action_status_report(

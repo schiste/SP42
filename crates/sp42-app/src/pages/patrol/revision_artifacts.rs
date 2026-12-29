@@ -81,12 +81,12 @@ pub(super) enum DiffAction {
     Tag(TagAction),
 }
 
+pub(super) type SelectedEdit = Memo<Option<Arc<QueuedEdit>>>;
+
 #[derive(Clone, Copy)]
 pub(super) struct RevisionArtifactEffectsInput {
     pub(super) selected_rev_id: ReadSignal<Option<u64>>,
-    pub(super) queue: VisibleQueue,
-    pub(super) selected_edit: ReadSignal<Option<QueuedEdit>>,
-    pub(super) set_selected_edit: WriteSignal<Option<QueuedEdit>>,
+    pub(super) selected_edit: SelectedEdit,
     pub(super) writes: MutationSlot,
     pub(super) set_all_edits: WriteSignal<EditQueue>,
     pub(super) set_action_status: WriteSignal<String>,
@@ -226,12 +226,7 @@ pub(super) fn prefetch_queue_diffs(
 pub(super) fn install_revision_artifact_effects(
     input: RevisionArtifactEffectsInput,
 ) -> Callback<(u64, DiffAction), bool> {
-    install_selected_diff_effect(
-        input.selected_rev_id,
-        input.queue,
-        input.set_selected_edit,
-        input.artifacts,
-    );
+    install_selected_diff_effect(input.selected_edit, input.artifacts);
     Callback::new(move |(source, action)| submit_diff(input, source, action))
 }
 
@@ -250,36 +245,40 @@ pub(in crate::pages::patrol) fn rev_id_from_hash() -> Option<u64> {
     }
 }
 
-fn install_selected_diff_effect(
+pub(super) fn selected_metadata(
     selected_rev_id: ReadSignal<Option<u64>>,
     queue: VisibleQueue,
-    set_selected_edit: WriteSignal<Option<QueuedEdit>>,
-    artifacts: RevisionArtifactController,
-) {
-    Effect::new(move |previous: Option<Option<RevisionPair>>| {
-        let rev_id = selected_rev_id.get();
-        let edit = queue.with(|items| {
+) -> SelectedEdit {
+    Memo::new(move |_| {
+        let rev_id = selected_rev_id.get()?;
+        queue.with(|items| {
             items
                 .iter()
-                .find(|item| Some(item.event.rev_id) == rev_id)
-                .map(|edit| edit.as_ref().clone())
-        });
-        let key = edit.as_ref().map(RevisionPair::from);
-        set_selected_edit.set(edit);
-        if previous.as_ref() == Some(&key) {
-            return key;
-        }
-        let Some(key) = key else {
+                .find(|item| item.event.rev_id == rev_id)
+                .cloned()
+        })
+    })
+}
+
+fn selected_pair(selected: SelectedEdit) -> Memo<Option<RevisionPair>> {
+    Memo::new(move |_| selected.with(|edit| edit.as_deref().map(RevisionPair::from)))
+}
+
+// Score and group metadata can change while the editor is open. Only a
+// different revision pair should replace the editor's content.
+fn install_selected_diff_effect(selected: SelectedEdit, artifacts: RevisionArtifactController) {
+    let pair = selected_pair(selected);
+    Effect::new(move |_| {
+        let Some(key) = pair.get() else {
             artifacts.content_reads.cancel();
             artifacts.media_reads.cancel();
             artifacts.content.set(Artifact::Empty);
             artifacts.media.set(Artifact::Empty);
-            return None;
+            return;
         };
         set_hash_rev(key.rev);
         select_content(artifacts, &key);
         select_media(artifacts, &key);
-        Some(key)
     });
 }
 
@@ -387,10 +386,10 @@ fn submit_diff(input: RevisionArtifactEffectsInput, source: u64, action: DiffAct
         ),
     };
     let request = SessionActionExecutionRequest {
-        wiki_id: edit.event.wiki_id,
+        wiki_id: edit.event.wiki_id.clone(),
         kind,
         rev_id: source,
-        title: Some(edit.event.title),
+        title: Some(edit.event.title.clone()),
         target_user: None,
         undo_after_rev_id: None,
         summary: Some(summary.to_string()),
@@ -444,7 +443,7 @@ fn submit_diff(input: RevisionArtifactEffectsInput, source: u64, action: DiffAct
 }
 
 fn invalidate_current_diff(
-    selected_edit: ReadSignal<Option<QueuedEdit>>,
+    selected_edit: SelectedEdit,
     artifacts: RevisionArtifactController,
     rev_id: u64,
 ) {
@@ -462,7 +461,7 @@ fn invalidate_current_diff(
     if let Some(Some(item)) = selected_edit.try_get_untracked()
         && item.event.rev_id == rev_id
     {
-        select_content(artifacts, &RevisionPair::from(&item));
+        select_content(artifacts, &RevisionPair::from(item.as_ref()));
     }
 }
 
@@ -489,6 +488,40 @@ mod tests {
     use super::{Arc, Artifact, create_revision_artifact_controller, invalidate_current_diff};
     use leptos::prelude::*;
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn editor_depends_on_revision_pair_not_arrivals_or_metadata() {
+        use crate::components::queue_column::test_edit;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let owner = Owner::new();
+        owner.with(|| {
+            let (selected, select) = signal(Some(7));
+            let edits = RwSignal::new(vec![test_edit(7)]);
+            let metadata = super::selected_metadata(selected, Memo::new(move |_| edits.get()));
+            let pair = super::selected_pair(metadata);
+            let renders = Arc::new(AtomicUsize::new(0));
+            let count = renders.clone();
+            let editor = Memo::new(move |_| {
+                let key = pair.get();
+                count.fetch_add(1, Ordering::Relaxed);
+                key
+            });
+            let initial = editor.get_untracked();
+            edits.update(|items| items.insert(0, test_edit(8)));
+            assert_eq!(editor.get_untracked(), initial);
+            edits.update(|items| Arc::make_mut(&mut items[1]).score.total = 75);
+            assert_eq!(metadata.get_untracked().expect("metadata").score.total, 75);
+            assert_eq!(editor.get_untracked(), initial);
+            assert_eq!(renders.load(Ordering::Relaxed), 1);
+            edits.update(|items| Arc::make_mut(&mut items[1]).event.old_rev_id = Some(2));
+            assert_ne!(editor.get_untracked(), initial);
+            select.set(Some(8));
+            assert_eq!(editor.get_untracked().expect("new selection").rev, 8);
+            select.set(None);
+            assert!(editor.get_untracked().is_none());
+            assert_eq!(renders.load(Ordering::Relaxed), 4);
+        });
+    }
 
     #[wasm_bindgen_test]
     fn prefetch_selects_distinct_complete_visible_pairs_within_budget() {
@@ -549,7 +582,7 @@ mod tests {
             let artifacts = create_revision_artifact_controller();
             let load = artifacts.load_reads.begin();
             let prefetch = artifacts.prefetch_reads.begin();
-            let (selected, _) = signal(None);
+            let selected = Memo::new(move |_| None);
             let key = super::RevisionPair {
                 wiki: "enwiki".into(),
                 rev: 10,

@@ -131,7 +131,8 @@ async fn settle() {
 
 #[wasm_bindgen_test]
 async fn dropped_reads_abort_before_dispatch_at_headers_and_during_body() {
-    let _fixture = Restore(js(r"
+    let _fixture = Restore(
+        js(r"
         const {fetch} = globalThis;
         globalThis.calls = [];
         globalThis.fetch = async request => {
@@ -141,15 +142,19 @@ async fn dropped_reads_abort_before_dispatch_at_headers_and_during_body() {
                 request.signal.onabort = () => reject(Error('aborted'));
             });
             if (request.url.endsWith('headers')) return pending();
-            const response = new Response();
-            response.arrayBuffer = () => {
-                call.body = true;
-                return request.url.endsWith('body') ? pending() : Promise.resolve(new ArrayBuffer(3));
-            };
-            return response;
+            return new Response(new ReadableStream({
+                pull(controller) {
+                    call.body = true;
+                    if (request.url.endsWith('body')) return pending();
+                    controller.enqueue(new Uint8Array(3));
+                    controller.close();
+                }
+            }, {highWaterMark: 0}));
         };
         return () => { globalThis.fetch = fetch; delete globalThis.calls; };
-    ").unchecked_into());
+    ")
+        .unchecked_into(),
+    );
     let client = BrowserHttpClient;
     let mut cancelled = client.execute(request(HttpMethod::Get, "early"));
     assert!(futures::poll!(&mut cancelled).is_pending());
@@ -181,4 +186,70 @@ async fn dropped_reads_abort_before_dispatch_at_headers_and_during_body() {
         .unwrap();
     assert_eq!(completed.body, [0; 3]);
     assert_eq!(js("return calls[3].signal.aborted"), false);
+}
+
+#[wasm_bindgen_test]
+async fn response_budget_counts_decoded_chunks_and_preserves_unauthorized_status() {
+    use crate::platform::http::{get_bytes, set_unauthorized_handler};
+    let _fixture = Restore(
+        js(r"
+        const {fetch} = globalThis;
+        globalThis.responses = [];
+        globalThis.fetch = async request => {
+            const path = new URL(request.url).pathname;
+            const call = {cancelled: false, reads: 0};
+            responses.push(call);
+            if (path === '/empty') return new Response(null, {status:204});
+            const status = path === '/denied' ? 401 : 200;
+            const headers = path === '/declared' ? {'content-length':'33554433'} :
+                path === '/understated' ? {'content-length':'1'} : {};
+            const size = status === 401 ? 65536 : 33554432;
+            const stream = new ReadableStream({
+                pull(c) {
+                    call.reads++;
+                    if (call.reads === 1) c.enqueue(new Uint8Array(size));
+                    else if (path === '/exact') c.close();
+                    else c.enqueue(new Uint8Array([1]));
+                },
+                cancel() { call.cancelled = true; }
+            }, {highWaterMark:0});
+            return new Response(stream, {status, headers});
+        };
+        return () => { globalThis.fetch = fetch; delete globalThis.responses; };
+    ")
+        .unchecked_into(),
+    );
+    let client = BrowserHttpClient;
+    let empty = client
+        .execute(request(HttpMethod::Get, "empty"))
+        .await
+        .unwrap();
+    assert_eq!(empty.status, 204);
+    assert!(empty.body.is_empty());
+    let exact = client
+        .execute(request(HttpMethod::Get, "exact"))
+        .await
+        .unwrap();
+    assert_eq!(exact.body.len(), 32 * 1024 * 1024);
+    drop(exact);
+    assert_eq!(js("return responses.at(-1).cancelled"), false);
+    for (phase, reads) in [("declared", 0), ("understated", 2), ("missing", 2)] {
+        let result = client.execute(request(HttpMethod::Get, phase)).await;
+        assert!(matches!(
+            result,
+            Err(HttpClientError::InvalidResponse { .. })
+        ));
+        assert_eq!(js("return responses.at(-1).cancelled"), true);
+        assert_eq!(js("return responses.at(-1).reads"), reads);
+    }
+    let count = Rc::new(Cell::new(0));
+    let calls = count.clone();
+    let _handler = set_unauthorized_handler(move || calls.set(calls.get() + 1));
+    let error = get_bytes("https://example.test/denied", "session")
+        .await
+        .unwrap_err();
+    assert_eq!(error, "session: HTTP 401");
+    assert_eq!(count.get(), 1);
+    assert_eq!(js("return responses.at(-1).cancelled"), true);
+    assert_eq!(js("return responses.at(-1).reads"), 2);
 }

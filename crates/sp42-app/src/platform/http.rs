@@ -2,7 +2,8 @@
 use std::{cell::RefCell, rc::Rc};
 
 #[cfg(target_arch = "wasm32")]
-use gloo_net::http::{Request, RequestBuilder};
+use gloo_net::http::{Request, RequestBuilder, Response};
+use wasm_bindgen_futures::JsFuture;
 #[cfg(target_arch = "wasm32")]
 use web_sys::RequestCredentials;
 
@@ -178,6 +179,82 @@ async fn request_bytes(builder: RequestBuilder, context: &str) -> Result<Vec<u8>
     send_request(request, context, Origin::Api).await
 }
 
+const RESPONSE_LIMIT: usize = 32 * 1024 * 1024;
+const REFUSAL_LIMIT: usize = 64 * 1024;
+const UNREADABLE: &str = "could not read response";
+const TOO_LARGE: &str = "response exceeds byte limit";
+
+struct BodyReader(web_sys::ReadableStreamDefaultReader);
+
+impl Drop for BodyReader {
+    fn drop(&mut self) {
+        self.0.release_lock();
+    }
+}
+
+impl BodyReader {
+    async fn collect(&self, limit: usize) -> Result<Vec<u8>, &'static str> {
+        let mut bytes = Vec::new();
+        loop {
+            let item = JsFuture::from(self.0.read())
+                .await
+                .map_err(|_| UNREADABLE)?;
+            let done = js_sys::Reflect::get(&item, &"done".into())
+                .map_err(|_| UNREADABLE)?
+                .as_bool()
+                .ok_or(UNREADABLE)?;
+            if done {
+                return Ok(bytes);
+            }
+            let chunk = js_sys::Reflect::get(&item, &"value".into())
+                .and_then(wasm_bindgen::JsCast::dyn_into::<js_sys::Uint8Array>)
+                .map_err(|_| UNREADABLE)?;
+            let len = usize::try_from(chunk.length()).map_err(|_| TOO_LARGE)?;
+            let start = bytes.len();
+            if len > limit - start {
+                return Err(TOO_LARGE);
+            }
+            bytes.resize(start + len, 0);
+            chunk.copy_to(&mut bytes[start..]);
+        }
+    }
+}
+
+/// Check the decoded stream even when Content-Length is missing, understated
+/// or describes compressed bytes. Never return a partial JSON document.
+pub(super) async fn response_body(response: &Response) -> Result<Vec<u8>, &'static str> {
+    let Some(stream) = response.body() else {
+        return Ok(Vec::new());
+    };
+    let limit = if response.ok() {
+        RESPONSE_LIMIT
+    } else {
+        REFUSAL_LIMIT
+    };
+    let reader =
+        BodyReader(web_sys::ReadableStreamDefaultReader::new(&stream).map_err(|_| UNREADABLE)?);
+    let oversize = response
+        .headers()
+        .get("content-length")
+        .and_then(|length| length.parse::<u64>().ok())
+        .is_some_and(|length| length > limit as u64);
+    let result = if oversize {
+        Err(TOO_LARGE)
+    } else {
+        reader.collect(limit).await
+    };
+    if result == Err(TOO_LARGE) {
+        if JsFuture::from(reader.0.cancel()).await.is_err() {
+            super::console::warn("[SP42] Could not cancel oversized response.");
+        }
+        // A refusal remains authoritative even without its optional details.
+        if !response.ok() {
+            return Ok(Vec::new());
+        }
+    }
+    result
+}
+
 #[cfg(target_arch = "wasm32")]
 async fn send_request(request: Request, context: &str, origin: Origin) -> Result<Vec<u8>, String> {
     let response = request
@@ -185,13 +262,13 @@ async fn send_request(request: Request, context: &str, origin: Origin) -> Result
         .await
         .map_err(|_| format!("{context}: network request failed"))?;
     let status = response.status();
-    match response.binary().await {
+    match response_body(&response).await {
         Ok(bytes) => finish_response(origin, status, bytes, context),
         // A missing error body still carries a status and may need to re-gate.
         Err(_) if !is_success_status(status) => {
             finish_response(origin, status, Vec::new(), context)
         }
-        Err(_) => Err(format!("{context}: HTTP {status}: could not read response")),
+        Err(reason) => Err(format!("{context}: HTTP {status}: {reason}")),
     }
 }
 

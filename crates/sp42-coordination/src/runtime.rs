@@ -80,11 +80,22 @@ impl<S> CoordinationRuntime<S>
 where
     S: WebSocket,
 {
+    async fn send(&mut self, message: CoordinationMessage) -> Result<(), CoordinationError> {
+        let commit = self
+            .state
+            .prepare(message.clone())
+            .ok_or_else(|| wrong_room("outgoing"))?;
+        self.client.send_message(message).await?;
+        commit();
+        self.outgoing_messages = self.outgoing_messages.saturating_add(1);
+        Ok(())
+    }
+
     /// Broadcast an edit claim and optimistically fold it into local state.
     ///
     /// # Errors
     ///
-    /// Returns [`CoordinationError`] when the underlying coordination transport
+    /// Returns [`CoordinationError`] on a wiki mismatch or when the transport
     /// cannot send the claim.
     pub async fn claim_edit(
         &mut self,
@@ -92,27 +103,19 @@ where
         rev_id: u64,
         actor: &str,
     ) -> Result<(), CoordinationError> {
-        self.client.claim_edit(wiki_id, rev_id, actor).await?;
-        self.outgoing_messages = self.outgoing_messages.saturating_add(1);
-        let applied = self.state.apply(CoordinationMessage::EditClaim(EditClaim {
+        self.send(CoordinationMessage::EditClaim(EditClaim {
             wiki_id: wiki_id.to_string(),
             rev_id,
             actor: actor.to_string(),
-        }));
-        if !applied {
-            warn!(
-                wiki_id,
-                rev_id, "claim edit message was rejected by local coordination state"
-            );
-        }
-        Ok(())
+        }))
+        .await
     }
 
     /// Broadcast an action event and optimistically fold it into local state.
     ///
     /// # Errors
     ///
-    /// Returns [`CoordinationError`] when the underlying coordination transport
+    /// Returns [`CoordinationError`] on a wiki mismatch or when the transport
     /// cannot send the action.
     pub async fn broadcast_action(
         &mut self,
@@ -121,32 +124,20 @@ where
         action: Action,
         actor: &str,
     ) -> Result<(), CoordinationError> {
-        self.client
-            .broadcast_action(wiki_id, rev_id, action.clone(), actor)
-            .await?;
-        self.outgoing_messages = self.outgoing_messages.saturating_add(1);
-        let applied = self
-            .state
-            .apply(CoordinationMessage::ActionBroadcast(ActionBroadcast {
-                wiki_id: wiki_id.to_string(),
-                rev_id,
-                action,
-                actor: actor.to_string(),
-            }));
-        if !applied {
-            warn!(
-                wiki_id,
-                rev_id, "action broadcast was rejected by local coordination state"
-            );
-        }
-        Ok(())
+        self.send(CoordinationMessage::ActionBroadcast(ActionBroadcast {
+            wiki_id: wiki_id.to_string(),
+            rev_id,
+            action,
+            actor: actor.to_string(),
+        }))
+        .await
     }
 
     /// Broadcast a score delta and optimistically fold it into local state.
     ///
     /// # Errors
     ///
-    /// Returns [`CoordinationError`] when the underlying coordination transport
+    /// Returns [`CoordinationError`] on a wiki mismatch or when the transport
     /// cannot send the delta.
     pub async fn send_score_delta(
         &mut self,
@@ -155,25 +146,13 @@ where
         delta: i32,
         reason: &str,
     ) -> Result<(), CoordinationError> {
-        self.client
-            .send_score_delta(wiki_id, rev_id, delta, reason)
-            .await?;
-        self.outgoing_messages = self.outgoing_messages.saturating_add(1);
-        let applied = self
-            .state
-            .apply(CoordinationMessage::ScoreDelta(ScoreDelta {
-                wiki_id: wiki_id.to_string(),
-                rev_id,
-                delta,
-                reason: reason.to_string(),
-            }));
-        if !applied {
-            warn!(
-                wiki_id,
-                rev_id, delta, "score delta was rejected by local coordination state"
-            );
-        }
-        Ok(())
+        self.send(CoordinationMessage::ScoreDelta(ScoreDelta {
+            wiki_id: wiki_id.to_string(),
+            rev_id,
+            delta,
+            reason: reason.to_string(),
+        }))
+        .await
     }
 
     /// Broadcast a presence heartbeat and optimistically fold it into local
@@ -181,7 +160,7 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`CoordinationError`] when the underlying coordination transport
+    /// Returns [`CoordinationError`] on a wiki mismatch or when the transport
     /// cannot send the heartbeat.
     pub async fn send_presence(
         &mut self,
@@ -189,31 +168,19 @@ where
         actor: &str,
         active_edit_count: u32,
     ) -> Result<(), CoordinationError> {
-        self.client
-            .send_presence(wiki_id, actor, active_edit_count)
-            .await?;
-        self.outgoing_messages = self.outgoing_messages.saturating_add(1);
-        let applied = self
-            .state
-            .apply(CoordinationMessage::PresenceHeartbeat(PresenceHeartbeat {
-                wiki_id: wiki_id.to_string(),
-                actor: actor.to_string(),
-                active_edit_count,
-            }));
-        if !applied {
-            warn!(
-                wiki_id,
-                active_edit_count, "presence heartbeat was rejected by local coordination state"
-            );
-        }
-        Ok(())
+        self.send(CoordinationMessage::PresenceHeartbeat(PresenceHeartbeat {
+            wiki_id: wiki_id.to_string(),
+            actor: actor.to_string(),
+            active_edit_count,
+        }))
+        .await
     }
 
     /// Broadcast a flagged edit and optimistically fold it into local state.
     ///
     /// # Errors
     ///
-    /// Returns [`CoordinationError`] when the underlying coordination transport
+    /// Returns [`CoordinationError`] on a wiki mismatch or when the transport
     /// cannot send the flag.
     pub async fn flag_edit(
         &mut self,
@@ -222,32 +189,20 @@ where
         score: i32,
         reason: &str,
     ) -> Result<(), CoordinationError> {
-        self.client
-            .flag_edit(wiki_id, rev_id, score, reason)
-            .await?;
-        self.outgoing_messages = self.outgoing_messages.saturating_add(1);
-        let applied = self
-            .state
-            .apply(CoordinationMessage::FlaggedEdit(FlaggedEdit {
-                wiki_id: wiki_id.to_string(),
-                rev_id,
-                score,
-                reason: reason.to_string(),
-            }));
-        if !applied {
-            warn!(
-                wiki_id,
-                rev_id, score, "flagged edit was rejected by local coordination state"
-            );
-        }
-        Ok(())
+        self.send(CoordinationMessage::FlaggedEdit(FlaggedEdit {
+            wiki_id: wiki_id.to_string(),
+            rev_id,
+            score,
+            reason: reason.to_string(),
+        }))
+        .await
     }
 
     /// Broadcast a race resolution and optimistically fold it into local state.
     ///
     /// # Errors
     ///
-    /// Returns [`CoordinationError`] when the underlying coordination transport
+    /// Returns [`CoordinationError`] on a wiki mismatch or when the transport
     /// cannot send the resolution.
     pub async fn resolve_race(
         &mut self,
@@ -255,24 +210,12 @@ where
         rev_id: u64,
         winning_actor: &str,
     ) -> Result<(), CoordinationError> {
-        self.client
-            .send_race_resolution(wiki_id, rev_id, winning_actor)
-            .await?;
-        self.outgoing_messages = self.outgoing_messages.saturating_add(1);
-        let applied = self
-            .state
-            .apply(CoordinationMessage::RaceResolution(RaceResolution {
-                wiki_id: wiki_id.to_string(),
-                rev_id,
-                winning_actor: winning_actor.to_string(),
-            }));
-        if !applied {
-            warn!(
-                wiki_id,
-                rev_id, "race resolution was rejected by local coordination state"
-            );
-        }
-        Ok(())
+        self.send(CoordinationMessage::RaceResolution(RaceResolution {
+            wiki_id: wiki_id.to_string(),
+            rev_id,
+            winning_actor: winning_actor.to_string(),
+        }))
+        .await
     }
 
     /// Receive one coordination message, fold it into local state, and return
@@ -280,16 +223,15 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`CoordinationError`] when the underlying coordination transport
-    /// or message decoding fails.
+    /// Returns [`CoordinationError`] on a wiki mismatch, transport or decoding error.
     pub async fn receive_message(
         &mut self,
     ) -> Result<Option<CoordinationMessage>, CoordinationError> {
         if let Some(message) = self.client.receive_message().await? {
-            self.incoming_messages = self.incoming_messages.saturating_add(1);
             if !self.state.apply(message.clone()) {
-                warn!("incoming coordination message was rejected by local coordination state");
+                return Err(wrong_room("incoming"));
             }
+            self.incoming_messages = self.incoming_messages.saturating_add(1);
             Ok(Some(message))
         } else {
             Ok(None)
@@ -301,8 +243,7 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`CoordinationError`] when the underlying coordination transport
-    /// or message decoding fails.
+    /// Returns [`CoordinationError`] on a wiki mismatch, transport or decoding error.
     pub async fn drain_incoming(
         &mut self,
         limit: usize,
@@ -315,6 +256,13 @@ where
             }
         }
         Ok(messages)
+    }
+}
+
+fn wrong_room(direction: &'static str) -> CoordinationError {
+    warn!(direction, "coordination message rejected for wiki mismatch");
+    CoordinationError::InvalidFrame {
+        message: "coordination message belongs to a different wiki".to_string(),
     }
 }
 

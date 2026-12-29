@@ -85,10 +85,20 @@ impl CoordinationState {
     }
 
     pub fn apply(&mut self, message: CoordinationMessage) -> bool {
-        if message_wiki_id(&message) != self.wiki_id {
+        let Some(commit) = self.prepare(message) else {
             return false;
-        }
+        };
+        commit();
+        true
+    }
 
+    /// Check room membership before sending, but commit optimistic state only
+    /// after a successful send. Dropping the prepared operation has no effect.
+    pub(crate) fn prepare(&mut self, message: CoordinationMessage) -> Option<impl FnOnce() + '_> {
+        (message_wiki_id(&message) == self.wiki_id).then_some(move || self.apply_local(message))
+    }
+
+    fn apply_local(&mut self, message: CoordinationMessage) {
         match message {
             CoordinationMessage::EditClaim(claim) => {
                 if self
@@ -144,8 +154,6 @@ impl CoordinationState {
                 drop(signal);
             }
         }
-
-        true
     }
 
     pub fn apply_many<I>(&mut self, messages: I) -> usize

@@ -552,8 +552,8 @@ pub fn parse_labels(body: &[u8], language: &str) -> Result<WikibaseLabels, Wikib
 /// [`WikibaseError::InvalidEntity`] when no entity object can be located.
 pub fn parse_entity(entity_id: &str, body: &[u8]) -> Result<WikibaseEntity, WikibaseError> {
     let doc: Value = serde_json::from_slice(body)?;
-    let entity = locate_entity_object(entity_id, &doc)?;
-    Ok(parse_entity_object(entity_id, entity))
+    let (resolved_id, entity) = locate_entity_object(entity_id, &doc)?;
+    parse_entity_object(resolved_id, entity)
 }
 
 /// Parse a bare entity body whose own `id` field is authoritative — the
@@ -667,29 +667,28 @@ pub fn route_content_diff(
 }
 
 fn locate_entity_object<'doc>(
-    entity_id: &str,
+    entity_id: &'doc str,
     doc: &'doc Value,
-) -> Result<&'doc Value, WikibaseError> {
-    match doc.get("entities").and_then(Value::as_object) {
-        Some(entities) => {
-            if let Some(entity) = entities.get(entity_id) {
-                return Ok(entity);
-            }
-            // A redirect returns the target entity under its own id.
-            if entities.len() == 1
-                && let Some(entity) = entities.values().next()
-            {
-                return Ok(entity);
-            }
-            Err(WikibaseError::InvalidEntity {
-                message: format!("entity {entity_id} not found"),
-            })
-        }
-        None if doc.is_object() => Ok(doc),
-        None => Err(WikibaseError::InvalidEntity {
-            message: "payload is not an entity document".to_string(),
-        }),
+) -> Result<(&'doc str, &'doc serde_json::Map<String, Value>), WikibaseError> {
+    let invalid = || WikibaseError::InvalidEntity {
+        message: "expected a Wikibase entity object".to_string(),
+    };
+    let Some(wrapper) = doc.get("entities") else {
+        return Ok((entity_id, doc.as_object().ok_or_else(invalid)?));
+    };
+    let entities = wrapper.as_object().ok_or_else(invalid)?;
+    if let Some(entity) = entities.get(entity_id) {
+        return Ok((entity_id, entity.as_object().ok_or_else(invalid)?));
     }
+    // A redirect may only supply the target identity in the wrapper key.
+    if entities.len() == 1
+        && let Some((id, entity)) = entities.iter().next()
+    {
+        return Ok((id, entity.as_object().ok_or_else(invalid)?));
+    }
+    Err(WikibaseError::InvalidEntity {
+        message: format!("entity {entity_id} not found"),
+    })
 }
 
 /// Top-level entity keys that are either modeled or pure fetch bookkeeping.
@@ -711,43 +710,57 @@ const MODELED_OR_BOOKKEEPING_KEYS: [&str; 12] = [
     "ns",
 ];
 
-fn parse_entity_object(requested_id: &str, entity: &Value) -> WikibaseEntity {
-    let id = entity
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or(requested_id)
-        .to_owned();
+fn parse_entity_object(
+    requested_id: &str,
+    entity: &serde_json::Map<String, Value>,
+) -> Result<WikibaseEntity, WikibaseError> {
+    let id = match entity.get("id") {
+        None => requested_id,
+        Some(Value::String(id)) if !id.trim().is_empty() => id,
+        Some(_) => {
+            return Err(WikibaseError::InvalidEntity {
+                message: "invalid entity id".to_string(),
+            });
+        }
+    };
     let last_revid = entity.get("lastrevid").and_then(Value::as_u64);
 
     let mut statements = BTreeMap::new();
-    // Items/properties carry `claims`; some Wikibase serializations use
-    // `statements` — accept either.
+    // Some Wikibase serializations use statements. An empty PHP map can
+    // arrive as [], but nonempty claim maps must be keyed by property.
     let claims = entity.get("claims").or_else(|| entity.get("statements"));
-    if let Some(claims) = claims.and_then(Value::as_object) {
+    if let Some(claims) = claims.filter(|v| !v.as_array().is_some_and(Vec::is_empty)) {
+        let claims = claims
+            .as_object()
+            .ok_or_else(|| WikibaseError::InvalidEntity {
+                message: "invalid entity claims map".to_string(),
+            })?;
         for (property, list) in claims {
-            let parsed: Vec<WikibaseStatement> = list
-                .as_array()
-                .map(|list| {
-                    list.iter()
-                        .map(|statement| parse_statement_object(property, statement))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let invalid = || WikibaseError::InvalidEntity {
+                message: format!("invalid statements for property {property}"),
+            };
+            let mut parsed = Vec::new();
+            for statement in list.as_array().ok_or_else(invalid)? {
+                if !statement.is_object()
+                    || statement.get("mainsnak").is_some_and(|v| !v.is_object())
+                {
+                    return Err(invalid());
+                }
+                parsed.push(parse_statement_object(property, statement));
+            }
             statements.insert(property.clone(), parsed);
         }
     }
 
     let mut extra = BTreeMap::new();
-    if let Some(object) = entity.as_object() {
-        for (key, value) in object {
-            if !MODELED_OR_BOOKKEEPING_KEYS.contains(&key.as_str()) && key != "title" {
-                extra.insert(key.clone(), value.clone());
-            }
+    for (key, value) in entity {
+        if !MODELED_OR_BOOKKEEPING_KEYS.contains(&key.as_str()) && key != "title" {
+            extra.insert(key.clone(), value.clone());
         }
     }
 
-    WikibaseEntity {
-        id,
+    Ok(WikibaseEntity {
+        id: id.to_owned(),
         last_revid,
         labels: parse_term_map(entity.get("labels")),
         descriptions: parse_term_map(entity.get("descriptions")),
@@ -755,7 +768,7 @@ fn parse_entity_object(requested_id: &str, entity: &Value) -> WikibaseEntity {
         statements,
         sitelinks: parse_sitelinks(entity.get("sitelinks")),
         extra,
-    }
+    })
 }
 
 fn parse_term_map(terms: Option<&Value>) -> BTreeMap<String, String> {
@@ -2085,6 +2098,29 @@ mod tests {
         assert!(parse_entity("Q42", br#"{"entities":{}}"#).is_err());
         assert!(parse_entity("Q42", b"[1,2]").is_err());
         assert!(parse_entity("Q42", b"not json").is_err());
+    }
+
+    #[test]
+    fn sparse_redirects_retain_the_resolved_identity() {
+        let body = br#"{"entities":{"Q100":{"statements":[]}}}"#;
+        let entity = parse_entity("Q42", body).expect("sparse redirect");
+        assert_eq!(entity.id, "Q100");
+        assert!(entity.statements.is_empty());
+    }
+
+    #[test]
+    fn rejects_malformed_entity_and_claim_shapes() {
+        for body in [
+            r#"{"entities":[]}"#,
+            r#"{"entities":{"Q42":null}}"#,
+            r#"{"entities":{"Q100":false}}"#,
+            r#"{"id":42}"#,
+            r#"{"claims":{"P1":null}}"#,
+            r#"{"claims":{"P1":[null]}}"#,
+            r#"{"statements":{"P1":[{"mainsnak":null}]}}"#,
+        ] {
+            assert!(parse_entity("Q42", body.as_bytes()).is_err(), "{body}");
+        }
     }
 
     #[test]

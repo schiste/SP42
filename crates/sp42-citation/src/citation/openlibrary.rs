@@ -143,8 +143,19 @@ pub fn parse_catalog_lookup(
     identifier: &BookIdentifier,
     body: &[u8],
 ) -> Option<OpenLibraryEdition> {
-    let parsed: Value = serde_json::from_slice(body).ok()?;
-    let record = parsed.get(bibkey(identifier))?.as_object()?;
+    decode_catalog_lookup(identifier, body).ok().flatten()
+}
+
+// A valid map without our bibkey is a clean miss. A malformed response
+// cannot establish whether the book exists.
+fn decode_catalog_lookup(
+    identifier: &BookIdentifier,
+    body: &[u8],
+) -> Result<Option<OpenLibraryEdition>, serde_json::Error> {
+    let records: BTreeMap<String, BTreeMap<String, Value>> = serde_json::from_slice(body)?;
+    let Some(record) = records.get(&bibkey(identifier)) else {
+        return Ok(None);
+    };
 
     let string_of = |key: &str| {
         record
@@ -187,7 +198,7 @@ pub fn parse_catalog_lookup(
             .map(ToString::to_string)
     });
 
-    Some(OpenLibraryEdition {
+    Ok(Some(OpenLibraryEdition {
         key: string_of("key"),
         record_url: string_of("url"),
         title: string_of("title"),
@@ -199,7 +210,7 @@ pub fn parse_catalog_lookup(
         isbn_13: identifier_list("isbn_13"),
         subjects: names_of(record.get("subjects")),
         cover_url,
-    })
+    }))
 }
 
 /// Build the (read-only GET) Read API scan-availability request.
@@ -428,21 +439,20 @@ where
             failure.get_or_insert_with(|| format!("catalog lookup returned {}", response.status));
             continue;
         }
-        // An unparseable 2xx body is a failure, not a miss: "NotFound" is
-        // reserved for a clean catalog answer with no record under our bibkey.
-        if serde_json::from_slice::<Value>(&response.body).is_err() {
-            failure.get_or_insert_with(|| "catalog lookup body was not JSON".to_string());
-            continue;
+        match decode_catalog_lookup(identifier, &response.body) {
+            Err(_) => {
+                failure.get_or_insert_with(|| "invalid catalog lookup response".to_string());
+            }
+            Ok(None) => {} // A clean miss. Try the next identifier.
+            Ok(Some(edition)) => {
+                let scan = fetch_scan_availability(client, identifier).await;
+                return BookResolutionOutcome::Resolved {
+                    identifier: identifier.clone(),
+                    edition: Box::new(edition),
+                    scan,
+                };
+            }
         }
-        if let Some(edition) = parse_catalog_lookup(identifier, &response.body) {
-            let scan = fetch_scan_availability(client, identifier).await;
-            return BookResolutionOutcome::Resolved {
-                identifier: identifier.clone(),
-                edition: Box::new(edition),
-                scan,
-            };
-        }
-        // A clean miss under this identifier — try the next one.
     }
     match failure {
         Some(message) => BookResolutionOutcome::LookupFailed { message },
@@ -844,6 +854,24 @@ mod tests {
         let client = StubHttpClient::new(vec![Ok(ok("{}"))]);
         let outcome = block_on(resolve_book_source(&client, &book(vec![isbn()])));
         assert_eq!(outcome, BookResolutionOutcome::NotFound);
+    }
+
+    #[test]
+    fn malformed_catalog_responses_are_not_clean_misses() {
+        for body in [
+            "not JSON",
+            "null",
+            "[]",
+            r#"{"ISBN:9780140328721":null}"#,
+            r#"{"ISBN:9780140328721":[]}"#,
+        ] {
+            let client = StubHttpClient::new(vec![Ok(ok(body))]);
+            let outcome = block_on(resolve_book_source(&client, &book(vec![isbn()])));
+            assert!(
+                matches!(outcome, BookResolutionOutcome::LookupFailed { .. }),
+                "{body}"
+            );
+        }
     }
 
     #[test]

@@ -11,7 +11,7 @@ use sp42_patrol::LiveOperatorView;
 
 use crate::components::diff_viewer::{EditAction, TagAction};
 use crate::pages::InvalidStateTransitionError;
-use crate::pages::concurrency::{MutationSlot, ReadSlot};
+use crate::pages::concurrency::{MutationSlot, PendingReads, ReadSlot, join_read};
 use crate::platform::auth::execute_dev_auth_action;
 use crate::platform::console;
 use crate::platform::live::{fetch_content_diff, fetch_media_diff};
@@ -60,11 +60,14 @@ impl From<&QueuedEdit> for RevisionPair {
     }
 }
 
+type DiffResult = Result<Option<ContentDiffReport>, String>;
+
 #[derive(Clone, Copy)]
 pub(super) struct RevisionArtifactController {
     pub(super) load_reads: ReadSlot,
     prefetch_reads: ReadSlot,
     content_reads: ReadSlot,
+    pending_diffs: PendingReads<RevisionPair, DiffResult>,
     media_reads: ReadSlot,
     pub(super) content: RwSignal<Artifact<ContentDiffReport>>,
     pub(super) media: RwSignal<Artifact<MediaDiffReport>>,
@@ -94,6 +97,7 @@ pub(super) fn create_revision_artifact_controller() -> RevisionArtifactControlle
         load_reads: ReadSlot::new(),
         prefetch_reads: ReadSlot::new(),
         content_reads: ReadSlot::new(),
+        pending_diffs: StoredValue::new_local(Vec::new()),
         media_reads: ReadSlot::new(),
         content: RwSignal::new(Artifact::Empty),
         media: RwSignal::new(Artifact::Empty),
@@ -127,39 +131,94 @@ pub(in crate::pages::patrol) fn cache_initial_artifacts(
     }
 }
 
-pub(super) fn prefetch_queue_diffs(view: &LiveOperatorView, artifacts: RevisionArtifactController) {
+const PREFETCH_LIMIT: usize = 8;
+
+fn prefetch_candidates(
+    pairs: impl Iterator<Item = RevisionPair>,
+    selected: Option<&RevisionPair>,
+    cached: impl Fn(&RevisionPair) -> bool,
+) -> Vec<RevisionPair> {
+    let mut keys = Vec::new();
+    for key in pairs {
+        if key.old == 0 || Some(&key) == selected || cached(&key) || keys.contains(&key) {
+            continue;
+        }
+        keys.push(key);
+        if keys.len() == PREFETCH_LIMIT {
+            break;
+        }
+    }
+    keys
+}
+
+fn content_request(
+    artifacts: RevisionArtifactController,
+    key: RevisionPair,
+) -> Option<impl Future<Output = DiffResult>> {
+    join_read(artifacts.pending_diffs, key.clone(), async move {
+        fetch_content_diff(&key.wiki, key.rev, key.old).await
+    })
+}
+
+// Two workers draw from the same queue. Either can refill its slot first,
+// without allocating a scheduler for this small, fixed concurrency bound.
+async fn prefetch_batch<T>(queue: &[T], fetch: impl AsyncFn(&T)) {
+    let remaining = std::cell::Cell::new(queue);
+    let worker = || async {
+        // serial-io: Each worker picks one fresh key after the prior request completes.
+        while let Some((key, rest)) = remaining.get().split_first() {
+            remaining.set(rest);
+            fetch(key).await;
+        }
+    };
+    futures::join!(worker(), worker());
+}
+
+pub(super) fn prefetch_queue_diffs(
+    queue: &[QueuedEdit],
+    selected_rev: Option<u64>,
+    artifacts: RevisionArtifactController,
+) {
     let read = artifacts.prefetch_reads.begin();
-    let queue: Vec<_> = view.queue.iter().map(RevisionPair::from).collect();
+    let selected = queue
+        .iter()
+        .find(|edit| Some(edit.event.rev_id) == selected_rev)
+        .map(RevisionPair::from);
+    let keys = artifacts.diff_cache.with_untracked(|cache| {
+        prefetch_candidates(
+            queue.iter().map(RevisionPair::from),
+            selected.as_ref(),
+            |key| cache.contains_key(key),
+        )
+    });
     wasm_bindgen_futures::spawn_local(async move {
-        for key in queue {
-            if key.old == 0
-                || artifacts
-                    .diff_cache
-                    .try_with_untracked(|cache| cache.contains_key(&key))
-                    != Some(false)
+        // One cancellable batch. Registering per worker would overwrite the
+        // other worker's abort handle whenever a new request started.
+        read.run(prefetch_batch(&keys, async |key| {
+            if artifacts
+                .diff_cache
+                .with_untracked(|cache| cache.contains_key(key))
             {
-                continue;
+                return;
             }
-            let Some(result) = read
-                .run(fetch_content_diff(&key.wiki, key.rev, key.old))
-                .await
-            else {
+            let Some(request) = content_request(artifacts, key.clone()) else {
                 return;
             };
-            match result {
+            match request.await {
                 Ok(Some(report)) => {
                     artifacts.diff_cache.try_update(|cache| {
-                        cache.entry(key).or_insert(report);
+                        cache.entry(key.clone()).or_insert(report);
                     });
                 }
-                Ok(None) => continue,
+                Ok(None) => {}
                 Err(error) => console::debug(&format!(
                     "[SP42] Diff prefetch failed for rev {} (HTTP status {:?})",
                     key.rev,
                     crate::platform::http::diagnostic_status(&error)
                 )),
             }
-        }
+        }))
+        .await;
     });
 }
 
@@ -233,13 +292,13 @@ fn select_content(artifacts: RevisionArtifactController, key: &RevisionPair) {
         return;
     }
     let key = key.clone();
+    let Some(request) = content_request(artifacts, key.clone()) else {
+        return;
+    };
     let ticket = Arc::new(());
     artifacts.content.set(Artifact::Loading(ticket.clone()));
     wasm_bindgen_futures::spawn_local(async move {
-        let Some(result) = read
-            .run(fetch_content_diff(&key.wiki, key.rev, key.old))
-            .await
-        else {
+        let Some(result) = read.run(request).await else {
             return;
         };
         finish_selected(
@@ -392,6 +451,10 @@ fn invalidate_current_diff(
     // separate prefetch. Retire both producers before evicting their data.
     artifacts.load_reads.cancel();
     artifacts.prefetch_reads.cancel();
+    // A replacement may start before the aborted future is dropped.
+    artifacts
+        .pending_diffs
+        .update_value(|reads| reads.retain(|(pair, _)| pair.rev != rev_id));
     artifacts
         .diff_cache
         .try_update(|cache| cache.retain(|key, _| key.rev != rev_id));
@@ -427,6 +490,58 @@ mod tests {
     use wasm_bindgen_test::wasm_bindgen_test;
 
     #[wasm_bindgen_test]
+    fn prefetch_selects_distinct_complete_visible_pairs_within_budget() {
+        let key = |wiki: &str, rev, old| super::RevisionPair {
+            wiki: wiki.into(),
+            rev,
+            old,
+        };
+        let selected = key("enwiki", 12, 11);
+        let candidates = super::prefetch_candidates(
+            [
+                selected.clone(),
+                key("enwiki", 10, 0),
+                key("enwiki", 11, 10),
+                key("enwiki", 12, 9),
+                key("enwiki", 12, 9),
+                key("frwiki", 12, 11),
+            ]
+            .into_iter()
+            .chain((20..50).map(|rev| key("enwiki", rev, rev - 1))),
+            Some(&selected),
+            |pair| pair.rev == 11,
+        );
+        assert_eq!(candidates.len(), super::PREFETCH_LIMIT);
+        assert_eq!(candidates[0], key("enwiki", 12, 9));
+        assert_eq!(candidates[1], key("frwiki", 12, 11));
+        assert_eq!(candidates[2].rev, 20);
+    }
+
+    #[wasm_bindgen_test]
+    async fn two_prefetch_workers_refill_and_cancel_together() {
+        use std::{cell::RefCell, future::pending, rc::Rc};
+        let owner = Owner::new();
+        let slot = owner.with(super::ReadSlot::new);
+        let ticket = slot.begin();
+        let started = RefCell::new(Vec::new());
+        let alive = Rc::new(());
+        let batch = ticket.run(super::prefetch_batch(&[1, 2, 3, 4], async |key| {
+            let _guard = alive.clone();
+            started.borrow_mut().push(*key);
+            if *key != 2 {
+                pending::<()>().await;
+            }
+        }));
+        futures::pin_mut!(batch);
+        assert!(futures::poll!(&mut batch).is_pending());
+        assert_eq!(*started.borrow(), [1, 2, 3]);
+        assert_eq!(Rc::strong_count(&alive), 3);
+        slot.cancel();
+        assert_eq!(batch.await, None);
+        assert_eq!(Rc::strong_count(&alive), 1);
+    }
+
+    #[wasm_bindgen_test]
     fn invalidation_retires_both_paths_that_can_repopulate_a_diff() {
         let owner = Owner::new();
         owner.with(|| {
@@ -434,7 +549,17 @@ mod tests {
             let load = artifacts.load_reads.begin();
             let prefetch = artifacts.prefetch_reads.begin();
             let (selected, _) = signal(None);
+            let key = super::RevisionPair {
+                wiki: "enwiki".into(),
+                rev: 10,
+                old: 9,
+            };
+            let first = super::content_request(artifacts, key.clone()).unwrap();
+            let foreground = super::content_request(artifacts, key.clone()).unwrap();
+            assert_eq!(artifacts.pending_diffs.with_value(Vec::len), 1);
             invalidate_current_diff(selected, artifacts, 10);
+            assert_eq!(artifacts.pending_diffs.with_value(Vec::len), 0);
+            drop((first, foreground));
             assert!(!load.is_current());
             assert!(!prefetch.is_current());
             assert!(artifacts.prefetch_reads.begin().is_current());

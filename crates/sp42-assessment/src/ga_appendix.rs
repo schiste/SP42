@@ -2,6 +2,8 @@
 //! (PRD-0016). No I/O, no inference; deterministic given the report
 //! plus the shell-injected render timestamp.
 
+use sp42_citation::iso_date_from_epoch_ms;
+
 /// Escape one verbatim field for safe embedding in wikitext (PRD-0016 hard
 /// safety rule): entity-encode `&`, `<`, `>` inside the content — which makes
 /// an embedded `</nowiki>` terminator inert — then wrap in `<nowiki>` so
@@ -78,24 +80,6 @@ fn named_ref_label(ref_id: &str) -> Option<String> {
         "ref \"{}\"",
         escape_verbatim(&name.replace('_', " "))
     ))
-}
-
-/// `YYYY-MM-DD` (UTC) from epoch milliseconds. Civil-from-days per Howard
-/// Hinnant's algorithm — the workspace carries no date crate, and the footer
-/// needs only a date (cf. the private helpers in `sp42-live`).
-fn format_utc_date(epoch_ms: i64) -> String {
-    let days = epoch_ms.div_euclid(86_400_000);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { year + 1 } else { year };
-    format!("{year:04}-{month:02}-{day:02}")
 }
 
 /// Count-matched noun for the stats line ("1 dead link" / "2 dead links").
@@ -254,7 +238,7 @@ pub fn render_ga_appendix(
     output.push_str(" at rev ");
     output.push_str(&report.rev_id.to_string());
     output.push_str(" · rendered ");
-    output.push_str(&format_utc_date(rendered_at_ms));
+    output.push_str(&iso_date_from_epoch_ms(rendered_at_ms));
     output.push_str(" (render date, not verification date) · SP42 ");
     output.push_str(sp42_version);
     output.push_str(" · ");
@@ -557,6 +541,18 @@ fn render_disagreement_line(output: &mut String, finding: &sp42_citation::Citati
         output.push(')');
     }
 
+    finish_source_line(output, finding);
+}
+
+fn push_book_annotation(output: &mut String, finding: &sp42_citation::CitationFinding) {
+    if let Some(annotation) = book_scan_annotation(finding) {
+        output.push_str(" (");
+        output.push_str(&annotation);
+        output.push(')');
+    }
+}
+
+fn finish_source_line(output: &mut String, finding: &sp42_citation::CitationFinding) {
     output.push_str(" — [");
     output.push_str(&escape_wikitext_url(&finding.provenance.url));
     output.push(']');
@@ -568,11 +564,7 @@ fn render_disagreement_line(output: &mut String, finding: &sp42_citation::Citati
         output.push_str(&escape_wikitext_url(archive));
         output.push_str("])");
     }
-    if let Some(annotation) = book_scan_annotation(finding) {
-        output.push_str(" (");
-        output.push_str(&annotation);
-        output.push(')');
-    }
+    push_book_annotation(output, finding);
 
     output.push('\n');
 }
@@ -601,11 +593,7 @@ fn render_dead_link_line(output: &mut String, finding: &sp42_citation::CitationF
     output.push_str(": the source could not be fetched (link may be dead): [");
     output.push_str(&escape_wikitext_url(&finding.provenance.url));
     output.push(']');
-    if let Some(annotation) = book_scan_annotation(finding) {
-        output.push_str(" (");
-        output.push_str(&annotation);
-        output.push(')');
-    }
+    push_book_annotation(output, finding);
     output.push('\n');
 }
 
@@ -633,11 +621,7 @@ fn render_unreadable_line(output: &mut String, finding: &sp42_citation::Citation
         output.push_str(reason_text);
         output.push_str(" — the citation may be fine.");
     }
-    if let Some(annotation) = book_scan_annotation(finding) {
-        output.push_str(" (");
-        output.push_str(&annotation);
-        output.push(')');
-    }
+    push_book_annotation(output, finding);
     output.push('\n');
 }
 
@@ -652,24 +636,8 @@ fn render_unconfirmed_line(output: &mut String, finding: &sp42_citation::Citatio
 
     output.push_str(". Claim: ");
     output.push_str(&escape_verbatim(&truncate_claim(&finding.claim, 80)));
-    output.push_str(". — [");
-    output.push_str(&escape_wikitext_url(&finding.provenance.url));
-    output.push(']');
-
-    if let Some(archive) = &finding.archive_of {
-        output.push_str(" (");
-        output.push_str(crate::copy::ARCHIVE_HANDLE_PREFIX);
-        output.push_str(" [");
-        output.push_str(&escape_wikitext_url(archive));
-        output.push_str("])");
-    }
-    if let Some(annotation) = book_scan_annotation(finding) {
-        output.push_str(" (");
-        output.push_str(&annotation);
-        output.push(')');
-    }
-
-    output.push('\n');
+    output.push('.');
+    finish_source_line(output, finding);
 }
 
 fn render_supported_line(output: &mut String, finding: &sp42_citation::CitationFinding) {
@@ -680,11 +648,7 @@ fn render_supported_line(output: &mut String, finding: &sp42_citation::CitationF
     output.push_str(" — [");
     output.push_str(&escape_wikitext_url(&finding.provenance.url));
     output.push_str("] (quote located)");
-    if let Some(annotation) = book_scan_annotation(finding) {
-        output.push_str(" (");
-        output.push_str(&annotation);
-        output.push(')');
-    }
+    push_book_annotation(output, finding);
     output.push('\n');
 }
 
@@ -1070,7 +1034,7 @@ mod fixtures {
 #[cfg(test)]
 mod helper_tests {
     use super::{
-        escape_verbatim, escape_wikitext_url, format_utc_date, ref_label, render_ga_appendix,
+        escape_verbatim, escape_wikitext_url, iso_date_from_epoch_ms, ref_label, render_ga_appendix,
     };
 
     #[test]
@@ -1145,8 +1109,8 @@ mod helper_tests {
 
     #[test]
     fn utc_date_formats_from_epoch_ms() {
-        assert_eq!(format_utc_date(1_783_886_599_386), "2026-07-12");
-        assert_eq!(format_utc_date(0), "1970-01-01");
+        assert_eq!(iso_date_from_epoch_ms(1_783_886_599_386), "2026-07-12");
+        assert_eq!(iso_date_from_epoch_ms(0), "1970-01-01");
     }
 
     #[test]

@@ -294,22 +294,10 @@ pub struct BareUrlApplyResponse {
 
 /// Civil ISO `YYYY-MM-DD` (UTC) for an epoch timestamp in milliseconds.
 ///
-/// Days-from-epoch → civil conversion (Howard Hinnant's algorithm), pure so
-/// the shell can pass `clock.now_ms()` and the core stays clock-free
-/// (Constitution Art. 1.4).
+/// The shell supplies the timestamp so the core remains clock-free.
 #[must_use]
 pub fn iso_date_from_epoch_ms(epoch_ms: i64) -> String {
-    let days = epoch_ms.div_euclid(86_400_000);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02}")
+    sp42_types::Timestamp::from_epoch_ms(epoch_ms).civil_date()
 }
 
 #[cfg(test)]
@@ -557,6 +545,7 @@ mod tests {
 
     #[test]
     fn iso_date_from_epoch_ms_converts_civil_dates() {
+        assert_eq!(iso_date_from_epoch_ms(-1), "1969-12-31");
         assert_eq!(iso_date_from_epoch_ms(0), "1970-01-01");
         assert_eq!(iso_date_from_epoch_ms(951_782_400_000), "2000-02-29");
         assert_eq!(iso_date_from_epoch_ms(1_780_963_200_000), "2026-06-09");

@@ -217,6 +217,21 @@ mod tests {
     }
 
     #[test]
+    fn civil_date_handles_century_boundaries_at_utc_midnight() {
+        for (midnight, february, march) in [
+            (-2_203_891_200_000, "1900-02-28", "1900-03-01"),
+            (951_868_800_000, "2000-02-29", "2000-03-01"),
+            (4_107_542_400_000, "2100-02-28", "2100-03-01"),
+        ] {
+            assert_eq!(
+                Timestamp::from_epoch_ms(midnight - 1).civil_date(),
+                february
+            );
+            assert_eq!(Timestamp::from_epoch_ms(midnight).civil_date(), march);
+        }
+    }
+
+    #[test]
     fn civil_date_handles_instants_before_the_epoch() {
         // Truncating division would report 1969-12-31 as 1970-01-01.
         assert_eq!(Timestamp::from_epoch_ms(-1).civil_date(), "1969-12-31");

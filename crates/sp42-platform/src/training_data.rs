@@ -1,5 +1,7 @@
 //! Structured action logging and export types live here.
 
+use std::fmt::Write;
+
 use serde::{Deserialize, Serialize};
 
 use crate::errors::TrainingDataError;
@@ -32,12 +34,14 @@ pub fn encode_json_line(label: &TrainingLabel) -> Result<String, TrainingDataErr
 ///
 /// Returns [`TrainingDataError`] when any label cannot be serialized.
 pub fn encode_json_lines(labels: &[TrainingLabel]) -> Result<String, TrainingDataError> {
-    let mut output = String::new();
+    let mut output = Vec::new();
     for label in labels {
-        output.push_str(&encode_json_line(label)?);
+        serde_json::to_writer(&mut output, label)?;
+        output.push(b'\n');
     }
-
-    Ok(output)
+    String::from_utf8(output).map_err(|error| {
+        serde_json::Error::io(std::io::Error::new(std::io::ErrorKind::InvalidData, error)).into()
+    })
 }
 
 /// Encode training labels as a JSON array.
@@ -52,30 +56,32 @@ pub fn encode_json(labels: &[TrainingLabel]) -> Result<String, TrainingDataError
 /// Encode training labels as CSV with a stable header row.
 #[must_use]
 pub fn encode_csv(labels: &[TrainingLabel]) -> String {
-    let mut rows = Vec::with_capacity(labels.len() + 1);
-    rows.push("wiki_id,rev_id,actor,action,captured_at_ms,note".to_string());
-
+    let mut output = String::from("wiki_id,rev_id,actor,action,captured_at_ms,note");
     for label in labels {
-        rows.push(format!(
-            "{},{},{},{},{},{}",
-            encode_csv_field(&label.wiki_id),
-            label.rev_id,
-            encode_csv_field(&label.actor),
-            encode_csv_field(&format!("{:?}", label.action)),
-            label.captured_at_ms,
-            encode_csv_field(label.note.as_deref().unwrap_or(""))
-        ));
+        output.push('\n');
+        write_csv_field(&mut output, &label.wiki_id);
+        let _ = write!(output, ",{},", label.rev_id);
+        write_csv_field(&mut output, &label.actor);
+        // Action is a unit variant, so its debug spelling is a bare identifier.
+        let _ = write!(output, ",{:?},{},", label.action, label.captured_at_ms);
+        write_csv_field(&mut output, label.note.as_deref().unwrap_or_default());
     }
-
-    rows.join("\n")
+    output
 }
 
-fn encode_csv_field(value: &str) -> String {
-    if value.contains([',', '"', '\n']) {
-        format!("\"{}\"", value.replace('"', "\"\""))
-    } else {
-        value.to_string()
+fn write_csv_field(output: &mut String, value: &str) {
+    if !value.contains([',', '"', '\n']) {
+        output.push_str(value);
+        return;
     }
+    output.push('"');
+    for piece in value.split_inclusive('"') {
+        output.push_str(piece);
+        if piece.ends_with('"') {
+            output.push('"');
+        }
+    }
+    output.push('"');
 }
 
 #[cfg(test)]
@@ -102,6 +108,28 @@ mod tests {
                 note: Some("warning, level 2".to_string()),
             },
         ]
+    }
+
+    #[test]
+    fn bulk_exports_keep_escaping_and_line_terminators() {
+        let mut labels = sample_labels();
+        labels[0].actor = "Éditeur,\"A\"".into();
+        labels[0].note = Some("one\n\"two\"".into());
+        labels[1].note = None;
+        let expected: String = labels
+            .iter()
+            .map(|label| encode_json_line(label).unwrap())
+            .collect();
+        assert_eq!(encode_json_lines(&labels).unwrap(), expected);
+        assert_eq!(encode_json_lines(&[]).unwrap(), "");
+        assert_eq!(
+            encode_csv(&labels),
+            concat!(
+                "wiki_id,rev_id,actor,action,captured_at_ms,note\n",
+                "frwiki,123456,\"Éditeur,\"\"A\"\"\",Rollback,1710000000000,\"one\n\"\"two\"\"\"\n",
+                "frwiki,123457,Admin,Warn,1710000000100,"
+            )
+        );
     }
 
     #[test]

@@ -353,46 +353,53 @@ pub fn render_wiki_storage_document_page(
     human_summary: &[String],
     data: &Value,
 ) -> Result<String, WikiStorageError> {
-    let envelope = WikiStoragePayloadEnvelope {
-        project: PROJECT_NAME.to_string(),
+    // Keep the public envelope owned on input, but serialize borrowed data
+    // directly into the page. Some datasets are much larger than the summary.
+    #[derive(Serialize)]
+    struct Payload<'a> {
+        project: &'a str,
+        version: u32,
+        title: &'a str,
+        kind: &'a str,
+        site_wiki_id: &'a str,
+        realm: &'a WikiStorageRealm,
+        data: &'a Value,
+    }
+    let envelope = Payload {
+        project: PROJECT_NAME,
         version: 1,
-        title: document.title.clone(),
-        kind: document_kind_label(&document.kind).to_string(),
-        site_wiki_id: document.site_wiki_id.clone(),
-        realm: document.realm.clone(),
-        data: data.clone(),
+        title: &document.title,
+        kind: document_kind_label(&document.kind),
+        site_wiki_id: &document.site_wiki_id,
+        realm: &document.realm,
+        data,
     };
-    let payload =
-        serde_json::to_string_pretty(&envelope).map_err(|error| WikiStorageError::Serialize {
-            message: error.to_string(),
-        })?;
-
-    let mut lines = vec![
-        format!(
-            "= {} =",
-            document.title.rsplit('/').next().unwrap_or(PROJECT_NAME)
-        ),
-        String::new(),
-        document.description.clone(),
-    ];
-
+    let mut page = format!(
+        "= {} =\n\n{}",
+        document.title.rsplit('/').next().unwrap_or(PROJECT_NAME),
+        document.description
+    );
     if !human_summary.is_empty() {
-        lines.push(String::new());
-        lines.push("== Summary ==".to_string());
+        page.push_str("\n\n== Summary ==");
         for line in human_summary {
-            lines.push(format!("* {line}"));
+            page.push_str("\n* ");
+            page.push_str(line);
         }
     }
-
-    lines.push(String::new());
-    lines.push("== Machine payload ==".to_string());
-    lines.push(PAYLOAD_BEGIN_MARKER.to_string());
-    lines.push("<syntaxhighlight lang=\"json\">".to_string());
-    lines.push(payload);
-    lines.push("</syntaxhighlight>".to_string());
-    lines.push(PAYLOAD_END_MARKER.to_string());
-
-    Ok(lines.join("\n"))
+    page.push_str("\n\n== Machine payload ==\n");
+    page.push_str(PAYLOAD_BEGIN_MARKER);
+    page.push_str("\n<syntaxhighlight lang=\"json\">\n");
+    let mut bytes = page.into_bytes();
+    serde_json::to_writer_pretty(&mut bytes, &envelope).map_err(|error| {
+        WikiStorageError::Serialize {
+            message: error.to_string(),
+        }
+    })?;
+    bytes.extend_from_slice(b"\n</syntaxhighlight>\n");
+    bytes.extend_from_slice(PAYLOAD_END_MARKER.as_bytes());
+    String::from_utf8(bytes).map_err(|error| WikiStorageError::Serialize {
+        message: error.to_string(),
+    })
 }
 
 /// Build a `MediaWiki` query request for reading a stored SP42 document.
@@ -969,6 +976,38 @@ mod tests {
         assert!(page.contains(PAYLOAD_END_MARKER));
         assert!(page.contains("\"kind\": \"shared-team\""));
         assert!(page.contains("\"members\": ["));
+    }
+
+    #[test]
+    fn document_matches_pretty_owned_envelope_byte_for_byte() {
+        let plan = build_wiki_storage_plan(&WikiStorageConfig::default(), &sample_input());
+        let document = &plan.personal_root;
+        let envelope = super::WikiStoragePayloadEnvelope {
+            project: super::PROJECT_NAME.into(),
+            version: 1,
+            title: document.title.clone(),
+            kind: super::document_kind_label(&document.kind).into(),
+            site_wiki_id: document.site_wiki_id.clone(),
+            realm: document.realm.clone(),
+            data: json!({"nested": ["é\n\"line\"", {"key": "x".repeat(200_000)}]}),
+        };
+        let page = render_wiki_storage_document_page(
+            document,
+            &["first".into(), "second".into()],
+            &envelope.data,
+        )
+        .unwrap();
+        assert_eq!(
+            page,
+            format!(
+                "= {} =\n\n{}\n\n== Summary ==\n* first\n* second\n\n== Machine payload ==\n{}\n<syntaxhighlight lang=\"json\">\n{}\n</syntaxhighlight>\n{}",
+                document.title.rsplit('/').next().unwrap(),
+                document.description,
+                PAYLOAD_BEGIN_MARKER,
+                serde_json::to_string_pretty(&envelope).unwrap(),
+                PAYLOAD_END_MARKER
+            )
+        );
     }
 
     #[test]

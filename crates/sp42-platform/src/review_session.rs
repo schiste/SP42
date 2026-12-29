@@ -13,6 +13,8 @@
 //! waiting, notification — live in `sp42-server`; the agent loop lives in
 //! `sp42-cli`.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::wikitext_editor::{BlockKind, ParsoidBlock};
@@ -462,13 +464,20 @@ pub fn annotate_outline(
     mut outline: Vec<ReviewBlockOutline>,
     findings: &[ReviewFindingMarker],
 ) -> (Vec<ReviewBlockOutline>, Vec<ReviewFindingMarker>) {
+    // Keep input order and the first block for a repeated reference. Borrow
+    // the IDs while filling a separate list of mutable destinations.
+    let mut by_ref = HashMap::new();
+    let mut targets = Vec::with_capacity(outline.len());
+    for (index, block) in outline.iter_mut().enumerate() {
+        for id in &block.ref_ids {
+            by_ref.entry(id.as_str()).or_insert(index);
+        }
+        targets.push(&mut block.findings);
+    }
     let mut unanchored = Vec::new();
     for marker in findings {
-        match outline
-            .iter_mut()
-            .find(|block| block.ref_ids.iter().any(|ref_id| ref_id == &marker.ref_id))
-        {
-            Some(block) => block.findings.push(marker.clone()),
+        match by_ref.get(marker.ref_id.as_str()) {
+            Some(&index) => targets[index].push(marker.clone()),
             None => unanchored.push(marker.clone()),
         }
     }
@@ -493,10 +502,10 @@ const fn block_kind_label(kind: BlockKind) -> &'static str {
 
 /// Truncate on a character boundary, appending an ellipsis when shortened.
 fn truncate_chars(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
+    let Some((end, _)) = text.char_indices().nth(limit) else {
         return text.to_string();
-    }
-    let mut shortened: String = text.chars().take(limit).collect();
+    };
+    let mut shortened = text[..end].to_string();
     shortened.push('…');
     shortened
 }
@@ -1067,6 +1076,19 @@ mod tests {
         assert_eq!(annotated[1].findings[0].verdict, "unsupported");
         assert_eq!(unanchored.len(), 1, "unmatched markers surface, never drop");
         assert_eq!(unanchored[0].ref_id, "cite_ref-ghost_9-0");
+    }
+
+    #[test]
+    fn large_outline_attaches_repeated_ids_to_the_first_input_block_in_order() {
+        let mut outline = vec![outline_block(8, vec!["shared", "shared"])];
+        outline.extend((0..4000).map(|i| outline_block(i, vec!["other", "shared"])));
+        let findings: Vec<_> = (0..4000)
+            .map(|i| marker("shared", &i.to_string()))
+            .collect();
+        let (annotated, unanchored) = annotate_outline(outline, &findings);
+        assert!(unanchored.is_empty());
+        assert_eq!(annotated[0].findings, findings);
+        assert!(annotated[1..].iter().all(|block| block.findings.is_empty()));
     }
 
     #[test]

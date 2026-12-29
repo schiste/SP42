@@ -5,6 +5,7 @@ use leptos::prelude::*;
 use sp42_core::{EditorIdentity, QueuedEdit, SessionActionExecutionRequest, SessionActionKind};
 use sp42_patrol::LiveOperatorView;
 
+use super::load_controller::LoadMode;
 use crate::platform::auth::execute_dev_auth_action;
 use crate::platform::console;
 
@@ -27,8 +28,7 @@ pub(super) struct PatrolActionControllerInput {
     pub(super) set_all_edits: WriteSignal<Vec<QueuedEdit>>,
     pub(super) selected_index: Memo<usize>,
     pub(super) set_selected_rev_id: WriteSignal<Option<u64>>,
-    pub(super) set_selection_only_refetch: WriteSignal<bool>,
-    pub(super) reload_after_action: Action<(), ()>,
+    pub(super) reload_after_action: Action<LoadMode, ()>,
 }
 
 pub(super) fn create_patrol_action_controller(
@@ -48,7 +48,6 @@ pub(super) fn create_patrol_action_controller(
         input.all_edits,
         input.set_all_edits,
         input.set_selected_rev_id,
-        input.set_selection_only_refetch,
         input.reload_after_action,
         action_trigger,
         set_action_trigger,
@@ -82,8 +81,7 @@ fn install_action_effect(
     all_edits: ReadSignal<Vec<QueuedEdit>>,
     set_all_edits: WriteSignal<Vec<QueuedEdit>>,
     set_selected_rev_id: WriteSignal<Option<u64>>,
-    set_selection_only_refetch: WriteSignal<bool>,
-    reload_after_action: Action<(), ()>,
+    reload_after_action: Action<LoadMode, ()>,
     action_trigger: ReadSignal<Option<SessionActionKind>>,
     set_action_trigger: WriteSignal<Option<SessionActionKind>>,
     set_action_status: WriteSignal<String>,
@@ -118,8 +116,7 @@ fn install_action_effect(
                         set_selected_rev_id,
                     );
                     set_review_note.set(String::new());
-                    set_selection_only_refetch.set(true);
-                    reload_after_action.dispatch_local(());
+                    reload_after_action.dispatch_local(LoadMode::Refresh);
                 }
                 Ok(response) => {
                     set_action_status.set(format!(

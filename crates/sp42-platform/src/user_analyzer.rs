@@ -1,6 +1,6 @@
 //! User metadata parsing and local warning heuristics.
 
-use std::collections::{BTreeMap, VecDeque};
+use sp42_types::cache::BoundedCache;
 
 use crate::types::{UserRiskProfile, WarningLevel};
 
@@ -58,41 +58,86 @@ pub fn build_user_risk_profile(talk_page_wikitext: &str) -> UserRiskProfile {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+enum ProfileKey {
+    Local(String),
+    Revision {
+        wiki: String,
+        username: String,
+        rev: u64,
+    },
+}
+
+/// A caller-owned warning history cache. Use one instance per signed-in
+/// identity. The legacy get/insert methods additionally require one wiki
+/// per instance. Use `profile_for_revision` for data from multiple wikis.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserRiskCache {
-    capacity: usize,
-    order: VecDeque<String>,
-    entries: BTreeMap<String, UserRiskProfile>,
+    entries: BoundedCache<ProfileKey, UserRiskProfile>,
 }
 
 impl UserRiskCache {
     #[must_use]
     pub fn new(capacity: usize) -> Self {
+        // Immutable revisions provide freshness without a wall clock. Leave
+        // room for the wiki and actor strings in addition to the fixed value.
         Self {
-            capacity,
-            order: VecDeque::new(),
-            entries: BTreeMap::new(),
+            entries: BoundedCache::new(capacity, capacity.saturating_mul(1024), i64::MAX),
         }
     }
 
     pub fn get(&mut self, username: &str) -> Option<UserRiskProfile> {
-        let profile = self.entries.get(username).cloned()?;
-        self.touch(username);
-        Some(profile)
+        self.entries
+            .get(&ProfileKey::Local(username.to_owned()), 0)
+            .cloned()
     }
 
     pub fn insert(&mut self, username: String, profile: UserRiskProfile) {
-        if self.capacity == 0 {
-            return;
-        }
+        let weight = username.capacity();
+        self.entries
+            .insert(ProfileKey::Local(username), profile, weight, 0);
+    }
 
-        self.touch(&username);
-        self.entries.insert(username, profile);
-
-        while self.entries.len() > self.capacity {
-            if let Some(evicted_username) = self.order.pop_front() {
-                self.entries.remove(&evicted_username);
-            }
+    /// Build a warning profile using the exact talk page revision. A zero
+    /// revision means latest and can change between calls, so never cache it.
+    pub fn profile_for_revision(
+        &mut self,
+        wiki_id: &str,
+        username: &str,
+        rev: u64,
+        talk_page_wikitext: &str,
+    ) -> UserRiskProfile {
+        if rev == 0 || wiki_id.is_empty() || username.is_empty() {
+            return build_user_risk_profile(talk_page_wikitext);
         }
+        let key = ProfileKey::Revision {
+            wiki: wiki_id.to_owned(),
+            username: username.to_owned(),
+            rev,
+        };
+        if let Some(profile) = self.entries.get(&key, 0) {
+            return profile.clone();
+        }
+        let profile = build_user_risk_profile(talk_page_wikitext);
+        self.entries.insert(
+            key,
+            profile.clone(),
+            wiki_id.len().saturating_add(username.len()),
+            0,
+        );
+        profile
+    }
+
+    /// Invalidate a user's cached warning history after a talk page write.
+    pub fn invalidate(&mut self, wiki_id: &str, user: &str) {
+        self.entries.retain(|key, _| match key {
+            ProfileKey::Local(username) => username != user,
+            ProfileKey::Revision { wiki, username, .. } => wiki != wiki_id || username != user,
+        });
+    }
+
+    /// Release all profiles when the identity owning this cache changes.
+    pub fn clear(&mut self) {
+        self.entries.clear();
     }
 
     #[must_use]
@@ -103,11 +148,6 @@ impl UserRiskCache {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
-    }
-
-    fn touch(&mut self, username: &str) {
-        self.order.retain(|candidate| candidate != username);
-        self.order.push_back(username.to_string());
     }
 }
 
@@ -183,6 +223,42 @@ mod tests {
 
         assert_eq!(profile.warning_level, WarningLevel::Level4);
         assert!(profile.has_recent_vandalism_templates);
+    }
+
+    #[test]
+    fn risk_cache_separates_wikis_revisions_and_the_legacy_namespace() {
+        let mut cache = UserRiskCache::new(8);
+        let warning = "{{uw-vandalism4}}";
+        let profile = cache.profile_for_revision("enwiki", "Example", 1, warning);
+        assert!(cache.get("Example").is_none());
+        assert_ne!(
+            profile,
+            cache.profile_for_revision("frwiki", "Example", 1, "")
+        );
+        assert_ne!(
+            profile,
+            cache.profile_for_revision("enwiki", "Example", 2, "")
+        );
+        assert_eq!(
+            profile,
+            cache.profile_for_revision("enwiki", "Example", 1, "")
+        );
+        cache.invalidate("enwiki", "Example");
+        assert_eq!(cache.len(), 1);
+        assert_ne!(
+            profile,
+            cache.profile_for_revision("enwiki", "Example", 1, "")
+        );
+        cache.clear();
+        assert_eq!(
+            profile,
+            cache.profile_for_revision("enwiki", "Example", 0, warning)
+        );
+        assert_ne!(
+            profile,
+            cache.profile_for_revision("enwiki", "Example", 0, "")
+        );
+        assert!(cache.is_empty());
     }
 
     #[test]

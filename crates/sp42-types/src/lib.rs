@@ -2,6 +2,7 @@
 
 //! Shared SP42 contracts for transport, storage, and platform dependencies.
 
+pub mod cache;
 pub mod errors;
 pub mod intake;
 pub mod model;

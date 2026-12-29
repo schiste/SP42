@@ -65,7 +65,7 @@
 
       window.addEventListener("TrunkApplicationStarted", () => {
         document.getElementById("sp42-loading-shell")?.remove();
-      });
+      }, { once: true });
     </script>
   </head>
   <body>

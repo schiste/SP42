@@ -111,6 +111,8 @@ jobs:
           python3 scripts/check-lifecycle.py --self-test
           python3 scripts/check-lifecycle.py
       - name: Check failure handling and service worker rejection paths
+        env:
+          NODE_OPTIONS: --require=${{ github.workspace }}/scripts/check-listener-warnings.cjs
         run: |
           python3 scripts/check-errors.py --self-test
           python3 scripts/check-errors.py
@@ -128,6 +130,13 @@ jobs:
           python3 scripts/check-concurrency.py
           rustc --edition 2024 --test crates/sp42-desktop/src-tauri/src/desktop/readiness.rs -o "$RUNNER_TEMP/ready"
           "$RUNNER_TEMP/ready"
+      - name: Check resource ownership and sidecar termination
+        run: |
+          python3 scripts/check-resources.py --self-test
+          python3 scripts/check-resources.py
+          node scripts/check-listener-warnings.cjs
+          rustc --edition 2024 --test crates/sp42-desktop/src-tauri/src/desktop/sidecar.rs -o "$RUNNER_TEMP/sidecar"
+          "$RUNNER_TEMP/sidecar"
       - name: Cache cargo + target
         uses: Swatinem/rust-cache@v2
       - name: Install gate tools
@@ -146,6 +155,8 @@ jobs:
         # type-checked only, and were declared with `#[test]`, which no wasm
         # runner collects — so 88 tests counted as covered while never running
         # (ADR-0034). They are now `#[wasm_bindgen_test]` and execute here.
+        env:
+          NODE_OPTIONS: --require=${{ github.workspace }}/scripts/check-listener-warnings.cjs
         run: ./scripts/check-wasm-tests.sh
       - name: Tests
         run: cargo ci-test

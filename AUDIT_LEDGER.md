@@ -27,7 +27,7 @@ Green topics go directly to a worker. For Yellow topics, scope each turn to one 
 
 ## Wave 4 · Latency, CPU and memory
 
-- [ ] #2 Memory leaks and resource cleanup — Yellow · A recorded
+- [ ] #2 Memory leaks and resource cleanup — Yellow · A–D verified locally, merge pending
 - [ ] #3 Data fetching, I/O cascades and sequential async work — Yellow
 - [ ] #6 Over-fetching and payload bloat — Green
 - [ ] #10 CPU hotspots and render thrashing — Yellow
@@ -524,3 +524,14 @@ Reviewed the CLI heartbeat and intentional repeating long poll, fetch timeouts, 
 ### #2 B · Resource check
 
 The first production and fixture scan reported 23 sites in 0.38 s. Injected missing observer, Blob, callback and listener teardown, raw pipe use and ungraceful server startup all failed. The static check detects obvious missing cleanup in each adapter. Runtime tests must verify exact handle identity and ordering.
+
+### #2 C · Ownership and shutdown
+
+- The server handles SIGINT and SIGTERM before advertising readiness. A shared 30-second budget covers HTTP, supervisor tasks and upgraded sockets. The final runtime shutdown allows one more second. A 55-second review poll now wakes on shutdown and rechecks feedback. WebSockets use 30-second protocol pings, a 90-second inbound deadline and a five-second send bound. Dropping the receiver releases the room on cancellation.
+- The desktop releases a confirmed dead child only when its generation matches. Cancelled exit requests leave the child running. Auth fixture directories and mock listeners have scoped owners. Tokio's signal feature brings in signal-hook-registry 1.4.8. The tests reuse tempfile from the existing lock.
+- The shell keeps one mount. Its callbacks and reads stop on final page hide. Back/forward-cache suspension preserves the view. EventSource and WebSocket clones share ownership. Reconnect and final disposal clear handlers before close. Each queue is limited to 1,024 entries with an explicit overflow signal. Abandoned GETs stop even while reading a body. Submitted writes stay independent.
+- Two further checks caught the permanent loading-shell listener at `index.html:66` and the long poll at `sp42-server/src/review_routes.rs:388`. Startup now listens once. The service worker retains its own lifetime listeners. The resource gate reports zero. The Node warning self-test reproduces an excessive listener count and verifies a failing process.
+
+### #2 D · Verification
+
+1,357 host tests passed, one live test ignored. All 140 Wasm tests passed with the Node warning hook, together with the service worker suite and seven standalone desktop checks. SIGINT and SIGTERM each closed an upgraded socket and completed an accepted POST before exit. A mock listener released its port in the original runtime. Five Chromium mount cycles with ten entry calls each showed exactly one listener per watched event, zero after disposal and no teardown on simulated back/forward suspension. Session races, retry and workspace smoke tests passed. Release 1,769,271 raw and 712,182 gzip bytes. Host Clippy, dependency, configuration and security checks passed. The extra cross-target Wasm Clippy pass reported pre-existing pedantic and documentation findings outside the cleanup changes. Diff review checked close ordering, stale monitor generations, pending writes, explicit timeout errors and unchanged HTTP responses.

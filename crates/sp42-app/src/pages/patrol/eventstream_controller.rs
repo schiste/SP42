@@ -146,7 +146,7 @@ fn apply_wikitext_quick_signals(
             note: Some("temporary account".to_string()),
         });
     }
-    if event.byte_delta().abs() > 500 {
+    if event.byte_delta().unsigned_abs() > 500 {
         *score += 15;
         contributions.push(SignalContribution {
             signal: ScoringSignal::LargeContentRemoval,
@@ -193,6 +193,16 @@ mod tests {
         let talk = stream_event_to_queued_edit(&event("wikidatawiki", 1));
         assert_eq!(talk.event.content_model, None);
         assert!(!talk.score.contributions.is_empty());
+    }
+
+    #[wasm_bindgen_test]
+    fn largest_negative_delta_still_counts_as_a_large_removal() {
+        let mut edit = event("enwiki", 0);
+        edit.length_old = 2_147_483_648;
+        edit.length_new = 0;
+        let queued = stream_event_to_queued_edit(&edit);
+        assert_eq!(queued.event.byte_delta, i32::MIN);
+        assert_eq!(queued.score.total, 35);
     }
 
     #[wasm_bindgen_test]

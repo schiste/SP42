@@ -29,20 +29,17 @@ pub async fn fetch_wiki_namespace_defaults(wiki_id: &str) -> Result<Vec<i32>, St
         "fetch wiki namespace defaults",
     )
     .await?;
-    let value: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-    let namespaces = value
-        .get("namespace_allowlist")
-        .and_then(serde_json::Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(serde_json::Value::as_i64)
-                .filter_map(|value| i32::try_from(value).ok())
-                .collect()
-        })
-        .unwrap_or_default();
-    Ok(namespaces)
+    parse_namespace_defaults(&bytes)
+}
+
+fn parse_namespace_defaults(bytes: &[u8]) -> Result<Vec<i32>, String> {
+    #[derive(serde::Deserialize)]
+    struct WikiDefaults {
+        namespace_allowlist: Vec<i32>,
+    }
+    serde_json::from_slice::<WikiDefaults>(bytes)
+        .map(|defaults| defaults.namespace_allowlist)
+        .map_err(|error| format!("parse wiki namespace defaults: {error}"))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -88,4 +85,25 @@ pub async fn fetch_rendered_hunk(
     let url = routes::operator_rendered_hunk_path(wiki_id, rev_id, old_rev_id, hunk_index);
     let bytes = get_bytes(&api_url(&url), "fetch rendered hunk").await?;
     serde_json::from_slice(&bytes).map_err(|error| format!("parse rendered hunk: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_namespace_defaults;
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn namespace_defaults_accept_only_complete_lists() {
+        assert_eq!(
+            parse_namespace_defaults(br#"{"namespace_allowlist":[0,1,-1]}"#).unwrap(),
+            [0, 1, -1]
+        );
+        for malformed in [
+            "{}",
+            r#"{"namespace_allowlist":[0,"1"]}"#,
+            r#"{"namespace_allowlist":[0,2147483648]}"#,
+        ] {
+            assert!(parse_namespace_defaults(malformed.as_bytes()).is_err());
+        }
+    }
 }

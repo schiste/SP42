@@ -1,12 +1,16 @@
-/// Browser-side EventStreams SSE client.
-///
-/// Connects directly to stream.wikimedia.org from the browser and
-/// delivers filtered recent-change events for a target wiki.
+//! Browser-side `EventStreams` SSE client.
+//!
+//! Connects directly to stream.wikimedia.org from the browser and
+//! delivers filtered recent-change events for a target wiki.
 
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
 
-/// Parsed recent-change event from Wikimedia EventStreams.
+/// Parsed recent-change event from Wikimedia `EventStreams`.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "The public event exposes independent bot, minor, new-page and patrol flags."
+)]
 #[derive(Debug, Clone)]
 pub struct StreamEvent {
     pub wiki: String,
@@ -26,6 +30,7 @@ pub struct StreamEvent {
 }
 
 impl StreamEvent {
+    #[must_use]
     pub fn byte_delta(&self) -> i32 {
         // The parser checks this range. Preserve saturation for directly
         // constructed events, as in the server's StreamIngestor.
@@ -77,7 +82,8 @@ struct Lengths {
     old: Option<u64>,
 }
 
-/// Parse a JSON event from the EventStreams SSE `data:` line.
+/// Parse a JSON event from the `EventStreams` SSE `data:` line.
+#[must_use]
 pub fn parse_stream_event(json: &str) -> Option<StreamEvent> {
     let payload: ChangePayload = serde_json::from_str(json).ok()?;
     if payload.wiki.trim().is_empty() || payload.title.trim().is_empty() {
@@ -107,8 +113,7 @@ pub fn parse_stream_event(json: &str) -> Option<StreamEvent> {
     })
 }
 
-/// Start a browser EventSource connection to Wikimedia EventStreams.
-/// Calls `on_event` for each matching edit on the target wiki.
+/// Own the browser connection and its callbacks until the handle is dropped.
 #[cfg(target_arch = "wasm32")]
 pub struct EventStreamHandle {
     source: web_sys::EventSource,
@@ -125,6 +130,11 @@ impl Drop for EventStreamHandle {
     }
 }
 
+/// Subscribe to Wikimedia `EventStreams` and pass edits on the target wiki to `on_event`.
+///
+/// # Errors
+///
+/// Returns an error if the browser cannot create the `EventSource` connection.
 #[cfg(target_arch = "wasm32")]
 pub fn start_eventstream(
     wiki_id: &str,
@@ -135,15 +145,15 @@ pub fn start_eventstream(
     use web_sys::console;
 
     let url = "https://stream.wikimedia.org/v2/stream/recentchange";
-    let source = EventSource::new(url).map_err(crate::platform::js_error_message)?;
+    let source = EventSource::new(url).map_err(|error| super::js_error_message(&error))?;
     let wiki = wiki_id.to_string();
 
     let callback = Closure::wrap(Box::new(move |event: web_sys::MessageEvent| {
         let data = event.data().as_string().unwrap_or_default();
-        if let Some(parsed) = parse_stream_event(&data) {
-            if parsed.wiki == wiki {
-                on_event(parsed);
-            }
+        if let Some(parsed) = parse_stream_event(&data)
+            && parsed.wiki == wiki
+        {
+            on_event(parsed);
         }
     }) as Box<dyn FnMut(web_sys::MessageEvent)>);
 

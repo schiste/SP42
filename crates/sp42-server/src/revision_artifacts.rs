@@ -500,26 +500,7 @@ async fn fetch_revision_sections(
     )
     .await?;
 
-    let value: serde_json::Value = serde_json::from_slice(&body)
-        .map_err(|error| format!("section lookup JSON failed: {error}"))?;
-    let sections = value
-        .get("parse")
-        .and_then(|value| value.get("sections"))
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| "section lookup payload does not contain parse.sections".to_string())?;
-
-    Ok(sections
-        .iter()
-        .filter_map(|section| {
-            let label = section.get("line")?.as_str()?.trim();
-            let index = section.get("index")?;
-            let index = index
-                .as_u64()
-                .or_else(|| index.as_str().and_then(|text| text.parse::<u64>().ok()))?;
-            let index = u32::try_from(index).ok()?;
-            Some((label.to_string(), index))
-        })
-        .collect())
+    crate::wiki_response::sections(&body)
 }
 
 /// Fetch the rendered HTML of one revision section and **sanitize it before it
@@ -556,32 +537,7 @@ async fn fetch_rendered_section_html(
     )
     .await?;
 
-    let value: serde_json::Value = serde_json::from_slice(&body)
-        .map_err(|error| format!("rendered section JSON failed: {error}"))?;
-    // Sanitize here, on the raw parse payload, so no `RenderedHunkSide` can ever
-    // be constructed with unsanitized HTML anywhere in the process.
-    Ok(sp42_fetch::sanitize_rendered_html(&extract_parse_html(
-        &value,
-    )?))
-}
-
-fn extract_parse_html(value: &serde_json::Value) -> Result<String, String> {
-    let text = value
-        .get("parse")
-        .and_then(|value| value.get("text"))
-        .ok_or_else(|| "rendered section payload does not contain parse.text".to_string())?;
-
-    if let Some(html) = text.as_str() {
-        return Ok(html.to_string());
-    }
-
-    if let Some(object) = text.as_object()
-        && let Some(html) = object.get("*").and_then(serde_json::Value::as_str)
-    {
-        return Ok(html.to_string());
-    }
-
-    Err("rendered section payload does not expose HTML text".to_string())
+    crate::wiki_response::sanitized_html(&body)
 }
 
 fn populate_media_preview_urls(config: &WikiConfig, report: &mut sp42_core::MediaDiffReport) {

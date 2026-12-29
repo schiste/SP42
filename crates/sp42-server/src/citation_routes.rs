@@ -251,23 +251,7 @@ pub(crate) async fn fetch_latest_revid(
         });
     }
 
-    let value: serde_json::Value =
-        serde_json::from_slice(&response.body).map_err(|error| ActionError::Execution {
-            message: format!("latest-revision JSON failed: {error}"),
-            code: None,
-            http_status: None,
-            retryable: false,
-        })?;
-
-    value
-        .pointer("/query/pages/0/revisions/0/revid")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| ActionError::Execution {
-            message: format!("no current revision found for: {title}"),
-            code: Some("missing-revision".to_string()),
-            http_status: None,
-            retryable: false,
-        })
+    crate::wiki_response::latest(&response.body, title)
 }
 
 /// `POST /dev/citation/verify-page` — read-only page-level citation verification.

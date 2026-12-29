@@ -17,8 +17,8 @@
 //! rendering is follow-on work.
 
 use sp42_platform::wikibase::{
-    WikibaseEntity, WikibaseLabels, build_entity_request, build_label_request, parse_entity,
-    parse_labels, render_snak_value, render_statement_claim,
+    WikibaseLabels, build_entity_request, build_label_request, parse_labels,
+    parse_statement_for_verification, render_snak_value, render_statement_claim,
 };
 use sp42_types::{Clock, HttpClient, HttpRequest, ModelClient, ModelRef};
 use url::Url;
@@ -55,19 +55,24 @@ where
     let api_url = wikidata_api_url()?;
     let entity_request = build_entity_request(&api_url, &statement.entity, None)
         .map_err(|error| error.to_string())?;
-    let entity_body = fetch_ok(fetch, entity_request).await?;
-    let entity =
-        parse_entity(&statement.entity, &entity_body).map_err(|error| error.to_string())?;
-
-    let chosen = entity
-        .statement(&statement.property, statement.statement_id.as_deref())
-        .ok_or_else(|| match &statement.statement_id {
-            Some(id) => format!("statement {id} not found"),
-            None => format!(
-                "no statements for {} on {}",
-                statement.property, statement.entity
-            ),
-        })?;
+    let (subject, chosen) = {
+        let body = fetch_ok(fetch, entity_request).await?;
+        parse_statement_for_verification(
+            &statement.entity,
+            &body,
+            &statement.property,
+            statement.statement_id.as_deref(),
+            RENDER_LANGUAGE,
+        )
+        .map_err(|error| error.to_string())?
+    }
+    .ok_or_else(|| match &statement.statement_id {
+        Some(id) => format!("statement {id} not found"),
+        None => format!(
+            "no statements for {} on {}",
+            statement.property, statement.entity
+        ),
+    })?;
 
     // Resolve labels for the property and (if the value is an item) the value entity, in one
     // call. Label resolution is best-effort: a failed lookup falls back to raw ids.
@@ -85,7 +90,7 @@ where
             WikibaseLabels::default()
         });
 
-    let claim_rendered = render_statement_claim(&subject_label(&entity), chosen, &labels);
+    let claim_rendered = render_statement_claim(&subject, &chosen, &labels);
 
     let ref_url = chosen
         .references
@@ -135,15 +140,6 @@ async fn resolve_labels<C: HttpClient + ?Sized>(
     let request = build_label_request(api_url, ids, RENDER_LANGUAGE).map_err(|_| "request")?;
     let body = fetch_ok(fetch, request).await.map_err(|_| "fetch")?;
     parse_labels(&body, RENDER_LANGUAGE).map_err(|_| "decode")
-}
-
-/// The entity's render-language label, falling back to its id.
-fn subject_label(entity: &WikibaseEntity) -> String {
-    entity
-        .labels
-        .get(RENDER_LANGUAGE)
-        .cloned()
-        .unwrap_or_else(|| entity.id.clone())
 }
 
 /// Execute a GET through the injected client, requiring a 2xx status.

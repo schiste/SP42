@@ -24,6 +24,7 @@ use sp42_ui::{
     TextInput, TextInputProps, TextProps, TextWeight, Tone, Width,
 };
 
+use super::LoadState;
 use crate::components::style::wiki_base_url;
 use crate::components::ui_children;
 use crate::platform::auth::{
@@ -42,14 +43,51 @@ type ReverifyTarget = (String, u32, CitationFinding);
 #[derive(Clone, Copy)]
 struct ReverifyApply(Callback<ReverifyTarget>);
 
+async fn verify_page(
+    wiki: &str,
+    article_title: &str,
+    rev_input: &str,
+) -> Result<PageVerificationReport, String> {
+    if article_title.trim().is_empty() {
+        return Err(
+            "Enter an article title or paste a wiki URL before verifying citations.".to_string(),
+        );
+    }
+    // A typed revision overrides the pasted URL's oldid, or defaults to the latest.
+    let target = parse_page_target(article_title);
+    let trimmed_rev = rev_input.trim();
+    let rev_id = if trimmed_rev.is_empty() {
+        target.rev_id
+    } else {
+        trimmed_rev.parse::<u64>().map_err(|_| {
+            "Revision must be a number, or leave it blank for the latest.".to_string()
+        })?
+    };
+
+    // The local bootstrap endpoint is forbidden on VPS and desktop. There the
+    // verify request itself will 401 and the global session gate handles it.
+    if is_local_deployment()
+        && !matches!(
+            fetch_dev_auth_session_status().await,
+            Ok(status) if status.authenticated
+        )
+    {
+        let status = bootstrap_local_session()
+            .await
+            .map_err(|error| format!("Auth bootstrap failed: {error}"))?;
+        if !status.authenticated {
+            return Err("Could not start an authenticated session — check the local Wikimedia token (.env.wikimedia.local).".to_string());
+        }
+    }
+    fetch_page_report(wiki, &target.title, rev_id).await
+}
+
 #[component]
 pub fn CitationSurface() -> impl IntoView {
     let (wiki_id, set_wiki_id) = signal(selected_wiki_id());
     let (title, set_title) = signal(String::new());
     let (rev, set_rev) = signal(String::new());
-    let (report, set_report) = signal(None::<PageVerificationReport>);
-    let (load_error, set_load_error) = signal(None::<String>);
-    let (loading, set_loading) = signal(false);
+    let report = RwSignal::new(LoadState::<PageVerificationReport>::Idle);
 
     // Re-verify updates the page report (not just the card's local signal), so a finding whose
     // verdict changes regroups under the correct section and the tallies/colors update. Provided as
@@ -58,10 +96,11 @@ pub fn CitationSurface() -> impl IntoView {
     // identity plus its re-verified verdict.
     let apply_reverify: ReverifyApply = ReverifyApply(Callback::new(
         move |(ref_id, ordinal, fresh): ReverifyTarget| {
-            set_report.update(|maybe| {
-                if let Some(current) = maybe.as_mut() {
-                    apply_reverified_finding(current, &ref_id, ordinal, fresh);
+            report.maybe_update(|state| match state {
+                LoadState::Ready(current) => {
+                    apply_reverified_finding(current, &ref_id, ordinal, fresh)
                 }
+                LoadState::Idle | LoadState::Loading | LoadState::Failed(_) => false,
             });
         },
     ));
@@ -72,80 +111,8 @@ pub fn CitationSurface() -> impl IntoView {
         let article_title = title.get_untracked();
         let rev_input = rev.get_untracked();
         async move {
-            if article_title.trim().is_empty() {
-                set_load_error.set(Some(
-                    "Enter an article title or paste a wiki URL before verifying citations."
-                        .to_string(),
-                ));
-                set_report.set(None);
-                return;
-            }
-            // Accept a pasted /wiki/ or index.php URL, not just a bare title — the
-            // server's action API treats a URL as a literal (missing) title.
-            let target = parse_page_target(&article_title);
-            // The Revision field overrides any oldid in a pasted URL; left blank it
-            // falls back to that oldid, or 0 (latest, resolved server-side).
-            let trimmed_rev = rev_input.trim();
-            let rev_id = if trimmed_rev.is_empty() {
-                target.rev_id
-            } else {
-                match trimmed_rev.parse::<u64>() {
-                    Ok(value) => value,
-                    Err(_) => {
-                        set_load_error.set(Some(
-                            "Revision must be a number, or leave it blank for the latest."
-                                .to_string(),
-                        ));
-                        set_report.set(None);
-                        return;
-                    }
-                }
-            };
-
-            set_loading.set(true);
-            set_load_error.set(None);
-
-            // The verify-page route is session+CSRF gated. Ensuring a session via
-            // the local dev-token bootstrap is a LOCAL-mode convenience only — in
-            // vps/desktop that route is forbidden (403, not 401), so the global
-            // 401 handler would never re-gate. Outside local mode we skip the
-            // bootstrap entirely and let the verify call below 401, which drops the
-            // user back to the login gate. Codex review #90.
-            if is_local_deployment() {
-                let have_session = matches!(
-                    fetch_dev_auth_session_status().await,
-                    Ok(status) if status.authenticated
-                );
-                if !have_session {
-                    match bootstrap_local_session().await {
-                        Ok(status) if status.authenticated => {}
-                        Ok(_) => {
-                            set_report.set(None);
-                            set_load_error.set(Some(
-                                "Could not start an authenticated session — check the local Wikimedia token (.env.wikimedia.local)."
-                                    .to_string(),
-                            ));
-                            set_loading.set(false);
-                            return;
-                        }
-                        Err(error) => {
-                            set_report.set(None);
-                            set_load_error.set(Some(format!("Auth bootstrap failed: {error}")));
-                            set_loading.set(false);
-                            return;
-                        }
-                    }
-                }
-            }
-
-            match fetch_page_report(&wiki, &target.title, rev_id).await {
-                Ok(next_report) => set_report.set(Some(next_report)),
-                Err(error) => {
-                    set_report.set(None);
-                    set_load_error.set(Some(error));
-                }
-            }
-            set_loading.set(false);
+            let result = verify_page(&wiki, &article_title, &rev_input).await;
+            LoadState::resolve(report, result);
         }
     });
 
@@ -200,35 +167,31 @@ pub fn CitationSurface() -> impl IntoView {
                             .with_type(ButtonType::Submit)
                             .with_tone(Tone::Success)
                             .with_density(Density::Compact)
-                            .with_disabled(Signal::derive(move || loading.get()))
+                            .with_disabled(Signal::derive(move || report.with(LoadState::is_loading)))
                     )}
                 }.into_any()))
                 .on_submit(move |ev| {
                     ev.prevent_default();
-                    load_action.dispatch_local(());
+                    LoadState::dispatch(report, load_action);
                 })
             )}
 
-            {move || {
-                if let Some(error) = load_error.get() {
-                    return StatusRegion(
-                        StatusRegionProps::new(ui_children(move || view! { {error} }.into_any()))
-                            .with_tone(Tone::Danger),
-                    )
-                    .into_any();
-                }
-                if let Some(current_report) = report.get() {
-                    return view! {
-                        <PageReportView report=current_report />
-                    }.into_any();
-                }
-                StatusRegion(StatusRegionProps::new(ui_children(|| {
+            {move || match report.get() {
+                LoadState::Failed(error) => StatusRegion(
+                    StatusRegionProps::new(ui_children(move || view! { {error} }.into_any()))
+                        .with_tone(Tone::Danger),
+                ).into_any(),
+                LoadState::Ready(current_report) => view! { <PageReportView report=current_report /> }.into_any(),
+                LoadState::Loading => sp42_ui::LoadingRegion(
+                    sp42_ui::LoadingRegionProps::new("Verifying citations...")
+                ).into_any(),
+                LoadState::Idle => StatusRegion(StatusRegionProps::new(ui_children(|| {
                     view! {
                         "Verify a revision to see per-citation verdicts, the evidence located in each source, and which citations need attention."
                     }
                     .into_any()
                 })))
-                .into_any()
+                .into_any(),
             }}
         }
         .into_any()

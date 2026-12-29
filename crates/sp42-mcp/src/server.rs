@@ -216,7 +216,7 @@ fn parse_parsoid_override(parsoid_url: &str, allow_private: bool) -> Result<url:
     }
     parsoid_url
         .parse()
-        .map_err(|error: url::ParseError| format!("invalid parsoid_url {parsoid_url:?}: {error}"))
+        .map_err(|error: url::ParseError| format!("invalid parsoid_url: {error}"))
 }
 
 #[cfg(test)]
@@ -260,6 +260,7 @@ mod tests {
         let error =
             parse_parsoid_override("not a url", true).expect_err("invalid override URL rejected");
 
+        assert!(!error.contains("not a url"));
         assert!(
             error.contains("invalid parsoid_url"),
             "unexpected parse error: {error}"

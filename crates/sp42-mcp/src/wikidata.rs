@@ -138,13 +138,12 @@ async fn fetch_ok<C>(client: &C, request: HttpRequest) -> Result<Vec<u8>, String
 where
     C: HttpClient + ?Sized,
 {
-    let url = request.url.clone();
     let response = client
         .execute(request)
         .await
         .map_err(|error| error.to_string())?;
     if !(200..300).contains(&response.status) {
-        return Err(format!("wikidata fetch {url} returned {}", response.status));
+        return Err(format!("wikidata fetch returned HTTP {}", response.status));
     }
     Ok(response.body)
 }
@@ -202,6 +201,19 @@ mod tests {
             property: "P800".to_owned(),
             statement_id: None,
         }
+    }
+
+    #[tokio::test]
+    async fn failed_fetch_keeps_status_without_query_details() {
+        let mut denied = json_response("{}");
+        denied.status = 403;
+        let fetch = StubHttpClient::new([Ok(denied)]);
+        let url = super::wikidata_api_url().expect("Wikidata API");
+        let request = super::build_entity_request(&url, "Q42", None).expect("entity request");
+        let error = super::fetch_ok(&fetch, request)
+            .await
+            .expect_err("rejected request");
+        assert_eq!(error, "wikidata fetch returned HTTP 403");
     }
 
     #[tokio::test]

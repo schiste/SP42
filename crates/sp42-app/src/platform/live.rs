@@ -26,16 +26,11 @@ impl Default for PatrolFilterParams {
 impl PatrolFilterParams {
     #[must_use]
     pub fn to_query_string(&self) -> String {
-        let mut pairs = self
-            .query
-            .to_query_pairs()
-            .into_iter()
-            .map(|(key, value)| format!("{key}={value}"))
-            .collect::<Vec<_>>();
-        if let Some(idx) = self.selected_index {
-            pairs.push(format!("selected_index={idx}"));
+        let query = self.query.to_query_string();
+        match self.selected_index {
+            Some(index) => format!("{query}&selected_index={index}"),
+            None => query,
         }
-        pairs.join("&")
     }
 }
 
@@ -141,6 +136,19 @@ mod tests {
         assert!(!qs.contains("include_new_pages"));
         assert!(!qs.contains("tag_filter"));
         assert!(!qs.contains("selected_index"));
+    }
+
+    #[wasm_bindgen_test]
+    fn query_preserves_selection_and_does_not_splice_tag_text() {
+        let mut params = PatrolFilterParams::default();
+        params.query.tag_filter = Some("a&selected_index=8+#".into());
+        params.query.include_registered = FlagState::Enabled;
+        params.query.unpatrolled_only = FlagState::Disabled;
+        params.selected_index = Some(2);
+        let wire = params.to_query_string();
+        assert!(wire.contains("tag_filter=a%26selected_index%3D8%2B%23&selected_index=2"));
+        assert!(wire.contains("include_registered=true"));
+        assert!(wire.contains("unpatrolled_only=false"));
     }
 
     #[wasm_bindgen_test]

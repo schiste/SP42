@@ -105,6 +105,13 @@ for name in sorted(members):
         continue
     for dep in members[name]["dependencies"]:
         dname = dep["name"]
+        if dep["kind"] is None:
+            if name == "sp42-ui" and dname in members:
+                violations.append(f"{name} -> {dname} [shared UI must be independent]")
+            if (src == "domain" or name == "sp42-ui") and dname in {
+                "reqwest", "hyper", "axum", "sqlx", "diesel", "rusqlite", "sea-orm", "gloo-net"
+            }:
+                violations.append(f"{name} -> {dname} [use a platform port]")
         if dname not in members:
             continue  # external crate
         dst = LAYER.get(dname)

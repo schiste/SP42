@@ -12,7 +12,7 @@ use sp42_wiki::{
     derive_wiki_capability_profile,
 };
 
-use crate::runtime_adapters::auth_json;
+use crate::runtime_adapters::auth_json_scoped;
 
 const PROFILE_URL: &str = "https://meta.wikimedia.org/w/rest.php/oauth2/resource/profile";
 
@@ -83,6 +83,47 @@ pub async fn probe_with_targets(
     targets: &CapabilityProbeTargets,
     validated_profile: Option<OAuthProfile>,
 ) -> DevAuthCapabilityReport {
+    probe(
+        client,
+        token,
+        oauth_status,
+        config,
+        targets,
+        validated_profile,
+        &|| {},
+    )
+    .await
+}
+
+pub(crate) async fn probe_scoped(
+    client: &Client,
+    token: Option<&str>,
+    oauth_status: &LocalOAuthConfigStatus,
+    config: &WikiConfig,
+    targets: &CapabilityProbeTargets,
+    on_denial: &(dyn Fn() + Send + Sync),
+) -> DevAuthCapabilityReport {
+    probe(
+        client,
+        token,
+        oauth_status,
+        config,
+        targets,
+        None,
+        on_denial,
+    )
+    .await
+}
+
+async fn probe(
+    client: &Client,
+    token: Option<&str>,
+    oauth_status: &LocalOAuthConfigStatus,
+    config: &WikiConfig,
+    targets: &CapabilityProbeTargets,
+    validated_profile: Option<OAuthProfile>,
+    on_denial: &(dyn Fn() + Send + Sync),
+) -> DevAuthCapabilityReport {
     let mut report = DevAuthCapabilityReport {
         wiki_id: config.wiki_id.clone(),
         ..DevAuthCapabilityReport::default()
@@ -97,7 +138,7 @@ pub async fn probe_with_targets(
         return report;
     };
 
-    match fetch_report(client, token, config, targets, validated_profile).await {
+    match fetch_report(client, token, config, targets, validated_profile, on_denial).await {
         Ok(mut fetched) => {
             fetched.notes.extend(base_notes(oauth_status));
             fetched
@@ -121,6 +162,7 @@ async fn fetch_report(
     config: &WikiConfig,
     targets: &CapabilityProbeTargets,
     validated_profile: Option<OAuthProfile>,
+    on_denial: &(dyn Fn() + Send + Sync),
 ) -> Result<DevAuthCapabilityReport, String> {
     debug!(
         wiki_id = config.wiki_id.as_str(),
@@ -128,11 +170,12 @@ async fn fetch_report(
     );
     let profile = match validated_profile {
         Some(profile) => profile,
-        None => fetch_profile(client, token, targets).await?,
+        None => fetch_profile(client, token, targets, on_denial).await?,
     };
+    // Both responses must be observed even if userinfo fails first.
     let (userinfo, tokens) = tokio::join!(
-        fetch_userinfo(client, token, config, targets),
-        fetch_action_tokens(client, token, config, targets),
+        fetch_userinfo(client, token, config, targets, on_denial),
+        fetch_action_tokens(client, token, config, targets, on_denial),
     );
     // Keep the userinfo error first even when token lookup finishes earlier.
     Ok(derive_report(config, profile, userinfo?, &tokens?))
@@ -142,10 +185,12 @@ async fn fetch_profile(
     client: &Client,
     token: &str,
     targets: &CapabilityProbeTargets,
+    on_denial: &(dyn Fn() + Send + Sync),
 ) -> Result<OAuthProfile, String> {
-    auth_json(
+    auth_json_scoped(
         client.get(&targets.profile_url).bearer_auth(token),
         "profile probe",
+        on_denial,
     )
     .await
 }
@@ -155,6 +200,7 @@ async fn fetch_userinfo(
     token: &str,
     config: &WikiConfig,
     targets: &CapabilityProbeTargets,
+    on_denial: &(dyn Fn() + Send + Sync),
 ) -> Result<UserInfoPayload, String> {
     let endpoint = api_url(config, targets);
     let params = [
@@ -164,9 +210,10 @@ async fn fetch_userinfo(
         ("format", "json"),
         ("formatversion", "2"),
     ];
-    let envelope: UserInfoEnvelope = auth_json(
+    let envelope: UserInfoEnvelope = auth_json_scoped(
         client.get(endpoint).bearer_auth(token).query(&params),
         "userinfo probe",
+        on_denial,
     )
     .await?;
     Ok(envelope.query.userinfo)
@@ -177,6 +224,7 @@ async fn fetch_action_tokens(
     token: &str,
     config: &WikiConfig,
     targets: &CapabilityProbeTargets,
+    on_denial: &(dyn Fn() + Send + Sync),
 ) -> Result<TokenPayload, String> {
     let endpoint = api_url(config, targets);
     let params = [
@@ -186,9 +234,10 @@ async fn fetch_action_tokens(
         ("format", "json"),
         ("formatversion", "2"),
     ];
-    let envelope: TokenEnvelope = auth_json(
+    let envelope: TokenEnvelope = auth_json_scoped(
         client.get(endpoint).bearer_auth(token).query(&params),
         "tokens probe",
+        on_denial,
     )
     .await?;
     Ok(envelope.query.tokens)
@@ -306,13 +355,83 @@ mod tests {
 
     use super::{
         CapabilityProbeTargets, OAuthProfile, TokenPayload, UserInfoPayload, derive_report,
-        probe_with_targets,
+        probe_scoped, probe_with_targets,
     };
 
     fn default_wiki_config() -> sp42_core::WikiConfig {
         WikiRegistry::embedded_default()
             .expect("embedded wiki registry should load")
             .default_config()
+    }
+
+    #[tokio::test]
+    async fn scoped_probes_observe_denials_even_when_another_error_is_reported() {
+        use axum::{Router, extract::Query, http::StatusCode, routing::get};
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route("/profile", get(|| async { r#"{"username":"fixture"}"# }))
+            .route("/expired", get(|| async { StatusCode::UNAUTHORIZED }))
+            .route("/busy", get(|| async { StatusCode::SERVICE_UNAVAILABLE }))
+            .route(
+                "/api",
+                get(|Query(params): Query<HashMap<String, String>>| async move {
+                    if params["meta"] == "userinfo" {
+                        (StatusCode::SERVICE_UNAVAILABLE, "try later")
+                    } else {
+                        (StatusCode::OK, r#"{"error":{"code":"assertuserfailed"}}"#)
+                    }
+                }),
+            );
+        let _server = crate::tests::MockServer::start(listener, app);
+        let client = Client::builder().no_proxy().build().unwrap();
+        let status = LocalOAuthConfigStatus {
+            client_id_present: true,
+            client_secret_present: true,
+            access_token_present: true,
+        };
+        let config = default_wiki_config();
+        for (profile, api, expected, message) in [
+            (
+                "expired",
+                "api",
+                1,
+                "profile probe returned HTTP 401 Unauthorized",
+            ),
+            (
+                "profile",
+                "api",
+                1,
+                "userinfo probe returned HTTP 503 Service Unavailable",
+            ),
+            (
+                "profile",
+                "busy",
+                0,
+                "userinfo probe returned HTTP 503 Service Unavailable",
+            ),
+        ] {
+            let calls = AtomicUsize::new(0);
+            let report = probe_scoped(
+                &client,
+                Some("fixture"),
+                &status,
+                &config,
+                &CapabilityProbeTargets {
+                    profile_url: format!("{base}/{profile}"),
+                    api_url: Some(format!("{base}/{api}")),
+                },
+                &|| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await;
+            assert_eq!(report.error.as_deref(), Some(message));
+            assert_eq!(calls.load(Ordering::SeqCst), expected);
+        }
     }
 
     #[tokio::test]

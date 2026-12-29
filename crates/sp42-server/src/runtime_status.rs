@@ -163,7 +163,7 @@ async fn diagnostic_snapshot(
         state.coordination.snapshot(),
     );
     // A successful probe may itself have populated the cache.
-    let cache = capability_cache_status(state, wiki_id).await;
+    let cache = capability_cache_status(state, wiki_id);
     let auth = snapshot_status(state, session);
     (
         readiness_from_snapshot(state, auth, count, cache, coordination),
@@ -186,11 +186,11 @@ fn server_debug_summary(
 
 pub(crate) async fn server_readiness(state: &AppState, headers: &HeaderMap) -> ServerHealthStatus {
     // Health checks observe the session without touching it or probing Wikimedia.
-    let ((session, count), cache, coordination) = tokio::join!(
+    let ((session, count), coordination) = tokio::join!(
         session_snapshot_and_count(state, session_cookie_value(headers), false),
-        capability_cache_status(state, state.default_wiki_id()),
         state.coordination.snapshot(),
     );
+    let cache = capability_cache_status(state, state.default_wiki_id());
     readiness_from_snapshot(
         state,
         snapshot_status(state, session),
@@ -380,12 +380,8 @@ pub(crate) async fn persisted_stream_status(
     })
 }
 
-pub(crate) async fn capability_cache_status(
-    state: &AppState,
-    wiki_id: &str,
-) -> CapabilityCacheStatus {
-    let guard = state.capability_cache.report.read().await;
-    let Some(cache) = guard.as_ref() else {
+pub(crate) fn capability_cache_status(state: &AppState, wiki_id: &str) -> CapabilityCacheStatus {
+    let Some(cache) = state.capability_cache.local_report() else {
         return CapabilityCacheStatus {
             present: false,
             fresh: false,
@@ -401,7 +397,7 @@ pub(crate) async fn capability_cache_status(
         cache.report.wiki_id == wiki_id && cache.report.checked && cache.report.error.is_none();
     CapabilityCacheStatus {
         present: valid,
-        fresh: valid && cache_is_fresh(cache, now),
+        fresh: valid && cache_is_fresh(&cache, now),
         age_ms,
         wiki_id: Some(cache.report.wiki_id.clone()),
     }

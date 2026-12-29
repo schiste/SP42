@@ -466,12 +466,12 @@ pub(crate) async fn load_selected_review_state(
             liftwing_probability: None,
         })
     });
-    let (liftwing_risk, artifacts, cache, (coordination, coordination_state)) = tokio::join!(
+    let (liftwing_risk, artifacts, (coordination, coordination_state)) = tokio::join!(
         selected_liftwing_risk(state, config, &access.token, selected),
         selected_artifacts(state, access, config, selected),
-        capability_cache_status(state, state.default_wiki_id()),
         state.coordination.snapshot_with_room(Some(wiki_id)),
     );
+    let cache = capability_cache_status(state, state.default_wiki_id());
     if let Some(probability) = liftwing_risk
         && let Some(context) = &mut scoring_context
     {

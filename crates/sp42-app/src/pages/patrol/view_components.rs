@@ -2,9 +2,9 @@ use std::collections::HashMap;
 
 use super::load_controller::{LoadMode, PatrolView};
 use super::queue_controller::VisibleQueue;
-use super::revision_artifacts::{Artifact, DiffAction};
+use super::revision_artifacts::{Artifact, DiffAction, SelectedEdit};
 use leptos::prelude::*;
-use sp42_core::{ContentDiffReport, MediaDiffReport, QueuedEdit, SessionActionKind};
+use sp42_core::{ContentDiffReport, MediaDiffReport, SessionActionKind};
 use sp42_ui::{
     ActionBarShell, ActionBarShellProps, Button, ButtonProps, ButtonSurface, DataPanel,
     DataPanelProps, Density, EmptyState, EmptyStateProps, FullscreenOverlay,
@@ -467,57 +467,65 @@ fn artifact_error(label: &'static str, error: String) -> AnyView {
 
 #[component]
 pub(super) fn DiffPane(
-    selected_edit: ReadSignal<Option<QueuedEdit>>,
+    selected_edit: SelectedEdit,
     content: RwSignal<Artifact<ContentDiffReport>>,
     media: RwSignal<Artifact<MediaDiffReport>>,
     submit_diff: Callback<(u64, DiffAction), bool>,
 ) -> impl IntoView {
+    let aside_visible = Signal::derive(move || {
+        media.with(|state| match state {
+            Artifact::Ready(report) => report.has_changes(),
+            Artifact::Failed(_) => true,
+            _ => false,
+        })
+    });
+    let primary = ui_children(move || {
+        view! {
+            {move || {
+                let text = match content.get() {
+                    Artifact::Loading(_) => return LoadingRegion(LoadingRegionProps::new("Loading diff...")).into_any(),
+                    Artifact::Failed(error) => return artifact_error("Could not load diff", error),
+                    Artifact::Ready(ContentDiffReport::Entity { diff }) => {
+                        return view! { <EntityDiffViewer report=diff /> }.into_any();
+                    }
+                    Artifact::Ready(ContentDiffReport::Text { diff }) => Some(diff),
+                    Artifact::Empty => None,
+                };
+                // The pair effect updates content. A live score change updates only the header.
+                let selected = selected_edit.get_untracked();
+                let source = selected.as_ref().map(|edit| edit.event.rev_id).unwrap_or(0);
+                view! {
+                    <DiffViewer
+                        diff=text
+                        wiki_id=selected.as_ref().map(|edit| edit.event.wiki_id.clone()).unwrap_or_default()
+                        rev_id=source
+                        old_rev_id=selected.as_ref().and_then(|edit| edit.event.old_rev_id).unwrap_or(0)
+                        on_tag=Callback::new(move |tag| submit_diff.run((source, DiffAction::Tag(tag))))
+                        on_edit=Callback::new(move |edit| submit_diff.run((source, DiffAction::Edit(edit))))
+                    />
+                }.into_any()
+            }}
+        }.into_any()
+    });
+    let aside = ui_children(move || {
+        view! {
+            {move || match media.get() {
+                Artifact::Ready(report) if report.has_changes() => {
+                    view! { <MediaDiffGallery report=report /> }.into_any()
+                }
+                Artifact::Failed(error) => artifact_error("Could not load media changes", error),
+                _ => ().into_any(),
+            }}
+        }
+        .into_any()
+    });
     WorkspaceMain(WorkspaceMainProps::new(ui_children(move || {
         view! {
             {move || {
-                view! { <ContextHeader edit=selected_edit.get() /> }.into_any()
+                view! { <ContextHeader edit=selected_edit.with(|edit| edit.as_deref().cloned()) /> }
             }}
-            {move || {
-                let primary = ui_children(move || {
-                    view! {
-                        {move || {
-                            let text = match content.get() {
-                                Artifact::Loading(_) => return LoadingRegion(LoadingRegionProps::new("Loading diff...")).into_any(),
-                                Artifact::Failed(error) => return artifact_error("Could not load diff", error),
-                                Artifact::Ready(ContentDiffReport::Entity { diff }) => {
-                                    return view! { <EntityDiffViewer report=diff /> }.into_any();
-                                }
-                                Artifact::Ready(ContentDiffReport::Text { diff }) => Some(diff),
-                                Artifact::Empty => None,
-                            };
-                            let selected = selected_edit.get();
-                            let source = selected.as_ref().map(|edit| edit.event.rev_id).unwrap_or(0);
-                            view! {
-                                <DiffViewer
-                                    diff=text
-                                    wiki_id=selected.as_ref().map(|edit| edit.event.wiki_id.clone()).unwrap_or_default()
-                                    rev_id=source
-                                    old_rev_id=selected.as_ref().and_then(|edit| edit.event.old_rev_id).unwrap_or(0)
-                                    on_tag=Callback::new(move |tag| submit_diff.run((source, DiffAction::Tag(tag))))
-                                    on_edit=Callback::new(move |edit| submit_diff.run((source, DiffAction::Edit(edit))))
-                                />
-                            }.into_any()
-                        }}
-                    }
-                    .into_any()
-                });
-                let layout = SplitWorkAreaProps::new(primary);
-                let layout = match media.get() {
-                    Artifact::Ready(report) if report.has_changes() => layout.with_aside(ui_children(move || {
-                        view! { <MediaDiffGallery report=report /> }.into_any()
-                    })),
-                    Artifact::Failed(error) => layout.with_aside(ui_children(move || {
-                        artifact_error("Could not load media changes", error)
-                    })),
-                    Artifact::Loading(_) | Artifact::Ready(_) | Artifact::Empty => layout,
-                };
-                SplitWorkArea(layout).into_any()
-            }}
+            {SplitWorkArea(SplitWorkAreaProps::new(primary)
+                .with_aside(aside).with_aside_visible(aside_visible))}
         }
         .into_any()
     })))

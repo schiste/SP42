@@ -20,7 +20,7 @@ use load_controller::{PatrolLoadControllerInput, create_patrol_load_controller};
 use queue_controller::{create_patrol_queue_controller, install_filter_selection_reset};
 use revision_artifacts::{
     RevisionArtifactEffectsInput, create_revision_artifact_controller,
-    install_revision_artifact_effects,
+    install_revision_artifact_effects, selected_metadata,
 };
 use view_components::{
     ActionFooter, AuthRequiredView, BackofficeModal, DiffPane, HelpModal, QueuePane, SessionBar,
@@ -60,9 +60,7 @@ pub fn PatrolSurface() -> impl IntoView {
     let queue_signal = queue_controller.queue;
     let selected_index = queue_controller.selected_index;
 
-    // Single authoritative source for the selected edit.
-    // Only updated by explicit human actions — never by EventStream inserts.
-    let (selected_edit, set_selected_edit) = signal(None::<sp42_core::QueuedEdit>);
+    let selected_edit = selected_metadata(selected_rev_id, queue_signal);
 
     let load_controller = create_patrol_load_controller(PatrolLoadControllerInput {
         active_wiki_id: active_wiki_id.clone(),
@@ -113,9 +111,7 @@ pub fn PatrolSurface() -> impl IntoView {
     let submit_diff = install_revision_artifact_effects(RevisionArtifactEffectsInput {
         writes,
         selected_rev_id,
-        queue: queue_signal,
         selected_edit,
-        set_selected_edit,
         set_all_edits,
         set_action_status,
         artifacts: revision_artifacts,
@@ -123,15 +119,18 @@ pub fn PatrolSurface() -> impl IntoView {
 
     install_patrol_eventstream(active_wiki_id.clone(), all_edits, set_all_edits);
 
+    // Refreshes replace the view, but only an auth transition should remount the grid.
+    let guest = Memo::new(move |_| {
+        view_data.with(|loaded| {
+            loaded
+                .as_ref()
+                .filter(|view| view.username.is_none())
+                .map(|view| (view.bridge_mode.clone(), view.local_token_available))
+        })
+    });
     view! {
         {move || {
-            // If the fetch succeeded but no user is authenticated, show the
-            // auth bootstrap prompt instead of the patrol layout.
-            let guest = view_data.with(|loaded| {
-                loaded.as_ref().filter(|view| view.username.is_none())
-                    .map(|view| (view.bridge_mode.clone(), view.local_token_available))
-            });
-            if let Some((bridge_mode, has_token)) = guest {
+            if let Some((bridge_mode, has_token)) = guest.get() {
                 return view! {
                     <AuthRequiredView
                         bridge_mode=bridge_mode

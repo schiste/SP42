@@ -1,4 +1,5 @@
 use super::queue_controller::{EditQueue, VisibleQueue};
+use super::revision_artifacts::SelectedEdit;
 use std::collections::HashMap;
 
 use crate::components::action_bar::action_available;
@@ -25,7 +26,7 @@ pub(super) struct PatrolActionController {
 pub(super) struct PatrolActionControllerInput {
     pub(super) writes: MutationSlot,
     pub(super) view_data: ReadSignal<Option<PatrolView>>,
-    pub(super) selected_edit: ReadSignal<Option<QueuedEdit>>,
+    pub(super) selected_edit: SelectedEdit,
     pub(super) review_note: ReadSignal<String>,
     pub(super) set_review_note: WriteSignal<String>,
     pub(super) group_rev_ids: ReadSignal<HashMap<u64, Vec<u64>>>,

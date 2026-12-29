@@ -288,17 +288,17 @@ fn queue_state_from_supervisor(
     snapshot: IngestionSupervisorSnapshot,
     scoring_config: &sp42_core::ScoringConfig,
     public_context: &LiveOperatorPublicContextState,
-) -> LiveQueueState {
+) -> Result<LiveQueueState, String> {
     let events = snapshot
         .queue
         .into_iter()
         .map(|item| item.event)
         .collect::<Vec<_>>();
     let policy = live_queue_policy_from_public_context(public_context);
-    let rebuilt_queue =
-        build_ranked_queue_with_policy(events, scoring_config, &policy).unwrap_or_default();
+    let rebuilt_queue = build_ranked_queue_with_policy(events, scoring_config, &policy)
+        .map_err(|error| format!("queue build failed: {error}"))?;
     let queue = filter_live_operator_queue(rebuilt_queue, &query);
-    LiveQueueState {
+    Ok(LiveQueueState {
         query,
         batch: RecentChangesBatch {
             events: queue.iter().map(|item| item.event.clone()).collect(),
@@ -316,7 +316,7 @@ fn queue_state_from_supervisor(
             }),
         selected_index: (!queue.is_empty()).then_some(0),
         queue,
-    }
+    })
 }
 
 async fn queue_state_from_recentchanges(
@@ -412,13 +412,13 @@ pub(crate) async fn load_live_queue_state(
         && let Some(snapshot) = supervisor_snapshot_for_wiki(state, wiki_id).await
         && snapshot.status.active
     {
-        return Ok(queue_state_from_supervisor(
+        return queue_state_from_supervisor(
             wiki_id,
             query,
             snapshot,
             &config.scoring,
             public_context,
-        ));
+        );
     }
     queue_state_from_recentchanges(state, wiki_id, query, config, client, public_context).await
 }
@@ -910,5 +910,46 @@ pub(crate) fn finalize_live_operator_view(
         telemetry,
         notes,
         next_continue: queue_state.batch.next_continue,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LiveOperatorPublicContextState, LiveOperatorQuery, queue_state_from_supervisor};
+
+    #[test]
+    fn inconsistent_scoring_does_not_appear_as_an_empty_supervisor_queue() {
+        let config = sp42_wiki::WikiRegistry::embedded_default()
+            .expect("wiki registry")
+            .default_config();
+        let event = sp42_live::StreamIngestor::from_config(&config)
+            .ingest(include_str!(
+                "../../../fixtures/frwiki_recentchange_edit.json"
+            ))
+            .expect("valid event")
+            .expect("unfiltered event");
+        let mut snapshot = crate::ingestion_supervisor::supervisor_inactive_snapshot(
+            &config.wiki_id,
+            1000,
+            0,
+            0,
+            None,
+            String::new(),
+            String::new(),
+        );
+        snapshot.status.active = true;
+        snapshot.queue =
+            sp42_core::build_ranked_queue([event], &config.scoring).expect("valid scoring");
+        let mut scoring = config.scoring;
+        scoring.base_score = 10;
+        scoring.max_score = 9;
+        let result = queue_state_from_supervisor(
+            &config.wiki_id,
+            LiveOperatorQuery::default(),
+            snapshot,
+            &scoring,
+            &LiveOperatorPublicContextState::default(),
+        );
+        assert!(matches!(result, Err(error) if error.contains("queue build failed")));
     }
 }

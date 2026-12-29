@@ -1,7 +1,10 @@
 use super::eventstream_controller::MAX_QUEUE_EDITS;
 use leptos::prelude::*;
-use sp42_core::QueuedEdit;
-use sp42_patrol::LiveOperatorView;
+use sp42_core::{
+    ActionExecutionLogEntry, ActionExecutionStatusReport, DevAuthCapabilityReport, QueuedEdit,
+};
+use sp42_live::LiveOperatorActionPreflight;
+use sp42_patrol::{LiveOperatorView, PatrolScenarioReport, ShellStateModel};
 use std::collections::HashSet;
 
 use super::revision_artifacts::{
@@ -18,8 +21,29 @@ pub(super) enum LoadMode {
     Refresh,
 }
 
+// The wire view also contains the queue, diffs, debug snapshots and reports.
+// Keep one owner for each rendered artifact and drop unused data after validation.
+pub(super) struct PatrolView {
+    pub(super) wiki_id: String,
+    pub(super) queue_count: usize,
+    pub(super) username: Option<String>,
+    pub(super) bridge_mode: String,
+    pub(super) local_token_available: bool,
+    pub(super) capabilities: DevAuthCapabilityReport,
+    pub(super) action_status: ActionExecutionStatusReport,
+    pub(super) action_preflight: LiveOperatorActionPreflight,
+    pub(super) backoffice: Backoffice,
+}
+
+#[derive(Clone)]
+pub(super) struct Backoffice {
+    pub(super) scenario_report: PatrolScenarioReport,
+    pub(super) shell_state: ShellStateModel,
+    pub(super) history_entries: Vec<ActionExecutionLogEntry>,
+}
+
 pub(super) struct PatrolLoadController {
-    pub(super) view_data: ReadSignal<Option<LiveOperatorView>>,
+    pub(super) view_data: ReadSignal<Option<PatrolView>>,
     pub(super) load_error: ReadSignal<Option<String>>,
     pub(super) next_continue: ReadSignal<Option<String>>,
     pub(super) bootstrap_attempted: ReadSignal<bool>,
@@ -42,7 +66,7 @@ pub(super) struct PatrolLoadControllerInput {
 
 #[derive(Clone, Copy)]
 struct ApplyLoadedViewContext {
-    set_view_data: WriteSignal<Option<LiveOperatorView>>,
+    set_view_data: WriteSignal<Option<PatrolView>>,
     set_load_error: WriteSignal<Option<String>>,
     set_next_continue: WriteSignal<Option<String>>,
     queue: Memo<Vec<QueuedEdit>>,
@@ -56,7 +80,7 @@ struct ApplyLoadedViewContext {
 pub(super) fn create_patrol_load_controller(
     input: PatrolLoadControllerInput,
 ) -> PatrolLoadController {
-    let (view_data, set_view_data) = signal(None::<LiveOperatorView>);
+    let (view_data, set_view_data) = signal(None::<PatrolView>);
     let (load_error, set_load_error) = signal(None::<String>);
     let (next_continue, set_next_continue) = signal(None::<String>);
     let (bootstrap_attempted, set_bootstrap_attempted) = signal(false);
@@ -153,23 +177,23 @@ pub(super) fn create_patrol_load_controller(
 }
 
 fn apply_loaded_view(
-    view: LiveOperatorView,
+    mut view: LiveOperatorView,
     context: ApplyLoadedViewContext,
     mode: LoadMode,
     selection: Option<u64>,
     before: &HashSet<u64>,
 ) {
     context.set_load_error.set(None);
-    context.set_next_continue.set(view.next_continue.clone());
-    cache_initial_artifacts(&view, context.artifacts);
+    let queue_count = view.queue.len();
+    let has_diff = view.diff.is_some();
+    context.set_next_continue.set(view.next_continue.take());
+    cache_initial_artifacts(&mut view, context.artifacts);
     if mode == LoadMode::Replace {
         console::info(&format!(
-            "[SP42] server load: {} edits, diff={}",
-            view.queue.len(),
-            view.diff.is_some()
+            "[SP42] server load: {queue_count} edits, diff={has_diff}"
         ));
         let merged = context.all_edits.with_untracked(|current| {
-            merge_arrivals(before, current, &view.queue, |edit| edit.event.rev_id)
+            merge_arrivals(before, current, view.queue, |edit| edit.event.rev_id)
         });
         let current = context.selected_rev_id.get_untracked();
         let preferred = if current != selection {
@@ -189,7 +213,21 @@ fn apply_loaded_view(
     context.queue.with_untracked(|queue| {
         prefetch_queue_diffs(queue, selected, context.artifacts);
     });
-    context.set_view_data.set(Some(view));
+    context.set_view_data.set(Some(PatrolView {
+        wiki_id: view.wiki_id,
+        queue_count,
+        username: view.auth.username,
+        bridge_mode: view.auth.bridge_mode,
+        local_token_available: view.auth.local_token_available,
+        capabilities: view.capabilities,
+        action_status: view.action_status,
+        action_preflight: view.action_preflight,
+        backoffice: Backoffice {
+            scenario_report: view.scenario_report,
+            shell_state: view.shell_state,
+            history_entries: view.action_history.entries,
+        },
+    }));
 }
 
 // Keep events that arrived during the read, prefer authoritative rows for
@@ -197,7 +235,7 @@ fn apply_loaded_view(
 fn merge_arrivals<T: Clone>(
     before: &HashSet<u64>,
     current: &[T],
-    incoming: &[T],
+    incoming: Vec<T>,
     revision: impl Fn(&T) -> u64,
 ) -> Vec<T> {
     let present: HashSet<_> = current.iter().map(&revision).collect();
@@ -208,12 +246,12 @@ fn merge_arrivals<T: Clone>(
             let rev = revision(item);
             !before.contains(&rev) && !server.contains(&rev)
         })
-        .chain(incoming.iter().filter(|item| {
+        .cloned()
+        .chain(incoming.into_iter().filter(|item| {
             let rev = revision(item);
             !before.contains(&rev) || present.contains(&rev)
         }))
         .take(MAX_QUEUE_EDITS)
-        .cloned()
         .collect()
 }
 
@@ -226,12 +264,12 @@ mod tests {
     fn refresh_keeps_new_events_once_and_does_not_restore_accepted_edits() {
         let before = HashSet::from([1, 2]);
         assert_eq!(
-            merge_arrivals(&before, &[4, 3, 2], &[3, 2, 1], |n| *n),
+            merge_arrivals(&before, &[4, 3, 2], vec![3, 2, 1], |n| *n),
             [4, 3, 2]
         );
         let many: Vec<u64> = (0..300).collect();
         assert_eq!(
-            merge_arrivals(&HashSet::new(), &many, &[], |n| *n).len(),
+            merge_arrivals(&HashSet::new(), &many, vec![], |n| *n).len(),
             MAX_QUEUE_EDITS
         );
     }

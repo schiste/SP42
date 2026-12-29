@@ -107,7 +107,7 @@ pub(super) fn create_revision_artifact_controller() -> RevisionArtifactControlle
 }
 
 pub(in crate::pages::patrol) fn cache_initial_artifacts(
-    view: &LiveOperatorView,
+    view: &mut LiveOperatorView,
     artifacts: RevisionArtifactController,
 ) {
     let Some(edit) = view.selected_index.and_then(|index| view.queue.get(index)) else {
@@ -119,14 +119,14 @@ pub(in crate::pages::patrol) fn cache_initial_artifacts(
         return;
     }
     let key = RevisionPair::from(edit);
-    if let Some(diff) = &view.diff {
+    if let Some(diff) = view.diff.take() {
         artifacts.diff_cache.update(|cache| {
-            cache.insert(key.clone(), ContentDiffReport::Text { diff: diff.clone() });
+            cache.insert(key.clone(), ContentDiffReport::Text { diff });
         });
     }
-    if let Some(report) = &view.media_diff {
+    if let Some(report) = view.media_diff.take() {
         artifacts.media_cache.update(|cache| {
-            cache.insert(key, report.clone());
+            cache.insert(key, report);
         });
     }
 }

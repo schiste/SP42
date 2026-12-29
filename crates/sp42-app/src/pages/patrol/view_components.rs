@@ -1,10 +1,9 @@
 use std::collections::HashMap;
 
-use super::load_controller::LoadMode;
+use super::load_controller::{LoadMode, PatrolView};
 use super::revision_artifacts::{Artifact, DiffAction};
 use leptos::prelude::*;
 use sp42_core::{ContentDiffReport, MediaDiffReport, QueuedEdit, SessionActionKind};
-use sp42_patrol::LiveOperatorView;
 use sp42_ui::{
     ActionBarShell, ActionBarShellProps, Button, ButtonProps, ButtonSurface, DataPanel,
     DataPanelProps, Density, EmptyState, EmptyStateProps, FullscreenOverlay,
@@ -157,14 +156,14 @@ pub(super) fn HelpModal(
 pub(super) fn BackofficeModal(
     show_backoffice: ReadSignal<bool>,
     set_show_backoffice: WriteSignal<bool>,
-    view_data: ReadSignal<Option<LiveOperatorView>>,
+    view_data: ReadSignal<Option<PatrolView>>,
 ) -> impl IntoView {
     view! {
         {move || {
             if !show_backoffice.get() {
                 return ().into_any();
             }
-            let view = view_data.get();
+            let view = view_data.with(|loaded| loaded.as_ref().map(|view| view.backoffice.clone()));
             FullscreenOverlay(FullscreenOverlayProps::new(ui_children(move || {
                 view! {
                     {Inline(
@@ -181,13 +180,12 @@ pub(super) fn BackofficeModal(
                         }.into_any()))
                         .with_gap(Gap::Medium)
                     )}
-                        {if let Some(ref view) = view {
-                            let history_entries = view.action_history.entries.clone();
+                        {if let Some(view) = view {
                             view! {
                                 <PatrolScenarioPanel report=view.scenario_report.clone() />
-                                <PatrolSessionDigestPanel report=view.scenario_report.clone() />
-                                <ShellStatePanel model=view.shell_state.clone() />
-                                <ActionHistoryPanel history_entries=history_entries />
+                                <PatrolSessionDigestPanel report=view.scenario_report />
+                                <ShellStatePanel model=view.shell_state />
+                                <ActionHistoryPanel history_entries=view.history_entries />
                             }.into_any()
                         } else {
                             Text(
@@ -273,7 +271,7 @@ pub(super) fn SessionBar(
     queue_len: Memo<usize>,
     load_action: Action<LoadMode, ()>,
     namespace_fallback: ReadSignal<bool>,
-    view_data: ReadSignal<Option<LiveOperatorView>>,
+    view_data: ReadSignal<Option<PatrolView>>,
     load_error: ReadSignal<Option<String>>,
     action_status: ReadSignal<String>,
     set_show_help: WriteSignal<bool>,
@@ -284,7 +282,7 @@ pub(super) fn SessionBar(
             Tone::Danger
         } else if namespace_fallback.get() {
             Tone::Warning
-        } else if view_data.get().is_some() {
+        } else if view_data.with(Option::is_some) {
             Tone::Success
         } else {
             Tone::Warning
@@ -302,20 +300,22 @@ pub(super) fn SessionBar(
             )}
             {move || {
                 view_data
-                    .get()
-                    .map(|view| {
+                    .with(|loaded| loaded.as_ref().map(|view| {
+                        (view.wiki_id.clone(), view.username.clone(), view.queue_count)
+                    }))
+                    .map(|(wiki_id, username, queue_count)| {
                         view! {
                             {Text(TextProps::new(ui_children(move || {
-                                view! { {view.wiki_id.clone()} }.into_any()
+                                view! { {wiki_id} }.into_any()
                             })))}
                             {Text(TextProps::new(ui_children(move || {
                                 view! {
-                                    {view.auth.username.clone().unwrap_or_else(|| "-".to_string())}
+                                    {username.unwrap_or_else(|| "-".to_string())}
                                 }
                                 .into_any()
                             })))}
                             {Text(TextProps::new(ui_children(move || {
-                                view! { {format!("{} edits", view.queue.len())} }.into_any()
+                                view! { {format!("{queue_count} edits")} }.into_any()
                             })))}
                         }
                         .into_any()
@@ -540,7 +540,7 @@ pub(super) fn ActionFooter(
     view! {
         {move || {
             let decision = preflight.get();
-            if decision.is_some() || !queue.get().is_empty() {
+            if decision.is_some() || !queue.with(Vec::is_empty) {
                 let preflight = decision.unwrap_or_default();
                 ActionBarShell(ActionBarShellProps::new(ui_children(move || {
                     view! {

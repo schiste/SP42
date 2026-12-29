@@ -1106,7 +1106,8 @@ fn shared_local_access_token_is_gated_to_local_mode() {
 
     let mut local = test_state();
     local.deployment = test_deployment_for_mode(DeploymentMode::Local);
-    local.local_oauth = LocalOAuthConfig::load_from_candidates([env.clone()]);
+    local.local_oauth = LocalOAuthConfig::load_from_candidates([env.clone()])
+        .expect("load local credential fixture");
     assert_eq!(
         local.shared_local_access_token(),
         Some("secret-local-token")
@@ -1115,7 +1116,8 @@ fn shared_local_access_token_is_gated_to_local_mode() {
     for mode in [DeploymentMode::Vps, DeploymentMode::Desktop] {
         let mut state = test_state();
         state.deployment = test_deployment_for_mode(mode);
-        state.local_oauth = LocalOAuthConfig::load_from_candidates([env.clone()]);
+        state.local_oauth = LocalOAuthConfig::load_from_candidates([env.clone()])
+            .expect("load local credential fixture");
         assert_eq!(
             state.shared_local_access_token(),
             None,
@@ -1178,7 +1180,8 @@ async fn healthz_reports_ready_when_local_token_is_loaded() {
             .user_agent(sp42_core::branding::USER_AGENT)
             .build()
             .expect("reqwest client should build"),
-        local_oauth: LocalOAuthConfig::load_from_candidates([local_env_path.clone()]),
+        local_oauth: LocalOAuthConfig::load_from_candidates([local_env_path.clone()])
+            .expect("load local credential fixture"),
         runtime_storage_root: unique_test_temp_path("sp42-server-runtime-healthz"),
         ingestion_supervisor: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         capability_targets: CapabilityProbeTargets {
@@ -1687,7 +1690,8 @@ async fn capability_route_uses_injected_targets() {
             .user_agent(sp42_core::branding::USER_AGENT)
             .build()
             .expect("reqwest client should build"),
-        local_oauth: LocalOAuthConfig::load_from_candidates([local_env_path.clone()]),
+        local_oauth: LocalOAuthConfig::load_from_candidates([local_env_path.clone()])
+            .expect("load local credential fixture"),
         runtime_storage_root: unique_test_temp_path("sp42-server-runtime-capability"),
         ingestion_supervisor: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         capability_targets: CapabilityProbeTargets {
@@ -1757,7 +1761,8 @@ async fn live_operator_route_returns_canonical_operator_contract() {
             .user_agent(sp42_core::branding::USER_AGENT)
             .build()
             .expect("reqwest client should build"),
-        local_oauth: LocalOAuthConfig::load_from_candidates([local_env_path]),
+        local_oauth: LocalOAuthConfig::load_from_candidates([local_env_path])
+            .expect("load local credential fixture"),
         runtime_storage_root: runtime_root.clone(),
         ingestion_supervisor: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         capability_targets: CapabilityProbeTargets {
@@ -1850,7 +1855,8 @@ async fn live_operator_route_surfaces_cached_backlog_state() {
             .user_agent(sp42_core::branding::USER_AGENT)
             .build()
             .expect("reqwest client should build"),
-        local_oauth: LocalOAuthConfig::load_from_candidates([local_env_path]),
+        local_oauth: LocalOAuthConfig::load_from_candidates([local_env_path])
+            .expect("load local credential fixture"),
         runtime_storage_root: runtime_root.clone(),
         ingestion_supervisor: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         capability_targets: CapabilityProbeTargets {
@@ -2202,7 +2208,8 @@ async fn bootstrap_derives_username_and_scopes_from_validated_token() {
             .user_agent(sp42_core::branding::USER_AGENT)
             .build()
             .expect("reqwest client should build"),
-        local_oauth: LocalOAuthConfig::load_from_candidates([local_env_path]),
+        local_oauth: LocalOAuthConfig::load_from_candidates([local_env_path])
+            .expect("load local credential fixture"),
         runtime_storage_root: unique_test_temp_path("sp42-server-runtime-bootstrap"),
         ingestion_supervisor: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         capability_targets: CapabilityProbeTargets {

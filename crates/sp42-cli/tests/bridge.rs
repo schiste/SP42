@@ -1,36 +1,12 @@
 //! Exercise the real network runtime and authenticated CLI command using a
 //! loopback-only fake bridge. No Wikimedia credentials or writes are involved.
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::Command;
-use std::time::{Duration, Instant};
+mod fixtures;
 
 fn exchange(listener: &TcpListener, bootstrap: bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut socket = loop {
-        match listener.accept() {
-            Ok((socket, _)) => break socket,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                assert!(Instant::now() < deadline, "missing bridge request");
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(error) => panic!("accept failed: {error}"),
-        }
-    };
-    socket.set_nonblocking(false).unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let mut reader = BufReader::new(&socket);
-    let mut headers = Vec::new();
-    loop {
-        let mut line = String::new();
-        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
-        if line == "\r\n" {
-            break;
-        }
-        headers.push(line.trim_end().to_ascii_lowercase());
-    }
+    let (mut reader, headers) = fixtures::read_request(listener);
     let size = headers
         .iter()
         .find_map(|h| h.strip_prefix("content-length: "))
@@ -57,7 +33,7 @@ fn exchange(listener: &TcpListener, bootstrap: bool) {
             serde_json::from_slice(&bytes).unwrap();
         ("", serde_json::json!({"accepted":true,"wiki_id":request.wiki_id,"rev_id":request.rev_id,"kind":request.kind}).to_string())
     };
-    write!(socket, "HTTP/1.1 200 OK\r\n{cookie}Content-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{body}", body.len()).unwrap();
+    write!(reader.get_mut(), "HTTP/1.1 200 OK\r\n{cookie}Content-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{body}", body.len()).unwrap();
 }
 
 #[test]

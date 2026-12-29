@@ -1,9 +1,15 @@
 use std::fmt;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use sp42_core::{LocalOAuthConfigStatus, LocalOAuthSourceReport};
+
+use crate::runtime_status::file_lock::{require_regular_or_missing, try_lock};
+
+#[cfg(test)]
+mod credentials_tests;
 
 const LOCAL_ENV_FILE_NAME: &str = ".env.wikimedia.local";
 const FALLBACK_ENV_FILE_NAME: &str = ".env";
@@ -153,9 +159,7 @@ pub fn write_local_credentials(updates: &[(String, String)]) -> std::io::Result<
     }
 
     let target = target_env_path()?;
-    let existing = read_credential_file(&target)?;
-    let merged = merge_env(&existing, updates);
-    write_credential_file(&target, &merged)?;
+    merge_credentials_at(&target, updates)?;
 
     Ok(target.file_name().map_or_else(
         || LOCAL_ENV_FILE_NAME.to_string(),
@@ -163,22 +167,61 @@ pub fn write_local_credentials(updates: &[(String, String)]) -> std::io::Result<
     ))
 }
 
-fn read_credential_file(target: &Path) -> std::io::Result<String> {
-    match fs::read_to_string(target) {
-        Ok(contents) => Ok(contents),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(error) => Err(error),
+fn lock_credentials(target: &Path) -> io::Result<fs::File> {
+    let path = target.with_file_name(".env.wikimedia.lock.local");
+    let start = Instant::now();
+    loop {
+        match try_lock(&path) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if start.elapsed() >= Duration::from_secs(5) {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
     }
 }
 
-/// Update an existing `.env.wikimedia.local` in place, otherwise create one in
-/// the current working directory (the repo root under `dev-local.sh`).
+fn merge_credentials_at(target: &Path, updates: &[(String, String)]) -> io::Result<()> {
+    let _lease = lock_credentials(target)?;
+    let existing = read_credential_file(target)?;
+    write_credential_file(target, &merge_env(&existing, updates))
+}
+
+fn read_credential_file(target: &Path) -> io::Result<String> {
+    require_regular_or_missing(target)?;
+    let mut file = match fs::File::open(target) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(error) => return Err(error),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // A replaced name must not let an unrelated file enter the merge.
+        let opened = file.metadata()?;
+        let named = fs::symlink_metadata(target)?;
+        if !named.is_file() || opened.dev() != named.dev() || opened.ino() != named.ino() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "credential file changed during open",
+            ));
+        }
+    }
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)?;
+    Ok(contents)
+}
+
+/// Use the existing local file or create one in the working directory.
 fn target_env_path() -> io::Result<PathBuf> {
     for candidate in candidate_paths()? {
-        if candidate.file_name().and_then(|name| name.to_str()) == Some(LOCAL_ENV_FILE_NAME)
-            && candidate.try_exists()?
-        {
-            return Ok(candidate);
+        if candidate.file_name().and_then(|name| name.to_str()) == Some(LOCAL_ENV_FILE_NAME) {
+            require_regular_or_missing(&candidate)?;
+            if candidate.try_exists()? {
+                return Ok(candidate);
+            }
         }
     }
     Ok(std::env::current_dir()?.join(LOCAL_ENV_FILE_NAME))
@@ -225,19 +268,32 @@ fn push_env_line(out: &mut String, key: &str, value: &str) {
 
 fn write_credential_file(path: &Path, contents: &str) -> io::Result<()> {
     #[cfg(unix)]
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
 
     let mut options = fs::OpenOptions::new();
-    options.create(true).write(true).truncate(false);
+    options.create_new(true).write(true);
     #[cfg(unix)]
     options.mode(0o600);
-    let mut file = options.open(path)?;
-    // Existing files ignore the creation mode. Secure the same handle before replacing data.
-    #[cfg(unix)]
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    file.set_len(0)?;
-    file.write_all(contents.as_bytes())?;
-    file.sync_all()
+
+    let temp = path.with_file_name(format!(
+        ".env.wikimedia.{:032x}.local",
+        rand::random::<u128>()
+    ));
+    let mut file = options.open(&temp)?;
+    let result = file
+        .write_all(contents.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    let result = result
+        .and_then(|()| require_regular_or_missing(path))
+        .and_then(|()| fs::rename(&temp, path));
+    if result.is_err()
+        && let Err(error) = fs::remove_file(&temp)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        tracing::error!(kind = ?error.kind(), "failed to remove private credential temporary");
+    }
+    result
 }
 
 fn parse_local_env(contents: &str, source_path: Option<PathBuf>) -> LocalOAuthConfig {

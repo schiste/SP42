@@ -31,12 +31,12 @@ use tracing::{info, warn};
 
 use crate::coordination::CoordinationEnvelope;
 
-use crate::citation_routes::fetch_latest_revid;
 use crate::config_for_state_wiki;
 use crate::http_errors::unauthorized_error;
 use crate::runtime_adapters::BearerHttpClient;
 use crate::session_runtime::{current_session_snapshot, validate_csrf_header};
 use crate::state::{AppState, ReviewSessionEntry, SharedReviewSessions};
+use crate::wiki_reads::fetch_latest_revid;
 
 /// Default server-side wait when a poll request does not bound it.
 pub(crate) const POLL_WAIT_DEFAULT_MS: u64 = 25_000;

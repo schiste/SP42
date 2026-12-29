@@ -1521,6 +1521,38 @@ fn operator_endpoint_manifest_contains_core_endpoints() {
 }
 
 #[test]
+fn oauth_grants_match_and_callback_keeps_the_pending_redirect() {
+    let path = temp_local_env_file("WIKIMEDIA_CLIENT_APPLICATION_KEY=fixture\n");
+    let mut state = test_state();
+    state.local_oauth = LocalOAuthConfig::load_from_candidates([path.clone()]).expect("fixture");
+    std::fs::remove_file(&path).expect("remove fixture");
+    std::fs::remove_dir(path.parent().expect("directory")).expect("remove directory");
+    let login = crate::oauth_runtime::oauth_client_config_for_request(
+        &state,
+        "https://login.example.org",
+        "frwiki",
+    )
+    .expect("login");
+    let pending = crate::state::PendingOAuthLogin {
+        wiki_id: "frwiki".into(),
+        state: "state".into(),
+        verifier: "verifier".into(),
+        redirect_uri: "https://callback.example.org/original".into(),
+        redirect_after_login: "/".into(),
+        expires_at_ms: 10,
+    };
+    let callback =
+        crate::oauth_runtime::oauth_client_config_from_pending(&state, &pending).expect("callback");
+    assert_eq!(login.scopes, ["basic", "editpage", "patrol", "rollback"]);
+    assert_eq!(login.scopes, callback.scopes);
+    assert_eq!(
+        login.redirect_uri.path(),
+        sp42_core::routes::AUTH_CALLBACK_PATH
+    );
+    assert_eq!(callback.redirect_uri.as_str(), pending.redirect_uri);
+}
+
+#[test]
 fn public_base_url_accepts_loopback_host() {
     let mut headers = HeaderMap::new();
     headers.insert(

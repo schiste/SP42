@@ -248,19 +248,26 @@ pub(crate) async fn get_auth_session(
     Json(auth_session_view(&state, &headers, true).await)
 }
 
+async fn clear_checked_session(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<axum::http::HeaderValue, (StatusCode, Json<serde_json::Value>)> {
+    if session_cookie_value(headers).is_some() {
+        let session = require_session_csrf(state, headers).await?;
+        state.sessions.write().await.remove(&session.session_id);
+        info!("cleared bridge session");
+    }
+    Ok(expired_session_cookie_header(state))
+}
+
 pub(crate) async fn post_auth_logout(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    if let Some(session_id) = session_cookie_value(&headers) {
-        require_session_csrf(&state, &headers).await?;
-        let mut sessions = state.sessions.write().await;
-        sessions.remove(&session_id);
-    }
-
+    let expired = clear_checked_session(&state, &headers).await?;
     Ok((
         StatusCode::OK,
-        [(SET_COOKIE, expired_session_cookie_header(&state))],
+        [(SET_COOKIE, expired)],
         Json(auth_session_view_without_session(&state)),
     ))
 }
@@ -444,16 +451,10 @@ pub(crate) async fn delete_session(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    if let Some(session_id) = session_cookie_value(&headers) {
-        require_session_csrf(&state, &headers).await?;
-        let mut sessions = state.sessions.write().await;
-        sessions.remove(&session_id);
-        info!("cleared local dev-auth session");
-    }
-
+    let expired = clear_checked_session(&state, &headers).await?;
     Ok((
         StatusCode::OK,
-        [(SET_COOKIE, expired_session_cookie_header(&state))],
+        [(SET_COOKIE, expired)],
         Json(to_status(
             None,
             state.shared_local_access_token().is_some(),

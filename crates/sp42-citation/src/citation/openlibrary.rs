@@ -423,40 +423,68 @@ pub async fn resolve_book_source<C>(client: &C, book: &BookSource) -> BookResolu
 where
     C: HttpClient + ?Sized,
 {
-    let mut failure: Option<String> = None;
+    resolve_for_page(client, book, &super::concurrency::PageLookups::default()).await
+}
+
+pub(super) async fn resolve_for_page<C: HttpClient + ?Sized>(
+    client: &C,
+    book: &BookSource,
+    lookups: &super::concurrency::PageLookups<BookResolutionOutcome>,
+) -> BookResolutionOutcome {
+    let mut failure = None;
     for identifier in &book.identifiers {
-        let response = match client
-            .execute(build_catalog_lookup_request(identifier))
+        // serial-io: The first catalog hit in template order decides the exact edition.
+        match lookups
+            .read(
+                bibkey(identifier),
+                resolve_identifier(client, identifier),
+                |_| true,
+            )
             .await
         {
-            Ok(response) => response,
-            Err(error) => {
-                failure.get_or_insert_with(|| error.to_string());
-                continue;
-            }
-        };
-        if !(200..300).contains(&response.status) {
-            failure.get_or_insert_with(|| format!("catalog lookup returned {}", response.status));
-            continue;
-        }
-        match decode_catalog_lookup(identifier, &response.body) {
-            Err(_) => {
-                failure.get_or_insert_with(|| "invalid catalog lookup response".to_string());
-            }
-            Ok(None) => {} // A clean miss. Try the next identifier.
-            Ok(Some(edition)) => {
-                let scan = fetch_scan_availability(client, identifier).await;
-                return BookResolutionOutcome::Resolved {
-                    identifier: identifier.clone(),
-                    edition: Box::new(edition),
-                    scan,
-                };
+            hit @ BookResolutionOutcome::Resolved { .. } => return hit,
+            BookResolutionOutcome::NotFound => {}
+            BookResolutionOutcome::LookupFailed { message } => {
+                failure.get_or_insert(message);
             }
         }
     }
     match failure {
         Some(message) => BookResolutionOutcome::LookupFailed { message },
         None => BookResolutionOutcome::NotFound,
+    }
+}
+
+async fn resolve_identifier<C: HttpClient + ?Sized>(
+    client: &C,
+    identifier: &BookIdentifier,
+) -> BookResolutionOutcome {
+    let response = match client
+        .execute(build_catalog_lookup_request(identifier))
+        .await
+    {
+        Ok(response) => response,
+        Err(error) => {
+            return BookResolutionOutcome::LookupFailed {
+                message: error.to_string(),
+            };
+        }
+    };
+    if !(200..300).contains(&response.status) {
+        return BookResolutionOutcome::LookupFailed {
+            message: format!("catalog lookup returned {}", response.status),
+        };
+    }
+    match decode_catalog_lookup(identifier, &response.body) {
+        Err(_) => BookResolutionOutcome::LookupFailed {
+            message: "invalid catalog lookup response".to_string(),
+        },
+        Ok(None) => BookResolutionOutcome::NotFound,
+        Ok(Some(edition)) => BookResolutionOutcome::Resolved {
+            identifier: identifier.clone(),
+            edition: Box::new(edition),
+            scan: fetch_scan_availability(client, identifier).await,
+        },
     }
 }
 

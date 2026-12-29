@@ -17,15 +17,16 @@
 //!   `SourceUnavailable`): the source was searched and yielded no passage.
 
 use std::collections::BTreeMap;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
+use super::concurrency::{BodyBudget, PageLookups};
 use crate::citation::verify::sha256_hex;
 use crate::types::{HttpMethod, HttpRequest};
-use sp42_types::HttpClient;
+use sp42_types::{HttpClient, HttpClientError, HttpResponse};
 
 /// The archive.org item-metadata endpoint (read-only; names the item's
 /// designated `server` and `dir` the full-text search runs on).
@@ -310,8 +311,45 @@ pub async fn prepare_book_grounding<C>(
 where
     C: HttpClient + ?Sized,
 {
+    prepare_for_page(client, ocaid, claim, cited_page, &ScanReads::default()).await
+}
+
+#[derive(Default)]
+pub(super) struct ScanReads {
+    responses: PageLookups<Result<Arc<HttpResponse>, HttpClientError>>,
+    budget: BodyBudget,
+}
+
+impl ScanReads {
+    // These are public, headerless GETs. Share the raw result including misses
+    // and transport failures. Select the cited page separately for each claim.
+    async fn read<C: HttpClient + ?Sized>(
+        &self,
+        client: &C,
+        request: HttpRequest,
+    ) -> Result<Arc<HttpResponse>, HttpClientError> {
+        self.responses
+            .read(
+                request.url.to_string(),
+                async { client.execute(request).await.map(Arc::new) },
+                |result| {
+                    self.budget
+                        .reserve(result.as_ref().map_or(0, |r| r.body.len()))
+                },
+            )
+            .await
+    }
+}
+
+pub(super) async fn prepare_for_page<C: HttpClient + ?Sized>(
+    client: &C,
+    ocaid: &str,
+    claim: &str,
+    cited_page: Option<&str>,
+    reads: &ScanReads,
+) -> BookGroundingPreparation {
     // 1. Item metadata: where does this item's full-text search run?
-    let metadata_response = match client.execute(build_item_metadata_request(ocaid)).await {
+    let metadata_response = match reads.read(client, build_item_metadata_request(ocaid)).await {
         Ok(response) => response,
         Err(error) => {
             return BookGroundingPreparation::Unreachable {
@@ -342,7 +380,7 @@ where
             detail: "search server unusable",
         };
     };
-    let search_response = match client.execute(request).await {
+    let search_response = match reads.read(client, request).await {
         Ok(response) => response,
         Err(error) => {
             return BookGroundingPreparation::Unreachable {

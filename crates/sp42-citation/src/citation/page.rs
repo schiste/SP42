@@ -1,17 +1,17 @@
 //! Page-level verification: request, orchestrator output report, and stats.
 
 use crate::citation::citoid::CitoidMetadata;
-use crate::citation::concurrency::map_with_concurrency;
+use crate::citation::concurrency::{MAX_PREFETCH_CACHE_BYTES, PageLookups, map_with_concurrency};
 pub use crate::citation::contracts::PageVerificationRequest;
 use crate::citation::extract::{
     BlockFailure, BookUseSite, CitationUseSite, ExtractOutcome, SkippedReason, SkippedRef,
 };
 use crate::citation::openlibrary::{
     BookResolution, BookResolutionOutcome, OpenLibraryEdition, build_catalog_lookup_request,
-    resolve_book_source,
+    resolve_for_page,
 };
 use crate::citation::search_inside::{
-    BookGroundingPreparation, extract_ocaid, prepare_book_grounding, scan_deep_link,
+    BookGroundingPreparation, ScanReads, extract_ocaid, prepare_for_page, scan_deep_link,
 };
 use crate::citation::verdict::{CitationVerdict, SupportLevel};
 use crate::citation::verify::{
@@ -23,12 +23,6 @@ use crate::citation::verify::{
 use crate::errors::CitationVerificationError;
 use sp42_types::{Clock, HttpClient, ModelClient, ModelRef};
 use std::collections::{HashMap, HashSet};
-
-/// Cap on the total bytes of prefetched source bodies retained at once during a page run.
-/// Beyond this, distinct sources are no longer cached up front (they are fetched per use-site
-/// instead), bounding peak memory on citation-heavy pages independent of the citation count.
-/// Sized to comfortably hold a typical page's HTML sources while capping a pathological one.
-const MAX_PREFETCH_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Bytes a prefetched source retains in the page cache: the extracted text plus the
 /// pre-extraction HTML kept for the usability gate. `raw_html` can dwarf `text` on
@@ -573,13 +567,19 @@ where
     }
 }
 
+struct BookReads<'a, C: ?Sized> {
+    client: &'a C,
+    identifiers: PageLookups<BookResolutionOutcome>,
+    scans: ScanReads,
+}
+
 /// Ground and judge one resolved book claim against its exact-edition scan:
 /// search-inside snippets become the source body for the existing verifier
 /// (with the scoped short-body bypass), and every degraded outcome maps onto
 /// the ADR-0007 split (`SourceUnavailable` vs `not_supported`).
 #[allow(clippy::too_many_arguments)] // https://github.com/schiste/SP42 injected edges + site, same trade-off as verify_citation_use_site
 async fn ground_resolved_book<C, M>(
-    fetch_client: &C,
+    reads: &BookReads<'_, C>,
     model_client: &M,
     clock: &dyn Clock,
     panel: &[ModelRef],
@@ -593,11 +593,12 @@ where
     C: HttpClient + ?Sized,
     M: ModelClient + ?Sized,
 {
-    let preparation = prepare_book_grounding(
-        fetch_client,
+    let preparation = prepare_for_page(
+        reads.client,
         ocaid,
         &site.claim,
         site.book.cited_page.as_deref(),
+        &reads.scans,
     )
     .await;
     let scan_url = |page_number: Option<u32>, query: &str| -> url::Url {
@@ -612,7 +613,7 @@ where
     match preparation {
         BookGroundingPreparation::Body(body) => {
             judge_book_snippets(
-                fetch_client,
+                reads.client,
                 model_client,
                 clock,
                 panel,
@@ -691,7 +692,7 @@ where
 /// is searchable, honest `SourceUnavailable` otherwise) or the refined skip
 /// when no catalog record was found.
 async fn verify_book_use_site<C, M>(
-    fetch_client: &C,
+    reads: &BookReads<'_, C>,
     model_client: &M,
     clock: &dyn Clock,
     panel: &[ModelRef],
@@ -703,7 +704,7 @@ where
     C: HttpClient + ?Sized,
     M: ModelClient + ?Sized,
 {
-    let outcome = resolve_book_source(fetch_client, &site.book).await;
+    let outcome = resolve_for_page(reads.client, &site.book, &reads.identifiers).await;
     let mut resolution = BookResolution {
         ref_id: site.ref_id.clone(),
         block_ordinal: site.block_ordinal,
@@ -744,7 +745,7 @@ where
                 });
             if let Some(ocaid) = groundable_ocaid {
                 ground_resolved_book(
-                    fetch_client,
+                    reads,
                     model_client,
                     clock,
                     panel,
@@ -947,17 +948,24 @@ where
         }
     }
 
+    drop(bodies);
+
     // 3. Book citations (PRD-0009 Layers 1+2): resolve each against Open
     // Library, ground resolved books in their exact-edition scan's
     // search-inside snippets, and refine the skip for unresolved ones.
     // Read-only against two third-party hosts; concurrency stays low out of
     // REST politeness (ADR-0015 sizes third-party REST fan-out at <= 3).
+    let book_reads = BookReads {
+        client: fetch_client,
+        identifiers: PageLookups::default(),
+        scans: ScanReads::default(),
+    };
     let page_ref = page;
     let book_options = &options;
     let book_results =
         map_with_concurrency(book_use_sites, page_concurrency.clamp(1, 3), |site, _| {
             verify_book_use_site(
-                fetch_client,
+                &book_reads,
                 model_client,
                 clock,
                 panel,
@@ -1339,6 +1347,131 @@ mod orchestrator_tests {
             headers: std::collections::BTreeMap::new(),
             body: body.as_bytes().to_vec(),
         }
+    }
+
+    struct CountingClient {
+        responses: StubHttpClient,
+        urls: std::sync::Mutex<Vec<url::Url>>,
+    }
+
+    impl CountingClient {
+        fn new(
+            responses: impl IntoIterator<Item = Result<HttpResponse, sp42_types::HttpClientError>>,
+        ) -> Self {
+            Self {
+                responses: StubHttpClient::new(responses),
+                urls: std::sync::Mutex::default(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl HttpClient for CountingClient {
+        async fn execute(
+            &self,
+            request: sp42_types::HttpRequest,
+        ) -> Result<HttpResponse, sp42_types::HttpClientError> {
+            self.urls.lock().unwrap().push(request.url.clone());
+            self.responses.execute(request).await
+        }
+    }
+
+    #[test]
+    fn book_lookups_share_records_but_keep_claims_and_cited_pages_distinct() {
+        let mut extract = extract_use_sites(&[book_block(Some("42"))], &page());
+        let mut second = extract.book_use_sites[0].clone();
+        second.ref_id = "second".into();
+        second.use_site_ordinal = 1;
+        second.book.cited_page = Some("51".into());
+        let mut third = second.clone();
+        third.ref_id = "third".into();
+        third.use_site_ordinal = 2;
+        third.claim = "Different claim about school and books.".into();
+        extract.book_use_sites.extend([second, third]);
+
+        let http = CountingClient::new([
+            Ok(response(r#"{"ISBN:9780140328721":{"title":"Matilda"}}"#)),
+            Ok(response(
+                r#"{"items":[{"match":"exact","itemURL":"https://archive.org/details/matilda00dahl"}]}"#,
+            )),
+            Ok(response(
+                r#"{"server":"ia800300.us.archive.org","dir":"/12/items/matilda00dahl","metadata":{"mediatype":"texts"}}"#,
+            )),
+            Ok(response(
+                r#"{"indexed":true,"matches":[{"text":"good and loving","par":[{"page":42}]},{"text":"good and loving","par":[{"page":51}]}]}"#,
+            )),
+            Ok(response(r#"{"indexed":true,"matches":[]}"#)),
+        ]);
+        let model = StubModelClient::new((0..2).map(|_| {
+            Ok(completion(
+                r#"{"verdict":"SUPPORTED","quote":"good and loving"}"#,
+            ))
+        }));
+        let report = futures::executor::block_on(verify_page(
+            &http,
+            &model,
+            &FixedClock::new(0),
+            &[model_ref()],
+            &page(),
+            extract,
+            VerifyOptions::default(),
+            8,
+        ));
+        let urls = http.urls.lock().unwrap();
+        assert_eq!(
+            urls.len(),
+            5,
+            "one catalog, scan, item and two distinct searches"
+        );
+        assert_ne!(urls[3], urls[4]);
+        assert_eq!(report.stats.books_resolved, 3);
+        assert_eq!(report.stats.supported, 2);
+        assert_eq!(report.stats.not_supported, 1);
+        assert_eq!(
+            report
+                .findings
+                .iter()
+                .map(|finding| (
+                    finding.ref_id.as_str(),
+                    finding.book_scan.as_ref().unwrap().scanned_page
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("cite_book", Some(42)),
+                ("second", Some(51)),
+                ("third", None)
+            ]
+        );
+    }
+
+    #[test]
+    fn repeated_book_misses_and_failures_are_shared_only_within_the_page() {
+        let mut extract = extract_use_sites(&[book_block(None)], &page());
+        let mut second = extract.book_use_sites[0].clone();
+        second.ref_id = "second".into();
+        second.use_site_ordinal = 1;
+        extract.book_use_sites.push(second);
+        let http = CountingClient::new([
+            Ok(response("{}")),
+            Err(sp42_types::HttpClientError::Transport {
+                message: "offline".into(),
+            }),
+        ]);
+        let verify = || {
+            futures::executor::block_on(verify_page(
+                &http,
+                &StubModelClient::new([]),
+                &FixedClock::new(0),
+                &[model_ref()],
+                &page(),
+                extract.clone(),
+                VerifyOptions::default(),
+                1,
+            ))
+        };
+        assert_eq!(verify().stats.books_not_found, 2);
+        assert_eq!(verify().stats.book_lookups_failed, 2);
+        assert_eq!(http.urls.lock().unwrap().len(), 2);
     }
 
     #[test]

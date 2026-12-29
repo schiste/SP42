@@ -5,7 +5,9 @@
 //! fan-out in [`crate::citation::verify`] uses it to call each model concurrently while
 //! capping load on the inference endpoint.
 
+use std::collections::HashMap;
 use std::future::Future;
+use std::sync::{Arc, Mutex};
 
 use futures::stream::{self, StreamExt};
 
@@ -23,12 +25,77 @@ where
     F: Fn(T, usize) -> Fut,
     Fut: Future<Output = R>,
 {
-    let effective = limit.max(1);
-    stream::iter(items.into_iter().enumerate())
-        .map(move |(index, item)| f(item, index))
-        .buffered(effective)
-        .collect::<Vec<R>>()
-        .await
+    let mut completed = stream::iter(items.into_iter().enumerate())
+        .map(move |(index, item)| {
+            let job = f(item, index);
+            async move { (index, job.await) }
+        })
+        .buffer_unordered(limit.max(1))
+        .collect::<Vec<_>>()
+        .await;
+    completed.sort_unstable_by_key(|(index, _)| *index);
+    completed.into_iter().map(|(_, result)| result).collect()
+}
+
+// Each phase drops its retained bodies before the next phase starts. Active
+// requests additionally need at most one response per in-flight slot.
+pub(super) const MAX_PREFETCH_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Default)]
+pub(super) struct BodyBudget(std::sync::atomic::AtomicUsize);
+
+impl BodyBudget {
+    pub(super) fn reserve(&self, bytes: usize) -> bool {
+        use std::sync::atomic::Ordering;
+        self.0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(bytes)
+                    .filter(|total| *total <= MAX_PREFETCH_CACHE_BYTES)
+            })
+            .is_ok()
+    }
+}
+
+// Only wait for a matching read. A cancelled initializer leaves an empty slot
+// for the next caller. The outer map is never locked across a network await.
+type Slot<T> = Arc<futures::lock::Mutex<Option<T>>>;
+
+pub(super) struct PageLookups<T> {
+    slots: Mutex<HashMap<String, Slot<T>>>,
+}
+
+impl<T> Default for PageLookups<T> {
+    fn default() -> Self {
+        Self {
+            slots: Mutex::default(),
+        }
+    }
+}
+
+impl<T: Clone> PageLookups<T> {
+    pub(super) async fn read(
+        &self,
+        key: String,
+        load: impl Future<Output = T>,
+        retain: impl FnOnce(&T) -> bool,
+    ) -> T {
+        let slot = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(key)
+            .or_default()
+            .clone();
+        let mut value = slot.lock().await;
+        if let Some(result) = &*value {
+            return result.clone();
+        }
+        let result = load.await;
+        if retain(&result) {
+            *value = Some(result.clone());
+        }
+        result
+    }
 }
 
 #[cfg(test)]
@@ -50,6 +117,28 @@ mod tests {
             |item, index| async move { (index, item * item) },
         ));
         assert_eq!(result, vec![(0, 100), (1, 400), (2, 900)]);
+    }
+
+    #[test]
+    fn stalled_first_item_does_not_hold_a_completed_slot() {
+        let started = AtomicUsize::new(0);
+        let work = map_with_concurrency(0..4, 2, |index, _| {
+            let started = &started;
+            async move {
+                started.fetch_add(1, Ordering::SeqCst);
+                if index == 0 {
+                    std::future::pending::<()>().await;
+                }
+            }
+        });
+        // Poll once, without sleeping or deadlocking if ordered buffering regresses.
+        let mut work = std::pin::pin!(work);
+        assert!(
+            work.as_mut()
+                .poll(&mut Context::from_waker(std::task::Waker::noop()))
+                .is_pending()
+        );
+        assert_eq!(started.load(Ordering::SeqCst), 4);
     }
 
     #[test]

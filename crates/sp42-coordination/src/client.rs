@@ -7,16 +7,32 @@ use crate::messages::{
 };
 use crate::{decode_message, encode_message};
 use sp42_platform::Action;
-use sp42_types::{WebSocket, WebSocketFrame};
+use sp42_types::{WebSocket, WebSocketError, WebSocketFrame};
+
+enum Connection {
+    Open,
+    Closed,
+}
 
 pub struct CoordinationClient<S> {
     socket: S,
+    connection: Connection,
 }
 
 impl<S> CoordinationClient<S> {
     #[must_use]
     pub fn new(socket: S) -> Self {
-        Self { socket }
+        Self {
+            socket,
+            connection: Connection::Open,
+        }
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        match self.connection {
+            Connection::Open => false,
+            Connection::Closed => true,
+        }
     }
 
     #[must_use]
@@ -158,18 +174,21 @@ where
     pub async fn receive_message(
         &mut self,
     ) -> Result<Option<CoordinationMessage>, CoordinationError> {
-        let Some(frame) = self.socket.receive().await? else {
+        if self.is_closed() {
             return Ok(None);
-        };
+        }
 
-        match frame {
-            WebSocketFrame::Binary(bytes) => decode_message(&bytes)
+        match self.socket.receive().await? {
+            Some(WebSocketFrame::Binary(bytes)) => decode_message(&bytes)
                 .map(Some)
                 .map_err(CoordinationError::from),
-            WebSocketFrame::Text(text) => decode_message(text.as_bytes())
+            Some(WebSocketFrame::Text(text)) => decode_message(text.as_bytes())
                 .map(Some)
                 .map_err(CoordinationError::from),
-            WebSocketFrame::Close => Ok(None),
+            Some(WebSocketFrame::Close) | None => {
+                self.connection = Connection::Closed;
+                Ok(None)
+            }
         }
     }
 
@@ -177,6 +196,12 @@ where
         &mut self,
         message: CoordinationMessage,
     ) -> Result<(), CoordinationError> {
+        if self.is_closed() {
+            return Err(WebSocketError::Transport {
+                message: "coordination stream is closed".into(),
+            }
+            .into());
+        }
         let payload = encode_message(&message)?;
         self.socket.send(WebSocketFrame::Binary(payload)).await?;
         Ok(())

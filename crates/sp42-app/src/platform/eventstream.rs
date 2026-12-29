@@ -119,6 +119,8 @@ pub struct EventStreamHandle {
 #[cfg(target_arch = "wasm32")]
 impl Drop for EventStreamHandle {
     fn drop(&mut self) {
+        self.source.set_onmessage(None);
+        self.source.set_onerror(None);
         self.source.close();
     }
 }

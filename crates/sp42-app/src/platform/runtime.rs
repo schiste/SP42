@@ -1,10 +1,13 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use base64::Engine as _;
 use futures::channel::oneshot;
+use futures::future::{Either, select};
+use send_wrapper::SendWrapper;
 use sp42_types::{
     Clock, EventSource, EventSourceError, HttpClient, HttpClientError, HttpMethod, HttpRequest,
     HttpResponse, Rng, ServerSentEvent, Storage, StorageError, WebSocket, WebSocketError,
@@ -22,53 +25,33 @@ pub struct BrowserHttpClient;
 #[async_trait]
 impl HttpClient for BrowserHttpClient {
     async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpClientError> {
-        let (sender, receiver) = oneshot::channel();
+        let (mut sender, receiver) = oneshot::channel();
 
+        // The trait future is Send, while fetch and its signal live on the JS thread.
         wasm_bindgen_futures::spawn_local(async move {
-            let result =
-                async {
-                    let mut builder = match request.method {
-                        HttpMethod::Get => gloo_net::http::Request::get(request.url.as_ref()),
-                        HttpMethod::Post => gloo_net::http::Request::post(request.url.as_ref()),
-                        HttpMethod::Put => gloo_net::http::Request::put(request.url.as_ref()),
-                        HttpMethod::Patch => gloo_net::http::Request::patch(request.url.as_ref()),
-                        HttpMethod::Delete => gloo_net::http::Request::delete(request.url.as_ref()),
-                    };
-
-                    for (key, value) in &request.headers {
-                        builder = builder.header(key, value);
-                    }
-
-                    let response = if request.body.is_empty() {
-                        builder.send().await
-                    } else {
-                        builder
-                            .body(request.body.clone())
-                            .map_err(|error| HttpClientError::Transport {
-                                message: error.to_string(),
-                            })?
-                            .send()
-                            .await
-                    }
-                    .map_err(|error| HttpClientError::Transport {
-                        message: error.to_string(),
-                    })?;
-
-                    let status = response.status();
-                    let body = response.binary().await.map_err(|error| {
-                        HttpClientError::InvalidResponse {
-                            message: error.to_string(),
-                        }
-                    })?;
-
-                    Ok(HttpResponse {
-                        status,
-                        headers: BTreeMap::new(),
-                        body,
-                    })
+            let result = if matches!(request.method, HttpMethod::Get) {
+                if sender.is_canceled() {
+                    return;
                 }
-                .await;
-
+                let Ok(controller) = web_sys::AbortController::new() else {
+                    let _ = sender.send(Err(HttpClientError::Transport {
+                        message: "cannot create abort controller".to_string(),
+                    }));
+                    return;
+                };
+                let fetch = fetch_response(request, Some(controller.signal()));
+                futures::pin_mut!(fetch);
+                match select(sender.cancellation(), fetch).await {
+                    Either::Left(_) => {
+                        controller.abort();
+                        return;
+                    }
+                    Either::Right((result, _)) => result,
+                }
+            } else {
+                // A submitted write can still succeed after its caller leaves.
+                fetch_response(request, None).await
+            };
             let _ = sender.send(result);
         });
 
@@ -76,6 +59,48 @@ impl HttpClient for BrowserHttpClient {
             message: "browser request task was cancelled".to_string(),
         })?
     }
+}
+
+async fn fetch_response(
+    request: HttpRequest,
+    signal: Option<web_sys::AbortSignal>,
+) -> Result<HttpResponse, HttpClientError> {
+    use gloo_net::http::Request;
+    let url = request.url.as_ref();
+    let mut builder = match request.method {
+        HttpMethod::Get => Request::get(url),
+        HttpMethod::Post => Request::post(url),
+        HttpMethod::Put => Request::put(url),
+        HttpMethod::Patch => Request::patch(url),
+        HttpMethod::Delete => Request::delete(url),
+    }
+    .abort_signal(signal.as_ref());
+
+    for (key, value) in &request.headers {
+        builder = builder.header(key, value);
+    }
+    let transport = |error: gloo_net::Error| HttpClientError::Transport {
+        message: error.to_string(),
+    };
+    let response = if request.body.is_empty() {
+        builder.send().await
+    } else {
+        builder.body(request.body).map_err(transport)?.send().await
+    }
+    .map_err(transport)?;
+
+    let status = response.status();
+    let body = response
+        .binary()
+        .await
+        .map_err(|error| HttpClientError::InvalidResponse {
+            message: error.to_string(),
+        })?;
+    Ok(HttpResponse {
+        status,
+        headers: BTreeMap::new(),
+        body,
+    })
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -216,16 +241,28 @@ impl Storage for VolatileBrowserStorage {
     }
 }
 
-#[derive(Debug, Clone)]
+// Keep JS resources on their browser thread. Clones share a single lease and
+// the callbacks retain only their inbox, never the handle that owns them.
+#[derive(Clone)]
 pub struct BrowserEventSource {
-    id: u64,
-    queue: Arc<Mutex<VecDeque<Result<ServerSentEvent, EventSourceError>>>>,
+    handle: Arc<SendWrapper<RefCell<BrowserEventSourceHandle>>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BrowserWebSocket {
-    id: u64,
-    queue: Arc<Mutex<VecDeque<Result<WebSocketFrame, WebSocketError>>>>,
+    handle: Arc<SendWrapper<BrowserWebSocketHandle>>,
+}
+
+impl std::fmt::Debug for BrowserEventSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrowserEventSource").finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for BrowserWebSocket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrowserWebSocket").finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -239,25 +276,52 @@ pub struct RuntimeEnvironmentStatus {
     pub volatile_storage: &'static str,
 }
 
-thread_local! {
-    static NEXT_RUNTIME_HANDLE_ID: Cell<u64> = const { Cell::new(1) };
-    static EVENT_SOURCE_HANDLES: RefCell<BTreeMap<u64, BrowserEventSourceHandle>> = const {
-        RefCell::new(BTreeMap::new())
-    };
-    static WEB_SOCKET_HANDLES: RefCell<BTreeMap<u64, BrowserWebSocketHandle>> = const {
-        RefCell::new(BTreeMap::new())
-    };
+// A slow consumer sees the retained prefix, then one explicit error per gap.
+// Reserve space beyond the ordinary backlog for that error and a terminal close.
+const MAX_PENDING: usize = 1_024;
+
+struct Inbox<T> {
+    entries: RefCell<VecDeque<T>>,
+    overflow: fn() -> T,
+    reporting_gap: Cell<bool>,
+}
+
+impl<T> Inbox<T> {
+    fn new(overflow: fn() -> T) -> Rc<Self> {
+        Rc::new(Self {
+            entries: RefCell::new(VecDeque::new()),
+            overflow,
+            reporting_gap: Cell::new(false),
+        })
+    }
+
+    fn push(&self, value: T) {
+        let mut entries = self.entries.borrow_mut();
+        if entries.len() < MAX_PENDING {
+            entries.push_back(value);
+            self.reporting_gap.set(false);
+        } else if !self.reporting_gap.replace(true) {
+            entries.push_back((self.overflow)());
+        }
+    }
+
+    fn pop(&self) -> Option<T> {
+        self.entries.borrow_mut().pop_front()
+    }
 }
 
 struct BrowserEventSourceHandle {
     base_url: String,
     source: web_sys::EventSource,
+    queue: Rc<Inbox<Result<ServerSentEvent, EventSourceError>>>,
     _on_message: Closure<dyn FnMut(web_sys::MessageEvent)>,
     _on_error: Closure<dyn FnMut(web_sys::Event)>,
 }
 
 struct BrowserWebSocketHandle {
     socket: web_sys::WebSocket,
+    queue: Rc<Inbox<Result<WebSocketFrame, WebSocketError>>>,
+    closed: Rc<Cell<bool>>,
     _on_message: Closure<dyn FnMut(web_sys::MessageEvent)>,
     _on_error: Closure<dyn FnMut(web_sys::Event)>,
     _on_close: Closure<dyn FnMut(web_sys::CloseEvent)>,
@@ -265,146 +329,102 @@ struct BrowserWebSocketHandle {
 
 impl BrowserEventSource {
     pub fn connect(url: &Url) -> Result<Self, EventSourceError> {
-        let id = next_runtime_handle_id();
-        let queue = Arc::new(Mutex::new(VecDeque::new()));
-        let handle = build_event_source_handle(url.as_ref(), Arc::clone(&queue))?;
-
-        EVENT_SOURCE_HANDLES.with(|handles| {
-            handles.borrow_mut().insert(id, handle);
+        let queue = Inbox::new(|| {
+            Err(EventSourceError::Disconnected {
+                message: "browser event source queue overflow".to_string(),
+            })
         });
-
-        Ok(Self { id, queue })
+        let handle = build_event_source_handle(url.as_ref(), None, queue)?;
+        Ok(Self {
+            handle: Arc::new(SendWrapper::new(RefCell::new(handle))),
+        })
     }
 }
 
-impl Drop for BrowserEventSource {
+impl Drop for BrowserEventSourceHandle {
     fn drop(&mut self) {
-        EVENT_SOURCE_HANDLES.with(|handles| {
-            if let Some(handle) = handles.borrow_mut().remove(&self.id) {
-                handle.source.close();
-            }
-        });
+        self.source.set_onmessage(None);
+        self.source.set_onerror(None);
+        self.source.close();
     }
 }
 
 #[async_trait]
 impl EventSource for BrowserEventSource {
     async fn next_event(&mut self) -> Result<Option<ServerSentEvent>, EventSourceError> {
-        let mut queue = self
-            .queue
-            .lock()
-            .map_err(|_| EventSourceError::StatePoisoned {
-                resource: "browser_event_source.queue",
-            })?;
-
-        match queue.pop_front() {
-            Some(result) => result.map(Some),
-            None => Ok(None),
-        }
+        self.handle.borrow().queue.pop().transpose()
     }
 
     async fn reconnect(&mut self, last_event_id: Option<String>) -> Result<(), EventSourceError> {
-        let base_url = EVENT_SOURCE_HANDLES.with(|handles| {
-            handles
-                .borrow()
-                .get(&self.id)
-                .map(|handle| handle.base_url.clone())
-        });
-
-        let Some(base_url) = base_url else {
-            return Err(EventSourceError::Disconnected {
-                message: "event source handle is unavailable".to_string(),
-            });
+        let replacement = {
+            let current = self.handle.borrow();
+            build_event_source_handle(
+                &current.base_url,
+                last_event_id.as_deref(),
+                Rc::clone(&current.queue),
+            )?
         };
-
-        let reopen_url = apply_last_event_id_hint(&base_url, last_event_id.as_deref())?;
-        let handle = build_event_source_handle(&reopen_url, Arc::clone(&self.queue))?;
-
-        EVENT_SOURCE_HANDLES.with(|handles| {
-            if let Some(old_handle) = handles.borrow_mut().insert(self.id, handle) {
-                old_handle.source.close();
-            }
-        });
-
+        // A failed constructor leaves the original source active.
+        drop(self.handle.replace(replacement));
         Ok(())
     }
 }
 
 impl BrowserWebSocket {
     pub fn connect(url: &Url) -> Result<Self, WebSocketError> {
-        let id = next_runtime_handle_id();
-        let queue = Arc::new(Mutex::new(VecDeque::new()));
-        let handle = build_websocket_handle(url.as_ref(), Arc::clone(&queue))?;
-
-        WEB_SOCKET_HANDLES.with(|handles| {
-            handles.borrow_mut().insert(id, handle);
-        });
-
-        Ok(Self { id, queue })
+        Ok(Self {
+            handle: Arc::new(SendWrapper::new(build_websocket_handle(url.as_ref())?)),
+        })
     }
 }
 
-impl Drop for BrowserWebSocket {
+impl BrowserWebSocketHandle {
+    fn close(&self) -> Result<(), JsValue> {
+        self.socket.set_onmessage(None);
+        self.socket.set_onerror(None);
+        self.socket.set_onclose(None);
+        if !self.closed.get() {
+            self.socket.close()?;
+            self.closed.set(true);
+            // Once detached, no JS callback will deliver this terminal frame.
+            self.queue
+                .entries
+                .borrow_mut()
+                .push_back(Ok(WebSocketFrame::Close));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for BrowserWebSocketHandle {
     fn drop(&mut self) {
-        WEB_SOCKET_HANDLES.with(|handles| {
-            if let Some(handle) = handles.borrow_mut().remove(&self.id) {
-                let _ = handle.socket.close();
-            }
-        });
+        if self.close().is_err() {
+            super::console::warn("[SP42] Could not close browser WebSocket.");
+        }
     }
 }
 
 #[async_trait]
 impl WebSocket for BrowserWebSocket {
     async fn send(&mut self, frame: WebSocketFrame) -> Result<(), WebSocketError> {
-        WEB_SOCKET_HANDLES.with(|handles| {
-            let handles = handles.borrow();
-            let Some(handle) = handles.get(&self.id) else {
+        let handle = &self.handle;
+        match frame {
+            WebSocketFrame::Close => handle.close(),
+            _ if handle.closed.get() => {
                 return Err(WebSocketError::Transport {
-                    message: "websocket handle is unavailable".to_string(),
+                    message: "websocket is closed".to_string(),
                 });
-            };
-
-            match frame {
-                WebSocketFrame::Text(text) => {
-                    handle
-                        .socket
-                        .send_with_str(&text)
-                        .map_err(|error| WebSocketError::Transport {
-                            message: js_error_message(error),
-                        })
-                }
-                WebSocketFrame::Binary(bytes) => {
-                    handle.socket.send_with_u8_array(&bytes).map_err(|error| {
-                        WebSocketError::Transport {
-                            message: js_error_message(error),
-                        }
-                    })
-                }
-                WebSocketFrame::Close => {
-                    handle
-                        .socket
-                        .close()
-                        .map_err(|error| WebSocketError::Transport {
-                            message: js_error_message(error),
-                        })
-                }
             }
+            WebSocketFrame::Text(text) => handle.socket.send_with_str(&text),
+            WebSocketFrame::Binary(bytes) => handle.socket.send_with_u8_array(&bytes),
+        }
+        .map_err(|error| WebSocketError::Transport {
+            message: js_error_message(error),
         })
     }
 
     async fn receive(&mut self) -> Result<Option<WebSocketFrame>, WebSocketError> {
-        let mut queue = self
-            .queue
-            .lock()
-            .map_err(|_| WebSocketError::StatePoisoned {
-                resource: "browser_websocket.queue",
-            })?;
-
-        match queue.pop_front() {
-            Some(result) => result.map(Some),
-            None => Ok(None),
-        }
+        self.handle.queue.pop().transpose()
     }
 }
 
@@ -456,96 +476,90 @@ fn browser_local_storage() -> Result<Option<web_sys::Storage>, StorageError> {
         })
 }
 
-fn next_runtime_handle_id() -> u64 {
-    NEXT_RUNTIME_HANDLE_ID.with(|next_id| {
-        let current = next_id.get();
-        next_id.set(current.saturating_add(1));
-        current
-    })
-}
-
 fn build_event_source_handle(
-    url: &str,
-    queue: Arc<Mutex<VecDeque<Result<ServerSentEvent, EventSourceError>>>>,
+    base_url: &str,
+    last_event_id: Option<&str>,
+    queue: Rc<Inbox<Result<ServerSentEvent, EventSourceError>>>,
 ) -> Result<BrowserEventSourceHandle, EventSourceError> {
+    let url = apply_last_event_id_hint(base_url, last_event_id)?;
     let source =
-        web_sys::EventSource::new(url).map_err(|error| EventSourceError::Disconnected {
+        web_sys::EventSource::new(&url).map_err(|error| EventSourceError::Disconnected {
             message: js_error_message(error),
         })?;
 
-    let on_message_queue = Arc::clone(&queue);
+    let on_message_queue = Rc::clone(&queue);
     let on_message =
         Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |event: web_sys::MessageEvent| {
             let event_id = event.last_event_id();
-            let payload = stringify_js_value(&event.data());
-            if let Ok(mut guard) = on_message_queue.lock() {
-                guard.push_back(Ok(ServerSentEvent {
-                    event_type: Some("message".to_string()),
-                    id: (!event_id.is_empty()).then_some(event_id),
-                    data: payload,
-                    retry_ms: None,
-                }));
-            }
+            on_message_queue.push(Ok(ServerSentEvent {
+                event_type: Some("message".to_string()),
+                id: (!event_id.is_empty()).then_some(event_id),
+                data: stringify_js_value(&event.data()),
+                retry_ms: None,
+            }));
         });
     source.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
 
-    let on_error_queue = Arc::clone(&queue);
+    let on_error_queue = Rc::clone(&queue);
     let on_error = Closure::<dyn FnMut(web_sys::Event)>::new(move |_event: web_sys::Event| {
-        if let Ok(mut guard) = on_error_queue.lock() {
-            guard.push_back(Err(EventSourceError::Disconnected {
-                message: "browser event source reported an error".to_string(),
-            }));
-        }
+        on_error_queue.push(Err(EventSourceError::Disconnected {
+            message: "browser event source reported an error".to_string(),
+        }));
     });
     source.set_onerror(Some(on_error.as_ref().unchecked_ref()));
 
     Ok(BrowserEventSourceHandle {
-        base_url: url.to_string(),
+        base_url: base_url.to_string(),
         source,
+        queue,
         _on_message: on_message,
         _on_error: on_error,
     })
 }
 
-fn build_websocket_handle(
-    url: &str,
-    queue: Arc<Mutex<VecDeque<Result<WebSocketFrame, WebSocketError>>>>,
-) -> Result<BrowserWebSocketHandle, WebSocketError> {
+fn build_websocket_handle(url: &str) -> Result<BrowserWebSocketHandle, WebSocketError> {
     let socket = web_sys::WebSocket::new(url).map_err(|error| WebSocketError::Transport {
         message: js_error_message(error),
     })?;
     socket.set_binary_type(web_sys::BinaryType::Arraybuffer);
+    let queue = Inbox::new(|| {
+        Err(WebSocketError::Transport {
+            message: "browser websocket queue overflow".to_string(),
+        })
+    });
+    let closed = Rc::new(Cell::new(false));
 
-    let on_message_queue = Arc::clone(&queue);
+    let on_message_queue = Rc::clone(&queue);
     let on_message =
         Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |event: web_sys::MessageEvent| {
-            let payload = parse_websocket_frame(event.data());
-            if let Ok(mut guard) = on_message_queue.lock() {
-                guard.push_back(payload);
-            }
+            on_message_queue.push(parse_websocket_frame(event.data()));
         });
     socket.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
 
-    let on_error_queue = Arc::clone(&queue);
+    let on_error_queue = Rc::clone(&queue);
     let on_error = Closure::<dyn FnMut(web_sys::Event)>::new(move |_event: web_sys::Event| {
-        if let Ok(mut guard) = on_error_queue.lock() {
-            guard.push_back(Err(WebSocketError::Transport {
-                message: "browser websocket reported an error".to_string(),
-            }));
-        }
+        on_error_queue.push(Err(WebSocketError::Transport {
+            message: "browser websocket reported an error".to_string(),
+        }));
     });
     socket.set_onerror(Some(on_error.as_ref().unchecked_ref()));
 
-    let on_close_queue = Arc::clone(&queue);
+    let on_close_queue = Rc::clone(&queue);
+    let on_close_seen = Rc::clone(&closed);
     let on_close = Closure::<dyn FnMut(web_sys::CloseEvent)>::new(move |_event| {
-        if let Ok(mut guard) = on_close_queue.lock() {
-            guard.push_back(Ok(WebSocketFrame::Close));
+        if !on_close_seen.replace(true) {
+            on_close_queue
+                .entries
+                .borrow_mut()
+                .push_back(Ok(WebSocketFrame::Close));
         }
     });
     socket.set_onclose(Some(on_close.as_ref().unchecked_ref()));
 
     Ok(BrowserWebSocketHandle {
         socket,
+        queue,
+        closed,
         _on_message: on_message,
         _on_error: on_error,
         _on_close: on_close,
@@ -671,3 +685,6 @@ mod tests {
         assert!(!status.rng_state_preview.is_empty());
     }
 }
+
+#[cfg(test)]
+mod resource_tests;

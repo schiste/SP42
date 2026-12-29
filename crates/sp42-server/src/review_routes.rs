@@ -30,6 +30,7 @@ use tokio::sync::{Notify, RwLock};
 use tracing::{info, warn};
 
 use crate::coordination::CoordinationEnvelope;
+use crate::cpu;
 
 use crate::config_for_state_wiki;
 use crate::page_reads::{page_target, read_page};
@@ -103,7 +104,10 @@ async fn resolve_open_target(
     let (page, blocks) = read_page(state, session, &config, target)
         .await
         .map_err(|error| crate::action_routes::action_error_response(&error))?;
-    Ok((page.title, page.rev_id, build_article_outline(&blocks)))
+    let outline = cpu::run(move || build_article_outline(&blocks))
+        .await
+        .map_err(cpu::internal_error)?;
+    Ok((page.title, page.rev_id, outline))
 }
 
 /// The 409 etiquette response when a plain open hits a session the operator
@@ -148,7 +152,7 @@ pub(crate) async fn post_review_open(
     let key = ReviewSession::canonical_key(&payload.wiki_id, &target.title);
     // Keep opens in request order, including an intentional return to a historical
     // revision. End and feedback are still free to commit during the remote read.
-    let _turn = state.operations.lock_open(key.clone()).await;
+    let turn = state.operations.lock_open(key.clone()).await;
     {
         let store = state.review_sessions.read().await;
         if let Some(entry) = store.get(&key) {
@@ -177,10 +181,10 @@ pub(crate) async fn post_review_open(
     let chat = entry.session.chat.clone();
     drop(store);
     publish_review_signal(&state, &session).await;
+    drop(turn);
     // Attached verification findings overlay the outline: each marker joins
     // its block by ref_id, so the operator sees report problems in article
     // context rather than as detached text.
-    let (outline, unanchored_findings) = annotate_outline(outline, &findings);
     info!(
         wiki_id = %session.wiki_id,
         title = %session.title,
@@ -188,14 +192,18 @@ pub(crate) async fn post_review_open(
         findings = findings.len(),
         "review session opened"
     );
-    Ok(Json(ReviewOpenResponse {
-        contract_version: REVIEW_SESSION_CONTRACT_VERSION,
-        next_step: open_next_step(&session.title, findings.len()),
-        session,
-        outline,
-        unanchored_findings,
-        chat,
-    }))
+    cpu::json(move || {
+        let (outline, unanchored_findings) = annotate_outline(outline, &findings);
+        ReviewOpenResponse {
+            contract_version: REVIEW_SESSION_CONTRACT_VERSION,
+            next_step: open_next_step(&session.title, findings.len()),
+            session,
+            outline,
+            unanchored_findings,
+            chat,
+        }
+    })
+    .await
 }
 
 /// `GET /dev/review/sessions` — read-only session inventory.
@@ -206,11 +214,14 @@ pub(crate) async fn get_review_sessions(State(state): State<AppState>) -> impl I
         .map(|entry| entry.session.snapshot())
         .collect();
     drop(store);
-    sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at_ms));
-    Json(ReviewSessionsResponse {
-        contract_version: REVIEW_SESSION_CONTRACT_VERSION,
-        sessions,
+    cpu::json(move || {
+        sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at_ms));
+        ReviewSessionsResponse {
+            contract_version: REVIEW_SESSION_CONTRACT_VERSION,
+            sessions,
+        }
     })
+    .await
 }
 
 /// `POST /dev/review/prompts` — the operator queues feedback (optionally

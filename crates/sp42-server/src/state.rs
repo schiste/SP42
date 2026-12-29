@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -74,7 +75,7 @@ pub(crate) struct CachedCapabilityReport {
     pub(crate) report: DevAuthCapabilityReport,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct StoredSession {
     pub(crate) username: String,
     pub(crate) scopes: Vec<String>,
@@ -90,7 +91,7 @@ pub(crate) struct StoredSession {
     pub(crate) action_history: Vec<ActionExecutionLogEntry>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct PendingOAuthLogin {
     pub(crate) wiki_id: String,
     pub(crate) state: String,
@@ -100,7 +101,7 @@ pub(crate) struct PendingOAuthLogin {
     pub(crate) expires_at_ms: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct SessionSnapshot {
     pub(crate) session_id: String,
     pub(crate) username: String,
@@ -109,4 +110,79 @@ pub(crate) struct SessionSnapshot {
     pub(crate) access_token: String,
     pub(crate) bridge_mode: String,
     pub(crate) csrf_token: String,
+}
+
+impl fmt::Debug for StoredSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredSession")
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for PendingOAuthLogin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingOAuthLogin")
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for SessionSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionSnapshot")
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::{PendingOAuthLogin, SessionSnapshot, StoredSession};
+
+    #[test]
+    fn session_debug_excludes_identity_credentials_and_redirects() {
+        let marker = "private-session-canary";
+        let stored = StoredSession {
+            username: marker.into(),
+            scopes: vec![marker.into()],
+            expires_at_ms: Some(42),
+            access_token: marker.into(),
+            refresh_token: Some(marker.into()),
+            upstream_access_expires_at_ms: None,
+            bridge_mode: marker.into(),
+            csrf_token: marker.into(),
+            created_at_ms: 0,
+            last_seen_at_ms: 0,
+            capability_cache: HashMap::new(),
+            action_history: vec![],
+        };
+        let pending = PendingOAuthLogin {
+            wiki_id: marker.into(),
+            state: marker.into(),
+            verifier: marker.into(),
+            redirect_uri: marker.into(),
+            redirect_after_login: marker.into(),
+            expires_at_ms: 42,
+        };
+        let snapshot = SessionSnapshot {
+            session_id: marker.into(),
+            username: marker.into(),
+            scopes: vec![marker.into()],
+            expires_at_ms: Some(42),
+            access_token: marker.into(),
+            bridge_mode: marker.into(),
+            csrf_token: marker.into(),
+        };
+        for log in [
+            format!("{stored:?}"),
+            format!("{pending:#?}"),
+            format!("{snapshot:?}"),
+        ] {
+            assert!(log.contains("expires_at_ms"));
+            assert!(!log.contains(marker));
+        }
+    }
 }

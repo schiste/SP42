@@ -86,7 +86,7 @@ fn source_url_for(source: &Source) -> Result<Url, CitationVerificationError> {
     };
     raw.parse()
         .map_err(|_| CitationVerificationError::InvalidRequest {
-            message: format!("invalid source url {raw:?}"),
+            message: "invalid source url".to_string(),
         })
 }
 
@@ -110,6 +110,15 @@ mod tests {
 
     use super::verify_claim;
     use crate::{Source, Verdict};
+
+    #[test]
+    fn invalid_source_errors_do_not_echo_the_url() {
+        let error = super::source_url_for(&Source::Url {
+            url: "private-input".to_string(),
+        })
+        .expect_err("invalid source URL");
+        assert!(!error.to_string().contains("private-input"));
+    }
 
     // Plain extracted-text body (≥300 chars) containing the quote verbatim — used directly as a
     // prefetched `{ text }` source.

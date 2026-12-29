@@ -17,7 +17,7 @@ CONFIG = {
 }
 ENV = re.compile(r'\b(?:env\s*::\s*vars?(?:_os)?\s*\(|(?:option_)?env!\s*\(\s*"(?!CARGO_|OUT_DIR))')
 LOG = re.compile(r'\b(?:trace|debug|info|warn|error)!\s*\((.*?)\)\s*(?:;|(?=\}))', re.S)
-PRIVATE = re.compile(r'\b(?:session_id|username|actor|access_token|csrf_token|refresh_token|client_secret|authorization|cookie|verifier)\b|\?message\b')
+PRIVATE = re.compile(r'\b(?:session_id|username|actor|winning_actor|access_token|csrf_token|refresh_token|client_secret|authorization|cookie|verifier)\b|\?message\b')
 BUILD_ENV = re.compile(r'cargo::?rustc-env=([A-Z_0-9]+)')
 PUBLIC = {"SP42_WIKIMEDIA_CLIENT_APPLICATION_KEY", "SP42_WIKIMEDIA_OAUTH_CALLBACK_URL",
           "SP42_API_BASE_URL", "SP42_DEFAULT_WIKI_ID"}
@@ -44,7 +44,7 @@ def findings(path, code):
                 yield match.start(), "environment read outside configuration"
         for match in LOG.finditer(code):
             fields = re.sub(r'"(?:[^"\\]|\\.)*"', '', match[1])
-            if PRIVATE.search(fields):
+            if PRIVATE.search(fields) or ("sp42-coordination/" in path and re.search(r"\breason\b", fields)):
                 yield match.start(), "sensitive tracing field"
 
 

@@ -9,8 +9,14 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 fn list_tools(protocol: &'static str) -> Value {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_sp42-mcp"))
-        .env_clear()
+    let mut server = Command::new(env!("CARGO_BIN_EXE_sp42-mcp"));
+    server.env_clear();
+    // Keep instrumented child processes in cargo-llvm-cov's output directory
+    // without inheriting operator credentials from the parent test process.
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        server.env("LLVM_PROFILE_FILE", profile);
+    }
+    let mut child = server
         .env("SP42_INFERENCE_URL", "http://127.0.0.1:1/v1")
         .env("SP42_INFERENCE_MODELS", "fixture")
         .stdin(Stdio::piped())

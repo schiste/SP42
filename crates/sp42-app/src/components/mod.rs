@@ -27,3 +27,14 @@ pub(crate) use status_badge::{StatusBadge, Tone};
 pub(crate) fn ui_children(render: impl FnOnce() -> AnyView + Send + 'static) -> Children {
     Box::new(render)
 }
+
+// Both diff layouts and rendered highlights use the same physical line boundaries.
+fn split_text_lines(text: &str) -> Vec<String> {
+    if text.is_empty() {
+        return vec![String::new()];
+    }
+
+    text.split_inclusive('\n')
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+}

@@ -29,7 +29,7 @@ Green topics go directly to a worker. For Yellow topics, scope each turn to one 
 
 - [ ] #2 Memory leaks and resource cleanup — Yellow · A–D verified locally, merge pending
 - [ ] #3 Data fetching, I/O cascades and sequential async work — Yellow · A–D verified locally, merge pending
-- [ ] #6 Over-fetching and payload bloat — Green · A recorded
+- [ ] #6 Over-fetching and payload bloat — Green · A–D verified locally, merge pending
 - [ ] #10 CPU hotspots and render thrashing — Yellow
 - [ ] #15 Cache invalidation, stampedes and memory bounds — Yellow
 
@@ -601,3 +601,16 @@ Exclude bounded history, normalized queue limits, explicit complete inspection a
 ### B · Regression gate
 
 `scripts/check-payloads.py` found 31 sites in 0.19 s, including two more view copies in `components/patrol_scenario_panel.rs:21` and `components/patrol_session_digest_panel.rs:16` and an event clone in `sp42-server/src/ingestion_supervisor.rs:242`. Synthetic unbounded ORM, SQL, response, collection and view examples failed. Projected and bounded cases passed.
+
+### C · Changes
+
+- Auth and metadata have a 1 MiB budget. Documents and CLI reports have a 32 MiB per-response budget. The browser streams decoded success bodies up to 32 MiB and refusal details up to 64 KiB. Large responses fail explicitly. Oversized refusals keep their status, including 401. The untrusted source limit remains 8 MiB. The transport fixture now owns its response tasks and releases unused redirect listeners.
+- Server room counts use borrowed data, queue status shares immutable snapshots, and pair loading delays label resolution until the content endpoint requests it. Credential-bearing preview strings are redacted before receipt, history or feedback. Revision text moves out of the parsed tree. The MCP projection preserves complete references from the requested statement.
+- Page verification skips model audit records discarded by page reports. Standalone verification keeps them. Source excerpts slice bounded UTF-8 windows. Book snippets select the first eight matching hits. No published response fields changed.
+- Browser adapters decode typed objects directly. Patrol retains a projection while the queue and artifact caches own their data. Inventory previews keep totals and at most 16 strings or 12 references/media entries. Citation cards borrow ordered findings. The repair view validates and drops declined entries. Display-time highlighting and event-loop costs are tracked separately in #10.
+
+### D · Verification and review
+
+The final gate also detects label resolution in the shared revision loader. It found 32 matches on the original tree and zero after remediation (0.17 s). All 1,384 host and 152 Wasm tests passed, with one live test ignored. Workspace build, Clippy, service worker, supply chain and static gates passed. Release size was 1,528,480 raw and 643,383 gzip bytes. Chromium cancelled a response with an understated length after crossing 32 MiB and recovered on retry. A three-verdict report preserved group order, totals, action ordinal and cancellation. Mount, authentication and two-size smoke fixtures also passed.
+
+Review checked authorization, no second POST after a large receipt, no credential reflection in tested previews, deferred labels, UTF-8 boundaries, cursor and selection parity, and preservation of full standalone votes. Tests cover chunked, truncated and oversized input, including a large 401. The new limits reject oversized responses rather than returning partial JSON. The client must still receive the complete public wire representation. The projections reduce retained state.

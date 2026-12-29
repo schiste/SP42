@@ -134,6 +134,8 @@ jobs:
         run: |
           python3 scripts/check-fetching.py --self-test
           python3 scripts/check-fetching.py
+          python3 scripts/check-payloads.py --self-test
+          python3 scripts/check-payloads.py
       - name: Check resource ownership and sidecar termination
         run: |
           python3 scripts/check-resources.py --self-test

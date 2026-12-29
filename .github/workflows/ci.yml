@@ -106,6 +106,10 @@ jobs:
         run: |
           python3 scripts/check-normalization.py --self-test
           python3 scripts/check-normalization.py
+      - name: Check lifecycle flags and transition guards
+        run: |
+          python3 scripts/check-lifecycle.py --self-test
+          python3 scripts/check-lifecycle.py
       - name: Install pinned toolchain (rust-toolchain.toml)
         run: rustup show
       - name: Cache cargo + target

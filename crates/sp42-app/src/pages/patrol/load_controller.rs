@@ -5,10 +5,9 @@ use sp42_patrol::LiveOperatorView;
 use super::revision_artifacts::{
     RevisionArtifactController, cache_initial_artifacts, prefetch_queue_diffs, rev_id_from_hash,
 };
-use crate::components::filter_bar::PatrolFilterParams;
 use crate::platform::auth::bootstrap_dev_auth_session;
 use crate::platform::console;
-use crate::platform::live::fetch_live_operator_view;
+use crate::platform::live::{PatrolFilterParams, fetch_live_operator_view};
 
 pub(super) struct PatrolLoadController {
     pub(super) view_data: ReadSignal<Option<LiveOperatorView>>,

@@ -1,10 +1,43 @@
 use sp42_core::{ContentDiffReport, MediaDiffReport, RenderedHunkPreview, StructuredDiff, routes};
+use sp42_live::LiveOperatorQuery;
 use sp42_patrol::LiveOperatorView;
-
-use crate::components::filter_bar::PatrolFilterParams;
 
 #[cfg(target_arch = "wasm32")]
 use super::{config::api_url, http::get_bytes};
+
+/// Filter parameters sent as query string to `/operator/live/{wiki_id}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatrolFilterParams {
+    pub query: LiveOperatorQuery,
+    pub selected_index: Option<usize>,
+    pub group_edits: bool,
+}
+
+impl Default for PatrolFilterParams {
+    fn default() -> Self {
+        Self {
+            query: LiveOperatorQuery::default(),
+            selected_index: None,
+            group_edits: false,
+        }
+    }
+}
+
+impl PatrolFilterParams {
+    #[must_use]
+    pub fn to_query_string(&self) -> String {
+        let mut pairs = self
+            .query
+            .to_query_pairs()
+            .into_iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect::<Vec<_>>();
+        if let Some(idx) = self.selected_index {
+            pairs.push(format!("selected_index={idx}"));
+        }
+        pairs.join("&")
+    }
+}
 
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_live_operator_view(
@@ -89,8 +122,62 @@ pub async fn fetch_rendered_hunk(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_namespace_defaults;
+    use super::{PatrolFilterParams, parse_namespace_defaults};
+    use sp42_core::FlagState;
+    use sp42_live::LiveOperatorQuery;
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn default_query_string_contains_limit() {
+        let params = PatrolFilterParams::default();
+        let qs = params.to_query_string();
+        assert!(qs.contains("limit=15"));
+        assert!(!qs.contains("include_bots"));
+        assert!(qs.contains("unpatrolled_only=true"));
+        assert!(!qs.contains("include_minor"));
+        assert!(qs.contains("include_registered=false"));
+        assert!(!qs.contains("include_anonymous"));
+        assert!(!qs.contains("include_temporary"));
+        assert!(!qs.contains("include_new_pages"));
+        assert!(!qs.contains("tag_filter"));
+        assert!(!qs.contains("selected_index"));
+    }
+
+    #[wasm_bindgen_test]
+    fn query_string_includes_all_set_params() {
+        let params = PatrolFilterParams {
+            query: LiveOperatorQuery {
+                limit: 50,
+                include_bots: FlagState::Enabled,
+                include_minor: FlagState::Disabled,
+                include_registered: FlagState::Disabled,
+                include_anonymous: FlagState::Disabled,
+                include_temporary: FlagState::Disabled,
+                include_new_pages: FlagState::Disabled,
+                namespaces: vec![0, 2],
+                min_score: Some(30),
+                tag_filter: Some("mw-reverted".to_string()),
+                rccontinue: Some("20260325|abc".to_string()),
+                ..LiveOperatorQuery::default()
+            },
+            selected_index: Some(3),
+            group_edits: false,
+        };
+        let qs = params.to_query_string();
+        assert!(qs.contains("limit=50"));
+        assert!(qs.contains("include_bots=true"));
+        assert!(qs.contains("unpatrolled_only=true"));
+        assert!(qs.contains("include_minor=false"));
+        assert!(qs.contains("include_registered=false"));
+        assert!(qs.contains("include_anonymous=false"));
+        assert!(qs.contains("include_temporary=false"));
+        assert!(qs.contains("include_new_pages=false"));
+        assert!(qs.contains("namespaces=0,2"));
+        assert!(qs.contains("min_score=30"));
+        assert!(qs.contains("tag_filter=mw-reverted"));
+        assert!(qs.contains("rccontinue=20260325|abc"));
+        assert!(qs.contains("selected_index=3"));
+    }
 
     #[wasm_bindgen_test]
     fn namespace_defaults_accept_only_complete_lists() {

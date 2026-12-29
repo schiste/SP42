@@ -15,18 +15,14 @@ const TTL_MS: i64 = 5 * 60 * 1_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RenderedHunkContext {
-    wiki_id: String,
-    rev_id: u64,
-    old_rev_id: u64,
+    wiki: String,
+    rev: u64,
+    old: u64,
 }
 
 impl RenderedHunkContext {
-    pub(crate) fn new(wiki_id: String, rev_id: u64, old_rev_id: u64) -> Self {
-        Self {
-            wiki_id,
-            rev_id,
-            old_rev_id,
-        }
+    pub(crate) fn new(wiki: String, rev: u64, old: u64) -> Self {
+        Self { wiki, rev, old }
     }
 }
 
@@ -195,13 +191,7 @@ impl RenderedHunkPreviewController {
         };
         let context = self.context.get_value();
         let (task, abort) = abortable(async move {
-            fetch_rendered_hunk(
-                &context.wiki_id,
-                context.rev_id,
-                context.old_rev_id,
-                hunk_index,
-            )
-            .await
+            fetch_rendered_hunk(&context.wiki, context.rev, context.old, hunk_index).await
         });
         self.pending.update_value(|reads| {
             reads.0.insert(hunk_index, abort);
@@ -226,7 +216,7 @@ mod tests {
 
     fn complete(previews: RenderedHunkPreviewController, index: usize) {
         let ticket = previews.open(index, 10).expect("cold");
-        previews.finish(index, &ticket, Ok(Some(Default::default())), 11);
+        previews.finish(index, &ticket, Ok(Some(RenderedHunkPreview::default())), 11);
     }
 
     #[wasm_bindgen_test]
@@ -246,7 +236,7 @@ mod tests {
         drop(owner);
         assert!(task.await.is_err());
         assert!(weak.upgrade().is_none());
-        previews.finish(2, &ticket, Ok(Some(Default::default())), 13);
+        previews.finish(2, &ticket, Ok(Some(RenderedHunkPreview::default())), 13);
         assert!(previews.open.is_disposed());
         assert!(previews.closed.is_disposed());
     }
@@ -264,7 +254,7 @@ mod tests {
             previews.close(0, 11);
             assert!(handle.is_aborted());
             let next = previews.open(0, 12).expect("retry");
-            previews.finish(0, &first, Ok(Some(Default::default())), 13);
+            previews.finish(0, &first, Ok(Some(RenderedHunkPreview::default())), 13);
             assert!(matches!(
                 previews.visible_preview(0).get_untracked(),
                 Some(Preview::Loading(_))
@@ -275,7 +265,7 @@ mod tests {
                 Some(Preview::Failed(_))
             ));
             previews.close(0, 15);
-            assert!(previews.closed.with_value(|cache| cache.is_empty()));
+            assert!(previews.closed.with_value(BoundedCache::is_empty));
             assert!(previews.open(0, 16).is_some());
         });
     }
@@ -323,10 +313,7 @@ mod tests {
                 rendered.get_untracked();
             }
             assert_eq!(count.load(Ordering::Relaxed), 1);
-            assert_eq!(
-                previews.closed.with_value(|cache| cache.len()),
-                CLOSED_LIMIT
-            );
+            assert_eq!(previews.closed.with_value(BoundedCache::len), CLOSED_LIMIT);
             let ticket = previews.open(21, 12).expect("request");
             let report = RenderedHunkPreview {
                 warnings: vec![String::with_capacity(CLOSED_BYTES)],

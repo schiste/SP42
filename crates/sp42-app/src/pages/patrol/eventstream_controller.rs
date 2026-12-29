@@ -10,6 +10,8 @@ use sp42_core::{
 use crate::platform::console;
 use crate::platform::eventstream::{EventStreamHandle, StreamEvent, start_eventstream};
 
+pub(super) const MAX_QUEUE_EDITS: usize = 200;
+
 pub(super) fn install_patrol_eventstream(
     active_wiki_id: String,
     all_edits: ReadSignal<Vec<QueuedEdit>>,
@@ -39,9 +41,7 @@ pub(super) fn install_patrol_eventstream(
                     queued.event.rev_id, queued.event.title, event.user, queued.score.total
                 ));
                 edits.insert(0, queued);
-                if edits.len() > 200 {
-                    edits.truncate(200);
-                }
+                edits.truncate(MAX_QUEUE_EDITS);
                 set_all_edits.set(edits);
             }) {
                 Ok(handle) => {

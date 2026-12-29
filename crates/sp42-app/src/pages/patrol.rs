@@ -49,22 +49,11 @@ pub fn PatrolSurface() -> impl IntoView {
         signal(sp42_core::DEFAULT_PATROL_NAMESPACES.to_vec());
     {
         let wiki = active_wiki_id.clone();
-        let fetch = Action::new_local(move |(): &()| {
-            let wiki = wiki.clone();
-            async move {
-                match crate::platform::live::fetch_wiki_namespace_defaults(&wiki).await {
-                    Ok(namespaces) if !namespaces.is_empty() => {
-                        set_default_namespaces.set(namespaces)
-                    }
-                    Ok(_) | Err(_) => set_namespace_fallback.set(true),
-                }
+        leptos::task::spawn_local_scoped_with_cancellation(async move {
+            match crate::platform::live::fetch_wiki_namespace_defaults(&wiki).await {
+                Ok(namespaces) if !namespaces.is_empty() => set_default_namespaces.set(namespaces),
+                Ok(_) | Err(_) => set_namespace_fallback.set(true),
             }
-        });
-        Effect::new(move |ran: Option<bool>| {
-            if ran.is_none() {
-                fetch.dispatch_local(());
-            }
-            true
         });
     }
     let all_edits = queue_controller.all_edits;
@@ -81,7 +70,9 @@ pub fn PatrolSurface() -> impl IntoView {
         active_wiki_id: active_wiki_id.clone(),
         filters,
         selected_index,
+        selected_rev_id,
         set_selected_rev_id,
+        all_edits,
         set_all_edits,
         artifacts: revision_artifacts,
     });
@@ -91,7 +82,6 @@ pub fn PatrolSurface() -> impl IntoView {
     let bootstrap_attempted = load_controller.bootstrap_attempted;
     let bootstrap_error = load_controller.bootstrap_error;
     let set_bootstrap_attempted = load_controller.set_bootstrap_attempted;
-    let set_selection_only_refetch = load_controller.set_selection_only_refetch;
     let load_action = load_controller.load_action;
 
     let action_controller = create_patrol_action_controller(PatrolActionControllerInput {
@@ -105,7 +95,6 @@ pub fn PatrolSurface() -> impl IntoView {
         set_all_edits,
         selected_index,
         set_selected_rev_id,
-        set_selection_only_refetch,
         reload_after_action: load_action,
     });
     let set_action_trigger = action_controller.set_action_trigger;

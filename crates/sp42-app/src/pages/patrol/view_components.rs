@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use super::load_controller::LoadMode;
 use super::revision_artifacts::Artifact;
 use leptos::prelude::*;
 use sp42_core::{ContentDiffReport, MediaDiffReport, QueuedEdit, SessionActionKind};
@@ -33,8 +34,9 @@ pub(super) fn AuthRequiredView(
     bootstrap_attempted: ReadSignal<bool>,
     bootstrap_error: ReadSignal<Option<String>>,
     set_bootstrap_attempted: WriteSignal<bool>,
-    load_action: Action<(), ()>,
+    load_action: Action<LoadMode, ()>,
 ) -> impl IntoView {
+    let pending = load_action.pending();
     StatusRegion(StatusRegionProps::new(ui_children(move || {
         view! {
             {Heading(
@@ -99,14 +101,21 @@ pub(super) fn AuthRequiredView(
                 {Button(
                     ButtonProps::new("Bootstrap session")
                         .with_tone(Tone::Accent)
+                        .with_disabled(Signal::derive(move || pending.get()))
                         .on_click(move |_| {
-                            set_bootstrap_attempted.set(false);
-                            load_action.dispatch_local(());
+                            if !pending.get_untracked() {
+                                set_bootstrap_attempted.set(false);
+                                load_action.dispatch_local(LoadMode::Replace);
+                            }
                         })
                 )}
-                {Button(ButtonProps::new("Retry").on_click(move |_| {
-                    load_action.dispatch_local(());
-                }))}
+                {Button(ButtonProps::new("Retry")
+                    .with_disabled(Signal::derive(move || pending.get()))
+                    .on_click(move |_| {
+                        if !pending.get_untracked() {
+                            load_action.dispatch_local(LoadMode::Replace);
+                        }
+                    }))}
             }.into_any())).with_gap(Gap::Small))}
         }
         .into_any()
@@ -262,7 +271,7 @@ fn show_refresh_retry(queue_len: usize, pending: bool, error: Option<&str>) -> b
 #[component]
 pub(super) fn SessionBar(
     queue_len: Memo<usize>,
-    load_action: Action<(), ()>,
+    load_action: Action<LoadMode, ()>,
     namespace_fallback: ReadSignal<bool>,
     view_data: ReadSignal<Option<LiveOperatorView>>,
     load_error: ReadSignal<Option<String>>,
@@ -335,7 +344,7 @@ pub(super) fn SessionBar(
                         .with_density(Density::Compact)
                         .on_click(move |_| {
                             if !pending.get_untracked() {
-                                load_action.dispatch_local(());
+                                load_action.dispatch_local(LoadMode::Replace);
                             }
                         }))}
                 }.into_any())).with_tone(Tone::Danger))
@@ -390,7 +399,7 @@ pub(super) fn QueuePane(
     set_selected_rev_id: WriteSignal<Option<u64>>,
     group_rev_ids: ReadSignal<HashMap<u64, Vec<u64>>>,
     load_error: ReadSignal<Option<String>>,
-    load_action: Action<(), ()>,
+    load_action: Action<LoadMode, ()>,
 ) -> impl IntoView {
     let pending = load_action.pending();
     let version = load_action.version();
@@ -435,7 +444,7 @@ pub(super) fn QueuePane(
                             )}
                             {Button(ButtonProps::new("Retry").on_click(move |_| {
                                 if !pending.get_untracked() {
-                                    load_action.dispatch_local(());
+                                    load_action.dispatch_local(LoadMode::Replace);
                                 }
                             }))}
                         }

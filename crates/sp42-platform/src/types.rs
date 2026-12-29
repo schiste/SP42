@@ -54,6 +54,24 @@ pub enum EditorIdentity {
     Temporary { label: String },
 }
 
+impl From<&str> for EditorIdentity {
+    fn from(user: &str) -> Self {
+        if user.starts_with('~') {
+            Self::Temporary {
+                label: user.to_owned(),
+            }
+        } else if user.parse::<std::net::IpAddr>().is_ok() {
+            Self::Anonymous {
+                label: user.to_owned(),
+            }
+        } else {
+            Self::Registered {
+                username: user.to_owned(),
+            }
+        }
+    }
+}
+
 impl EditorIdentity {
     #[must_use]
     pub fn stable_label(&self) -> &str {
@@ -443,7 +461,24 @@ pub struct LocalOAuthSourceReport {
 
 #[cfg(test)]
 mod tests {
-    use super::{LocalOAuthSourceReport, ScoringSignal, WarningLevel};
+    use super::{EditorIdentity, LocalOAuthSourceReport, ScoringSignal, WarningLevel};
+
+    #[test]
+    fn editor_identity_uses_the_whole_address_and_preserves_the_label() {
+        for user in ["198.51.100.1", "2001:db8::1"] {
+            let identity = EditorIdentity::from(user);
+            assert!(identity.is_anonymous());
+            assert_eq!(identity.stable_label(), user);
+        }
+        let temporary = EditorIdentity::from("~2026-1234");
+        assert!(temporary.is_temporary());
+        assert_eq!(temporary.stable_label(), "~2026-1234");
+        for user in ["1234", "1.2.3", "2001:person", "Example"] {
+            let identity = EditorIdentity::from(user);
+            assert!(identity.is_registered());
+            assert_eq!(identity.stable_label(), user);
+        }
+    }
 
     #[test]
     fn local_oauth_source_report_serializes_without_requiring_path_disclosure() {

@@ -70,30 +70,14 @@ fn stream_event_to_queued_edit(event: &StreamEvent) -> QueuedEdit {
     // heuristics below misread entity JSON edits.
     let entity_content =
         sp42_core::derive_content_model_capabilities(content_model.as_deref()).entity_diff;
-    let is_anon = event
-        .user
-        .chars()
-        .all(|c| c.is_ascii_digit() || c == '.' || c == ':');
-    let performer = if is_anon {
-        EditorIdentity::Anonymous {
-            label: event.user.clone(),
-        }
-    } else if event.user.starts_with('~') {
-        EditorIdentity::Temporary {
-            label: event.user.clone(),
-        }
-    } else {
-        EditorIdentity::Registered {
-            username: event.user.clone(),
-        }
-    };
+    let performer = EditorIdentity::from(event.user.as_str());
 
     let mut score = 0i32;
     let mut contributions = Vec::new();
     if entity_content {
         // No contributions: keep entity inserts chronological (PRD-0011 Q3).
     } else {
-        apply_wikitext_quick_signals(event, is_anon, &performer, &mut score, &mut contributions);
+        apply_wikitext_quick_signals(event, &performer, &mut score, &mut contributions);
     }
 
     QueuedEdit {
@@ -125,12 +109,11 @@ fn stream_event_to_queued_edit(event: &StreamEvent) -> QueuedEdit {
 /// identity, large removals). Skipped entirely for entity content.
 fn apply_wikitext_quick_signals(
     event: &StreamEvent,
-    is_anon: bool,
     performer: &EditorIdentity,
     score: &mut i32,
     contributions: &mut Vec<SignalContribution>,
 ) {
-    if is_anon {
+    if performer.is_anonymous() {
         *score += 20;
         contributions.push(SignalContribution {
             signal: ScoringSignal::AnonymousUser,
@@ -138,15 +121,15 @@ fn apply_wikitext_quick_signals(
             note: None,
         });
     }
-    if matches!(performer, EditorIdentity::Temporary { .. }) {
+    if performer.is_temporary() {
         *score += 20;
         contributions.push(SignalContribution {
-            signal: ScoringSignal::AnonymousUser,
+            signal: ScoringSignal::TemporaryAccount,
             weight: 20,
             note: Some("temporary account".to_string()),
         });
     }
-    if event.byte_delta().unsigned_abs() > 500 {
+    if event.byte_delta() <= -500 {
         *score += 15;
         contributions.push(SignalContribution {
             signal: ScoringSignal::LargeContentRemoval,
@@ -193,6 +176,36 @@ mod tests {
         let talk = stream_event_to_queued_edit(&event("wikidatawiki", 1));
         assert_eq!(talk.event.content_model, None);
         assert!(!talk.score.contributions.is_empty());
+    }
+
+    #[wasm_bindgen_test]
+    fn live_editor_and_removal_signals_match_the_direction_of_the_edit() {
+        use sp42_core::ScoringSignal;
+        let mut edit = event("enwiki", 0);
+        edit.user = "123".into();
+        edit.length_new = edit.length_old + 501;
+        let added = stream_event_to_queued_edit(&edit);
+        assert!(added.event.performer.is_registered());
+        assert!(added.score.contributions.is_empty());
+
+        edit.user = "2001:db8::1".into();
+        let address = stream_event_to_queued_edit(&edit);
+        assert!(address.event.performer.is_anonymous());
+        assert_eq!(address.score.total, 20);
+
+        edit.user = "~2026-456".into();
+        edit.length_new = edit.length_old - 500;
+        let removed = stream_event_to_queued_edit(&edit);
+        assert!(removed.event.performer.is_temporary());
+        assert_eq!(removed.score.contributions.len(), 2);
+        assert_eq!(
+            removed.score.contributions[0].signal,
+            ScoringSignal::TemporaryAccount
+        );
+        assert_eq!(
+            removed.score.contributions[1].signal,
+            ScoringSignal::LargeContentRemoval
+        );
     }
 
     #[wasm_bindgen_test]

@@ -28,6 +28,24 @@ pub use recent_changes::{
 pub use stream_ingestor::StreamIngestor;
 pub use stream_runtime::{StreamRuntime, StreamRuntimeStatus};
 
+// A missing previous length denotes a new page. The streaming adapter
+// separately handles an omitted length observation.
+fn compute_byte_delta(new_length: i32, old_length: Option<i32>) -> i32 {
+    new_length.saturating_sub(old_length.unwrap_or(0))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn deltas_preserve_direction_and_saturate_at_both_limits() {
+        use super::compute_byte_delta;
+        assert_eq!(compute_byte_delta(60, None), 60);
+        assert_eq!(compute_byte_delta(20, Some(40)), -20);
+        assert_eq!(compute_byte_delta(i32::MAX, Some(-1)), i32::MAX);
+        assert_eq!(compute_byte_delta(i32::MIN, Some(1)), i32::MIN);
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod test_fixtures {
     use sp42_platform::WikiConfig;

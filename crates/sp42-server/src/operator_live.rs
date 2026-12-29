@@ -8,16 +8,16 @@ use axum::{
 use sp42_live::{LiveOperatorPhaseTiming, LiveOperatorTelemetry};
 use sp42_patrol::LiveOperatorView;
 
-use crate::http_errors::unauthorized_error;
+use crate::http_errors::gateway_error;
 use crate::live_queue::{
     LiveOperatorAssembly, LiveOperatorFinalization, LiveOperatorProductContext,
     LiveViewFilterParams, build_live_operator_notes, build_live_operator_products,
     finalize_live_operator_view, load_live_operator_bootstrap, load_live_queue_state,
-    load_selected_review_state, supervisor_snapshot_for_wiki,
+    load_selected_review_state,
 };
 use crate::runtime_adapters::BearerHttpClient;
 use crate::state::AppState;
-use crate::{access_token_for_request, storage_routes};
+use crate::storage_routes;
 
 pub(crate) fn operator_phase_timing(phase: &str, started_at: Instant) -> LiveOperatorPhaseTiming {
     LiveOperatorPhaseTiming {
@@ -32,41 +32,28 @@ pub(crate) async fn get_live_operator_view(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<LiveOperatorView>, (StatusCode, Json<serde_json::Value>)> {
-    // No session token → 401 (token-gated like the action/citation routes) so the
-    // wasm auth refresh re-gates to login, instead of the generic 502 the assembly
-    // would otherwise return and leave the user stranded on. Codex review #90.
-    if access_token_for_request(&state, &headers).await.is_none() {
-        return Err(unauthorized_error(
-            "No authenticated Wikimedia session is active.",
-        ));
-    }
-    live_operator_view(&state, &headers, &wiki_id, &filters)
-        .await
-        .map(Json)
-        .map_err(|error| {
-            (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({ "error": error })),
-            )
-        })
+    let total_started = Instant::now();
+    let assembly = load_live_operator_assembly(&state, &headers, &wiki_id, &filters).await?;
+    let finalization = build_live_operator_finalization(&wiki_id, total_started, assembly);
+    Ok(Json(finalize_live_operator_view(
+        &state,
+        &wiki_id,
+        finalization,
+    )))
 }
 
-pub(crate) async fn load_live_operator_assembly(
+async fn load_live_operator_assembly(
     state: &AppState,
     headers: &HeaderMap,
     wiki_id: &str,
     filters: &LiveViewFilterParams,
-) -> Result<LiveOperatorAssembly, String> {
+) -> Result<LiveOperatorAssembly, (StatusCode, Json<serde_json::Value>)> {
     let mut phase_timings = Vec::new();
-
     let phase_started = Instant::now();
-    let bootstrap = load_live_operator_bootstrap(state, headers, wiki_id).await?;
+    let (bootstrap, access_token) = load_live_operator_bootstrap(state, headers, wiki_id).await?;
     phase_timings.push(operator_phase_timing("bootstrap", phase_started));
 
     let phase_started = Instant::now();
-    let access_token = access_token_for_request(state, headers)
-        .await
-        .ok_or_else(|| "No local Wikimedia access token is available.".to_string())?;
     let client = BearerHttpClient::new(state.http_client.clone(), access_token.clone());
     let public_context = storage_routes::load_live_operator_public_context(
         state,
@@ -81,7 +68,7 @@ pub(crate) async fn load_live_operator_assembly(
     phase_timings.push(operator_phase_timing("public-documents", phase_started));
 
     let phase_started = Instant::now();
-    let queue_state = load_live_queue_state(
+    let (queue_state, ingestion_supervisor) = load_live_queue_state(
         state,
         wiki_id,
         filters,
@@ -89,7 +76,8 @@ pub(crate) async fn load_live_operator_assembly(
         &client,
         &public_context,
     )
-    .await?;
+    .await
+    .map_err(gateway_error)?;
     phase_timings.push(operator_phase_timing("recentchanges", phase_started));
 
     let phase_started = Instant::now();
@@ -107,7 +95,8 @@ pub(crate) async fn load_live_operator_assembly(
         &bootstrap.auth,
         selected,
     )
-    .await?;
+    .await
+    .map_err(gateway_error)?;
     phase_timings.push(operator_phase_timing("selection", phase_started));
 
     let mut queue_state = queue_state;
@@ -125,6 +114,7 @@ pub(crate) async fn load_live_operator_assembly(
         queue_state,
         selected_review,
         telemetry_phase_timings: phase_timings,
+        ingestion_supervisor,
     })
 }
 
@@ -176,21 +166,6 @@ pub(crate) fn build_live_operator_finalization(
         ),
         telemetry,
         notes,
-        ingestion_supervisor: None,
+        ingestion_supervisor: assembly.ingestion_supervisor,
     }
-}
-
-pub(crate) async fn live_operator_view(
-    state: &AppState,
-    headers: &HeaderMap,
-    wiki_id: &str,
-    filters: &LiveViewFilterParams,
-) -> Result<LiveOperatorView, String> {
-    let total_started = Instant::now();
-    let assembly = load_live_operator_assembly(state, headers, wiki_id, filters).await?;
-    let mut finalization = build_live_operator_finalization(wiki_id, total_started, assembly);
-    finalization.ingestion_supervisor = supervisor_snapshot_for_wiki(state, wiki_id)
-        .await
-        .map(|snapshot| snapshot.status);
-    Ok(finalize_live_operator_view(state, wiki_id, finalization))
 }

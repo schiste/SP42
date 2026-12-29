@@ -182,7 +182,7 @@ pub fn scenario_badges(report: &PatrolScenarioReport) -> Vec<(String, Tone)> {
         queue_badge(report.queue_depth),
         readiness_badge(report.readiness),
         (
-            format!("{} available", available_sections),
+            format!("{available_sections} available"),
             if available_sections == report.sections.len() {
                 Tone::Success
             } else {

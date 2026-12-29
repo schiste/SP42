@@ -82,7 +82,7 @@ pub fn inspector_entries_from_lines(lines: &[String]) -> Vec<InspectorEntry> {
 
 #[must_use]
 pub fn classify_inspector_line(line: &str) -> InspectorLineKind {
-    let prefix = line.split_once('=').map(|(left, _)| left).unwrap_or(line);
+    let prefix = line.split_once('=').map_or(line, |(left, _)| left);
     let prefix = prefix.trim();
 
     match prefix {

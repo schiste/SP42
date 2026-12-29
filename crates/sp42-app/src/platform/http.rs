@@ -224,6 +224,27 @@ pub(crate) async fn get_bytes(url: &str, context: &str) -> Result<Vec<u8>, Strin
     read_bytes(Request::get(url), None, context, Origin::Api).await
 }
 
+/// GET a typed API resource through the same authentication and cancellation
+/// path as the adapters that need their own decoders.
+pub(super) async fn get_json<T: serde::de::DeserializeOwned>(
+    path: &str,
+    request_label: &str,
+    parse_label: Option<&str>,
+) -> Result<T, String> {
+    let bytes = get_bytes(&super::config::api_url(path), request_label).await?;
+    decode_json(&bytes, parse_label)
+}
+
+fn decode_json<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+    label: Option<&str>,
+) -> Result<T, String> {
+    serde_json::from_slice(bytes).map_err(|error| match label {
+        Some(label) => format!("{label}: {error}"),
+        None => error.to_string(),
+    })
+}
+
 pub(super) async fn session_bytes(url: &str) -> Result<Vec<u8>, String> {
     read_bytes(
         Request::get(url),
@@ -285,6 +306,18 @@ pub(crate) async fn post_json_bytes(
 mod tests {
     use super::{format_http_error, is_success_status};
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn typed_reads_preserve_optional_values_and_error_context() {
+        assert_eq!(
+            super::decode_json::<Option<u64>>(b"null", Some("parse diff")),
+            Ok(None)
+        );
+        let malformed = br#"{"id":7}"#;
+        let plain = super::decode_json::<u64>(malformed, None).unwrap_err();
+        let labeled = super::decode_json::<u64>(malformed, Some("parse diff")).unwrap_err();
+        assert_eq!(labeled, format!("parse diff: {plain}"));
+    }
 
     #[wasm_bindgen_test]
     fn success_status_only_matches_2xx() {

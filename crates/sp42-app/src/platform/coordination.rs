@@ -5,7 +5,10 @@ use sp42_coordination::{CoordinationRoomSummary, CoordinationSnapshot, Coordinat
 use sp42_core::routes;
 
 #[cfg(target_arch = "wasm32")]
-use super::{config::api_url, http::get_bytes};
+use super::{
+    config::api_url,
+    http::{get_bytes, get_json},
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoomInspectionReport {
@@ -249,24 +252,24 @@ pub fn coordination_room_narrative_lines(report: &RoomInspectionReport) -> Vec<S
 
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_coordination_snapshot() -> Result<CoordinationSnapshot, String> {
-    let bytes = get_bytes(
-        &api_url(routes::COORDINATION_ROOMS_PATH),
+    get_json(
+        routes::COORDINATION_ROOMS_PATH,
         "fetch coordination snapshot",
+        None,
     )
-    .await?;
-    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
+    .await
 }
 
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_coordination_room_state(
     wiki_id: &str,
 ) -> Result<CoordinationStateSummary, String> {
-    let bytes = get_bytes(
-        &api_url(&routes::coordination_room_path(wiki_id)),
+    get_json(
+        &routes::coordination_room_path(wiki_id),
         "fetch coordination room state",
+        None,
     )
-    .await?;
-    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
+    .await
 }
 
 #[cfg(target_arch = "wasm32")]

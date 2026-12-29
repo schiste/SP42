@@ -7,7 +7,12 @@ use sp42_core::{
 use sp42_reporting::ServerDebugSummary;
 
 #[cfg(target_arch = "wasm32")]
-use super::{auth, config::api_url, coordination, http::get_bytes};
+use super::{
+    auth,
+    config::api_url,
+    coordination,
+    http::{get_bytes, get_json},
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DevActionHistoryRecord {
@@ -85,12 +90,12 @@ pub fn preview_dev_action_history() -> Vec<DevActionHistoryRecord> {
 
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_server_debug_summary() -> Result<ServerDebugSummary, String> {
-    let bytes = get_bytes(
-        &api_url(routes::DEBUG_SUMMARY_PATH),
+    get_json(
+        routes::DEBUG_SUMMARY_PATH,
         "fetch server debug summary",
+        None,
     )
-    .await?;
-    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
+    .await
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -105,12 +110,12 @@ pub async fn fetch_runtime_debug_status() -> Result<RuntimeDebugStatus, String> 
 
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_dev_auth_capabilities(wiki_id: &str) -> Result<DevAuthCapabilityReport, String> {
-    let bytes = get_bytes(
-        &api_url(&routes::dev_auth_capabilities_path(wiki_id)),
+    get_json(
+        &routes::dev_auth_capabilities_path(wiki_id),
         "fetch dev auth capabilities",
+        None,
     )
-    .await?;
-    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
+    .await
 }
 
 #[cfg(target_arch = "wasm32")]

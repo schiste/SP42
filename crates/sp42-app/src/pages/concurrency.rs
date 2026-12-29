@@ -1,6 +1,6 @@
 //! Each read lane belongs to its Leptos owner. Replacing the ticket or
 //! disposing the owner drops the currently registered HTTP read.
-use futures::future::{AbortHandle, abortable};
+use futures::future::{AbortHandle, FutureExt, LocalBoxFuture, Shared, WeakShared, abortable};
 use leptos::prelude::*;
 use std::sync::Arc;
 
@@ -76,6 +76,42 @@ impl ReadTicket {
     }
 }
 
+/// Keep only weak references. When the last interested view or read ticket is
+/// cancelled, the underlying fetch and body reader should be dropped with it.
+pub(crate) type PendingReads<K, T> =
+    StoredValue<Vec<(K, WeakShared<LocalBoxFuture<'static, T>>)>, LocalStorage>;
+
+pub(crate) fn join_read<K: Eq + 'static, T: Clone + 'static>(
+    reads: PendingReads<K, T>,
+    key: K,
+    request: impl Future<Output = T> + 'static,
+) -> Option<Shared<LocalBoxFuture<'static, T>>> {
+    reads.try_update_value(|pending| {
+        let mut matching = None;
+        pending.retain(|(active, weak)| {
+            let Some(read) = weak.upgrade() else {
+                return false;
+            };
+            // Only successful values enter the caller's separate cache. Never
+            // replay a finished error while another waiter is waking up.
+            if read.peek().is_some() {
+                return false;
+            }
+            if *active == key {
+                matching = Some(read);
+            }
+            true
+        });
+        matching.unwrap_or_else(|| {
+            let read = request.boxed_local().shared();
+            if let Some(weak) = read.downgrade() {
+                pending.push((key, weak));
+            }
+            read
+        })
+    })
+}
+
 /// A synchronous reservation shared by every mutation path for one surface.
 #[derive(Clone, Copy)]
 pub(crate) struct MutationSlot(RwSignal<bool>);
@@ -117,6 +153,35 @@ mod tests {
     use futures::future::{join_all, poll_fn};
     use std::task::Poll;
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    async fn concurrent_waiters_share_one_read_and_never_replay_an_error() {
+        let owner = Owner::new();
+        let reads = owner.with(|| StoredValue::new_local(Vec::new()));
+        let start = |id, value| join_read(reads, id, async move { value }).unwrap();
+        let first = start(1, Err("offline"));
+        let sibling = start(1, Ok(2));
+        let other = start(2, Ok(3));
+        assert!(first.ptr_eq(&sibling));
+        assert!(!first.ptr_eq(&other));
+        assert_eq!(first.await, Err("offline"));
+        assert_eq!(start(1, Ok(4)).await, Ok(4));
+        assert_eq!(sibling.await, Err("offline"));
+        assert_eq!(other.await, Ok(3));
+    }
+
+    #[wasm_bindgen_test]
+    fn pending_read_does_not_outlive_its_last_waiter() {
+        let owner = Owner::new();
+        let reads = owner.with(|| StoredValue::new_local(Vec::new()));
+        let (sender, receiver) = futures::channel::oneshot::channel::<()>();
+        let first = join_read(reads, 1, receiver).unwrap();
+        let sibling = join_read(reads, 1, async { Ok(()) }).unwrap();
+        drop(first);
+        assert!(!sender.is_canceled());
+        drop(sibling);
+        assert!(sender.is_canceled());
+    }
 
     #[wasm_bindgen_test]
     async fn ten_overlapping_mutations_only_send_once_then_release() {

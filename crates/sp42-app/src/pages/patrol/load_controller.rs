@@ -31,6 +31,7 @@ pub(super) struct PatrolLoadController {
 pub(super) struct PatrolLoadControllerInput {
     pub(super) active_wiki_id: String,
     pub(super) filters: ReadSignal<PatrolFilterParams>,
+    pub(super) queue: Memo<Vec<QueuedEdit>>,
     pub(super) selected_index: Memo<usize>,
     pub(super) selected_rev_id: ReadSignal<Option<u64>>,
     pub(super) set_selected_rev_id: WriteSignal<Option<u64>>,
@@ -44,6 +45,7 @@ struct ApplyLoadedViewContext {
     set_view_data: WriteSignal<Option<LiveOperatorView>>,
     set_load_error: WriteSignal<Option<String>>,
     set_next_continue: WriteSignal<Option<String>>,
+    queue: Memo<Vec<QueuedEdit>>,
     selected_rev_id: ReadSignal<Option<u64>>,
     set_selected_rev_id: WriteSignal<Option<u64>>,
     all_edits: ReadSignal<Vec<QueuedEdit>>,
@@ -64,6 +66,7 @@ pub(super) fn create_patrol_load_controller(
         set_view_data,
         set_load_error,
         set_next_continue,
+        queue: input.queue,
         selected_rev_id: input.selected_rev_id,
         set_selected_rev_id: input.set_selected_rev_id,
         all_edits: input.all_edits,
@@ -180,7 +183,12 @@ fn apply_loaded_view(
         context.set_all_edits.set(merged);
         context.set_selected_rev_id.set(next);
     }
-    prefetch_queue_diffs(&view, context.artifacts);
+    // Grouping may change the old revision. Prefetch the exact pairs the
+    // foreground will request, excluding hidden and already removed rows.
+    let selected = context.selected_rev_id.get_untracked();
+    context.queue.with_untracked(|queue| {
+        prefetch_queue_diffs(queue, selected, context.artifacts);
+    });
     context.set_view_data.set(Some(view));
 }
 

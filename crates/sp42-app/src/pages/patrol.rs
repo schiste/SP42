@@ -67,6 +67,7 @@ pub fn PatrolSurface() -> impl IntoView {
     let load_controller = create_patrol_load_controller(PatrolLoadControllerInput {
         active_wiki_id: active_wiki_id.clone(),
         filters,
+        queue: queue_signal,
         selected_index,
         selected_rev_id,
         set_selected_rev_id,

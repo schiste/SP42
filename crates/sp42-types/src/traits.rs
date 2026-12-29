@@ -5,7 +5,6 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -183,7 +182,9 @@ pub struct FileStorage {
     root: PathBuf,
 }
 
-static FILE_STORAGE_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+mod atomic_file;
+#[cfg(test)]
+mod file_storage_tests;
 
 impl FileStorage {
     #[must_use]
@@ -222,20 +223,10 @@ impl Storage for FileStorage {
         fs::create_dir_all(&self.root).map_err(|error| StorageError::Operation {
             message: error.to_string(),
         })?;
-        let target = self.key_path(&key);
-        let sequence = FILE_STORAGE_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let temp_path = self.root.join(format!(
-            ".{}.{}.tmp",
-            target
-                .file_name()
-                .map_or_else(|| "checkpoint".into(), |name| name.to_string_lossy()),
-            sequence
-        ));
-        fs::write(&temp_path, value).map_err(|error| StorageError::Operation {
-            message: error.to_string(),
-        })?;
-        fs::rename(temp_path, target).map_err(|error| StorageError::Operation {
-            message: error.to_string(),
+        atomic_file::replace(&self.key_path(&key), &value).map_err(|error| {
+            StorageError::Operation {
+                message: error.to_string(),
+            }
         })
     }
 

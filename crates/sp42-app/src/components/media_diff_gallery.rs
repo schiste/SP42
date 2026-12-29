@@ -7,42 +7,40 @@ use sp42_ui::{
     Tone,
 };
 
-use super::ui_children;
+use super::{paged_rows, ui_children};
 
 #[component]
 pub fn MediaDiffGallery(report: MediaDiffReport) -> impl IntoView {
+    let [added, removed, changed] = group_entries(report);
     MediaGalleryPanel(MediaGalleryPanelProps::new(
         "Media diff",
         "Media diff",
         "Explicit file/gallery references added or removed in wikitext",
         ui_children(move || {
-            view! {
-                {ScrollStack(ScrollStackProps::new(ui_children(move || view! {
-            {move || {
-                let added = entries_for_kind(&report, MediaDiffKind::Added);
-                let removed = entries_for_kind(&report, MediaDiffKind::Removed);
-                let changed = entries_for_kind(&report, MediaDiffKind::Changed);
-
+            ScrollStack(ScrollStackProps::new(ui_children(move || {
                 view! {
                     {render_group("Added", Tone::Success, added)}
                     {render_group("Removed", Tone::Danger, removed)}
                     {render_group("Changed usage", Tone::Warning, changed)}
-                }.into_any()
-            }}
-                }.into_any())))}
-            }
+                }
+                .into_any()
+            })))
             .into_any()
         }),
     ))
 }
 
-fn entries_for_kind(report: &MediaDiffReport, kind: MediaDiffKind) -> Vec<MediaDiffEntry> {
-    report
-        .entries
-        .iter()
-        .filter(|entry| entry.kind == kind)
-        .cloned()
-        .collect()
+fn group_entries(report: MediaDiffReport) -> [Vec<MediaDiffEntry>; 3] {
+    let mut groups = [Vec::new(), Vec::new(), Vec::new()];
+    for entry in report.entries {
+        let index = match entry.kind {
+            MediaDiffKind::Added => 0,
+            MediaDiffKind::Removed => 1,
+            MediaDiffKind::Changed => 2,
+        };
+        groups[index].push(entry);
+    }
+    groups
 }
 
 fn render_group(
@@ -58,12 +56,7 @@ fn render_group(
         MediaGroupProps::new(
             title,
             entries.len(),
-            ui_children(move || {
-                view! {
-                {entries.into_iter().map(render_entry_card).collect_view()}
-                }
-                .into_any()
-            }),
+            ui_children(move || paged_rows(entries, render_entry_card)),
         )
         .with_tone(tone),
     )
@@ -132,7 +125,7 @@ mod tests {
     use sp42_core::{MediaDiffEntry, MediaDiffKind, MediaDiffReport};
     use wasm_bindgen_test::wasm_bindgen_test;
 
-    use super::{entries_for_kind, usage_summary_line};
+    use super::{group_entries, usage_summary_line};
 
     fn sample_report() -> MediaDiffReport {
         MediaDiffReport {
@@ -165,8 +158,10 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
-    fn entries_for_kind_filters_entries() {
-        let added = entries_for_kind(&sample_report(), MediaDiffKind::Added);
+    fn group_entries_preserves_kinds() {
+        let [added, removed, changed] = group_entries(sample_report());
+        assert_eq!(removed.len(), 1);
+        assert!(changed.is_empty());
         assert_eq!(added.len(), 1);
         assert_eq!(added[0].display_title, "Added.jpg");
     }

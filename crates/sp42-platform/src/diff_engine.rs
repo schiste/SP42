@@ -1,9 +1,17 @@
 //! Structured diff generation lives here.
 
-use std::collections::HashMap;
+mod bounded;
+mod scanning;
+
+#[cfg(test)]
+mod hotpaths_tests;
+
+use std::collections::{BTreeMap, HashMap};
+
+use scanning::{remove_link_family, remove_reference_constructs, tokenize_inline_anchors};
 
 use serde::{Deserialize, Serialize};
-use similar::{ChangeTag, TextDiff};
+use similar::{ChangeTag, DiffableStr, TextDiff};
 
 use crate::types::ScoringSignalParameters;
 use crate::wikitext_syntax::parse_section_heading;
@@ -260,6 +268,10 @@ pub fn detect_link_addition_only(diff: &StructuredDiff) -> Option<String> {
 
     let before = before_text(diff);
     let after = after_text(diff);
+    link_addition(&before, &after)
+}
+
+fn link_addition(before: &str, after: &str) -> Option<String> {
     let inserted_wrapper_chars = after
         .chars()
         .filter(|ch| matches!(ch, '[' | ']'))
@@ -284,7 +296,8 @@ pub fn analyze_diff_for_scoring(
 
     DiffScoringHints {
         additive_only: DiffAdditiveOnlyHints {
-            link_addition_only: detect_link_addition_only(diff).is_some(),
+            link_addition_only: diff.stats.insert_segments > 0
+                && link_addition(&before, &after).is_some(),
             reference_addition_only: detect_reference_addition_only(&before, &after),
             category_addition_only: detect_category_addition_only(&before, &after),
         },
@@ -308,33 +321,40 @@ pub fn analyze_diff_for_scoring(
 
 #[must_use]
 pub fn diff_lines(before: &str, after: &str) -> StructuredDiff {
-    let mut diff = collect_segments(
-        DiffMode::Lines,
-        TextDiff::from_lines(before, after).iter_all_changes(),
-    );
+    let mut diff = bounded::compare(DiffMode::Lines, before, after);
     compute_inline_highlights(&mut diff.segments);
-    diff.hunks = build_diff_hunks(&diff.segments, before, after, 3);
+    diff.hunks = build_diff_hunks(&diff.segments, before, after, bounded::CONTEXT_LINES);
     diff
 }
 
 #[must_use]
 pub fn diff_chars(before: &str, after: &str) -> StructuredDiff {
-    collect_segments(
-        DiffMode::Chars,
-        TextDiff::from_chars(before, after).iter_all_changes(),
-    )
+    bounded::compare(DiffMode::Chars, before, after)
 }
 
 /// For each adjacent Delete→Insert pair, compute word-level inline
 /// highlights so the UI can show exactly which words changed instead of
 /// painting the entire segment red/green.
 fn compute_inline_highlights(segments: &mut [DiffSegment]) {
+    // Inline annotations are optional. Charge both sides of each pair before
+    // tokenizing, and keep the original segments intact when detail is skipped.
+    const MAX_PAIR_BYTES: usize = 8192;
+    let mut remaining = 32 * 1024;
     let len = segments.len();
     let mut i = 0;
     while i + 1 < len {
         if segments[i].kind == DiffSegmentKind::Delete
             && segments[i + 1].kind == DiffSegmentKind::Insert
         {
+            let size = segments[i]
+                .text
+                .len()
+                .saturating_add(segments[i + 1].text.len());
+            if size > MAX_PAIR_BYTES || size > remaining {
+                i += 2;
+                continue;
+            }
+            remaining -= size;
             let (del_spans, ins_spans) =
                 compute_inline_highlight_pair(&segments[i].text, &segments[i + 1].text);
             segments[i].inline_highlights = del_spans;
@@ -349,6 +369,9 @@ fn compute_inline_highlights(segments: &mut [DiffSegment]) {
 fn compute_inline_highlight_pair(before: &str, after: &str) -> (Vec<InlineSpan>, Vec<InlineSpan>) {
     let before_tokens = tokenize_inline_anchors(before);
     let after_tokens = tokenize_inline_anchors(after);
+    if before_tokens.len() + after_tokens.len() > 512 {
+        return (Vec::new(), Vec::new());
+    }
     let (before_equal_ranges, after_equal_ranges) =
         collect_equal_anchor_ranges(before, &before_tokens, after, &after_tokens);
 
@@ -366,7 +389,12 @@ fn compute_inline_highlight_pair_word_diff(
     before: &str,
     after: &str,
 ) -> (Vec<InlineSpan>, Vec<InlineSpan>) {
-    let word_diff = TextDiff::from_words(before, after);
+    let old = before.tokenize_words();
+    let new = after.tokenize_words();
+    if old.len() + new.len() > 512 {
+        return (Vec::new(), Vec::new());
+    }
+    let word_diff = TextDiff::from_slices(&old, &new);
     let mut del_spans = Vec::new();
     let mut ins_spans = Vec::new();
     for change in word_diff.iter_all_changes() {
@@ -410,117 +438,6 @@ type InlineNgramHit = (usize, usize, usize);
 type InlineAnchorCandidate = (usize, usize, usize, usize, usize, usize, usize, usize);
 type InlineRange = (usize, usize);
 type InlineRangePair = (Vec<InlineRange>, Vec<InlineRange>);
-
-fn tokenize_inline_anchors(text: &str) -> Vec<InlineAnchorToken> {
-    let mut tokens = Vec::new();
-    let mut cursor = 0usize;
-
-    while cursor < text.len() {
-        let rest = &text[cursor..];
-
-        if let Some(end) = consume_balanced_construct(rest, "[[", "]]") {
-            let raw = &rest[..end];
-            tokens.push(InlineAnchorToken {
-                normalized: raw.to_ascii_lowercase(),
-                start: cursor,
-                end: cursor + end,
-            });
-            cursor += end;
-            continue;
-        }
-
-        if let Some(end) = consume_balanced_construct(rest, "{{", "}}") {
-            let raw = &rest[..end];
-            tokens.push(InlineAnchorToken {
-                normalized: raw.to_ascii_lowercase(),
-                start: cursor,
-                end: cursor + end,
-            });
-            cursor += end;
-            continue;
-        }
-
-        if let Some(end) = consume_ref_construct(rest) {
-            let raw = &rest[..end];
-            tokens.push(InlineAnchorToken {
-                normalized: raw.to_ascii_lowercase(),
-                start: cursor,
-                end: cursor + end,
-            });
-            cursor += end;
-            continue;
-        }
-
-        let Some(ch) = rest.chars().next() else {
-            break;
-        };
-
-        if ch.is_alphanumeric() {
-            let start = cursor;
-            let mut end = cursor + ch.len_utf8();
-            for next in text[end..].chars() {
-                if next.is_alphanumeric() || matches!(next, '\'' | '’' | '-' | '_') {
-                    end += next.len_utf8();
-                    continue;
-                }
-                break;
-            }
-            let raw = &text[start..end];
-            tokens.push(InlineAnchorToken {
-                normalized: raw.to_ascii_lowercase(),
-                start,
-                end,
-            });
-            cursor = end;
-            continue;
-        }
-
-        cursor += ch.len_utf8();
-    }
-
-    tokens
-}
-
-fn consume_balanced_construct(input: &str, open: &str, close: &str) -> Option<usize> {
-    if !input.starts_with(open) {
-        return None;
-    }
-
-    let mut depth = 0usize;
-    let mut cursor = 0usize;
-    while cursor < input.len() {
-        let rest = &input[cursor..];
-        if rest.starts_with(open) {
-            depth += 1;
-            cursor += open.len();
-            continue;
-        }
-        if rest.starts_with(close) {
-            depth = depth.saturating_sub(1);
-            cursor += close.len();
-            if depth == 0 {
-                return Some(cursor);
-            }
-            continue;
-        }
-        let ch = rest.chars().next()?;
-        cursor += ch.len_utf8();
-    }
-
-    None
-}
-
-fn consume_ref_construct(input: &str) -> Option<usize> {
-    let lowered = input.to_ascii_lowercase();
-    if !lowered.starts_with("<ref") {
-        return None;
-    }
-    if let Some(end) = lowered.find("/>") {
-        return Some(end + 2);
-    }
-    let close_start = lowered.find("</ref>")?;
-    Some(close_start + "</ref>".len())
-}
 
 fn collect_equal_anchor_ranges(
     before_text: &str,
@@ -605,8 +522,6 @@ fn collect_equal_anchor_ranges(
         after_ranges.push((after_start, after_end));
     }
 
-    before_ranges.sort_unstable();
-    after_ranges.sort_unstable();
     (
         merge_touching_ranges(before_ranges),
         merge_touching_ranges(after_ranges),
@@ -703,7 +618,8 @@ fn push_change_span(
     }
     let chunk = &text[start..end];
     let leading_ws_len = chunk.len() - chunk.trim_start().len();
-    let trailing_ws_len = chunk.len() - chunk.trim_end().len();
+    // An all-whitespace gap is one equal span, never both leading and trailing.
+    let trailing_ws_len = (chunk.len() - chunk.trim_end().len()).min(chunk.len() - leading_ws_len);
     let change_start = start + leading_ws_len;
     let change_end = end.saturating_sub(trailing_ws_len);
 
@@ -729,21 +645,20 @@ fn push_change_span(
 
 fn collect_segments<'a>(
     mode: DiffMode,
-    changes: impl IntoIterator<Item = similar::Change<&'a str>>,
+    changes: impl IntoIterator<Item = (ChangeTag, &'a str)>,
 ) -> StructuredDiff {
     let mut segments = Vec::new();
     let mut stats = DiffStats::default();
     let mut before_line = 1usize;
     let mut after_line = 1usize;
 
-    for change in changes {
-        let text = change.to_string_lossy().to_string();
+    for (tag, text) in changes {
         let character_count = text.chars().count();
         let line_count = match mode {
-            DiffMode::Lines => count_text_lines(&text),
+            DiffMode::Lines => bounded::lines(text).count(),
             DiffMode::Chars => 0,
         };
-        let kind = match change.tag() {
+        let kind = match tag {
             ChangeTag::Equal => {
                 stats.equal_segments += 1;
                 stats.equal_char_count += character_count;
@@ -785,7 +700,7 @@ fn collect_segments<'a>(
 
         segments.push(DiffSegment {
             kind,
-            text,
+            text: text.to_owned(),
             before,
             after,
             inline_highlights: Vec::new(),
@@ -944,7 +859,7 @@ fn classify_hunk_kind(segments: &[DiffSegment]) -> DiffHunkKind {
 }
 
 fn build_section_index(text: &str) -> Vec<(usize, String)> {
-    text.lines()
+    bounded::lines(text)
         .enumerate()
         .filter_map(|(index, line)| parse_section_heading(line).map(|heading| (index + 1, heading)))
         .collect()
@@ -955,12 +870,12 @@ fn resolve_section_label(
     sections: &[(usize, String)],
 ) -> Option<String> {
     let line = span?.start_line;
-    sections
-        .iter()
-        .take_while(|(section_line, _)| *section_line <= line)
-        .last()
-        .map(|(_, label)| label.clone())
-        .or_else(|| Some("Lead".to_string()))
+    let end = sections.partition_point(|(section_line, _)| *section_line <= line);
+    Some(
+        sections[..end]
+            .last()
+            .map_or_else(|| "Lead".to_string(), |(_, label)| label.clone()),
+    )
 }
 
 fn collect_hunk_markers(segments: &[DiffSegment]) -> Vec<DiffMarker> {
@@ -1012,7 +927,7 @@ fn contains_interwiki_markup(lowered: &str) -> bool {
         .split("[[")
         .skip(1)
         .filter_map(|part| part.split("]]").next())
-        .any(|candidate| is_interwiki_link(&format!("[[{candidate}]]")))
+        .any(is_interwiki_target)
 }
 
 fn build_hunk_notes(
@@ -1049,17 +964,16 @@ fn build_hunk_notes(
 
 fn annotate_moves(hunks: &mut [DiffHunk]) {
     let mut next_group = 1usize;
-    let mut consumed = vec![false; hunks.len()];
-
     for hunk in hunks.iter_mut() {
-        if hunk.kind != DiffHunkKind::Modification || hunk.move_group.is_some() {
+        if hunk.kind != DiffHunkKind::Modification
+            || hunk.move_group.is_some()
+            || hunk.section.before == hunk.section.after
+        {
             continue;
         }
         let removed = normalized_hunk_side_text(hunk, DiffSegmentKind::Delete);
         let inserted = normalized_hunk_side_text(hunk, DiffSegmentKind::Insert);
-        let sections_differ = hunk.section.before != hunk.section.after;
         if let (Some(removed), Some(inserted)) = (removed, inserted)
-            && sections_differ
             && is_probable_move_match(&removed, &inserted)
         {
             hunk.move_group = Some(next_group);
@@ -1069,41 +983,57 @@ fn annotate_moves(hunks: &mut [DiffHunk]) {
         }
     }
 
-    for source_index in 0..hunks.len() {
-        if consumed[source_index] || hunks[source_index].kind != DiffHunkKind::Removal {
+    if !hunks.iter().any(|h| h.kind == DiffHunkKind::Removal)
+        || !hunks.iter().any(|h| h.kind == DiffHunkKind::Addition)
+    {
+        return;
+    }
+    let signatures: Vec<_> = hunks.iter().map(normalized_change_text).collect();
+    let mut targets: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut lengths = vec![0; hunks.len()];
+    for (index, text) in signatures.iter().enumerate() {
+        if hunks[index].kind == DiffHunkKind::Addition
+            && let Some(text) = text
+        {
+            let bag = WordBag::new(text);
+            lengths[index] = bag.len;
+            for word in bag.counts.into_keys() {
+                targets.entry(word).or_default().push(index);
+            }
+        }
+    }
+    for (source, text) in signatures.iter().enumerate() {
+        if hunks[source].kind != DiffHunkKind::Removal {
             continue;
         }
-        let Some(source_signature) = normalized_change_text(&hunks[source_index]) else {
-            continue;
-        };
-        for target_index in 0..hunks.len() {
-            if source_index == target_index
-                || consumed[target_index]
-                || hunks[target_index].kind != DiffHunkKind::Addition
-            {
-                continue;
+        let Some(text) = text else { continue };
+        // One membership hit per distinct target word, but count *every*
+        // occurrence on the source side. The first matching addition wins.
+        let bag = WordBag::new(text);
+        let mut candidates = BTreeMap::<usize, usize>::new();
+        for (word, count) in bag.counts {
+            if let Some(matches) = targets.get(word) {
+                for &index in matches {
+                    if lengths[index] > 0 {
+                        *candidates.entry(index).or_default() += count;
+                    }
+                }
             }
-            let Some(target_signature) = normalized_change_text(&hunks[target_index]) else {
-                continue;
-            };
-            if !is_probable_move_match(&source_signature, &target_signature) {
-                continue;
+        }
+        if let Some((target, _)) = candidates
+            .into_iter()
+            .find(|&(index, shared)| probable_move(bag.len, lengths[index], shared))
+        {
+            lengths[target] = 0;
+            for (index, role) in [
+                (source, DiffMoveRole::Source),
+                (target, DiffMoveRole::Target),
+            ] {
+                hunks[index].move_group = Some(next_group);
+                hunks[index].move_role = Some(role);
+                hunks[index].notes.push("probable moved block".to_string());
             }
-
-            hunks[source_index].move_group = Some(next_group);
-            hunks[source_index].move_role = Some(DiffMoveRole::Source);
-            hunks[source_index]
-                .notes
-                .push("probable moved block".to_string());
-            hunks[target_index].move_group = Some(next_group);
-            hunks[target_index].move_role = Some(DiffMoveRole::Target);
-            hunks[target_index]
-                .notes
-                .push("probable moved block".to_string());
-            consumed[source_index] = true;
-            consumed[target_index] = true;
             next_group += 1;
-            break;
         }
     }
 }
@@ -1125,44 +1055,63 @@ fn normalized_change_text(hunk: &DiffHunk) -> Option<String> {
 }
 
 fn normalized_hunk_side_text(hunk: &DiffHunk, relevant_kind: DiffSegmentKind) -> Option<String> {
-    let normalized_lines = hunk
+    let mut joined = String::new();
+    for line in hunk
         .segments
         .iter()
         .filter(|segment| segment.kind == relevant_kind)
         .flat_map(|segment| segment.text.lines())
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect::<Vec<_>>();
-
-    let joined = normalized_lines.join("\n");
+    {
+        // A coarse replacement is already shown in full. Avoid allocating
+        // unbounded optional word indexes for it.
+        if joined.len().saturating_add(line.len()) > 512 * 1024 {
+            return None;
+        }
+        if !joined.is_empty() {
+            joined.push('\n');
+        }
+        joined.push_str(line);
+    }
+    joined.make_ascii_lowercase();
     (!joined.is_empty()).then_some(joined)
 }
 
-fn is_probable_move_match(left: &str, right: &str) -> bool {
-    let left_words = normalized_word_bag(left);
-    let right_words = normalized_word_bag(right);
-    if left_words.is_empty() || right_words.is_empty() {
-        return false;
-    }
-
-    let shared = left_words
-        .iter()
-        .filter(|word| right_words.contains(*word))
-        .count();
-    let total = left_words.len() + right_words.len() - shared;
-    if total == 0 {
-        return true;
-    }
-
-    shared.saturating_mul(10) >= total.saturating_mul(6)
+struct WordBag<'a> {
+    counts: HashMap<&'a str, usize>,
+    len: usize,
 }
 
-fn normalized_word_bag(text: &str) -> Vec<String> {
-    text.split(|ch: char| !ch.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect()
+impl<'a> WordBag<'a> {
+    fn new(normalized: &'a str) -> Self {
+        let mut counts = HashMap::new();
+        let mut len = 0;
+        for word in normalized
+            .split(|ch: char| !ch.is_alphanumeric())
+            .filter(|s| !s.is_empty())
+        {
+            *counts.entry(word).or_default() += 1;
+            len += 1;
+        }
+        Self { counts, len }
+    }
+}
+
+fn is_probable_move_match(left: &str, right: &str) -> bool {
+    let left = WordBag::new(left);
+    let right = WordBag::new(right);
+    let shared = left
+        .counts
+        .into_iter()
+        .filter_map(|(word, count)| right.counts.contains_key(word).then_some(count))
+        .sum();
+    probable_move(left.len, right.len, shared)
+}
+
+fn probable_move(left: usize, right: usize, shared: usize) -> bool {
+    let total = left + right - shared;
+    left > 0 && right > 0 && shared.saturating_mul(10) >= total.saturating_mul(6)
 }
 
 fn diff_marker_label(marker: DiffMarker) -> &'static str {
@@ -1181,19 +1130,6 @@ fn line_span(start_line: usize, line_count: usize) -> Option<DiffLineSpan> {
         start_line,
         line_count,
     })
-}
-
-fn count_text_lines(text: &str) -> usize {
-    if text.is_empty() {
-        return 0;
-    }
-
-    let newline_count = text.chars().filter(|ch| *ch == '\n').count();
-    if text.ends_with('\n') {
-        newline_count
-    } else {
-        newline_count + 1
-    }
 }
 
 fn before_text(diff: &StructuredDiff) -> String {
@@ -1246,23 +1182,36 @@ fn detect_interwiki_addition_only(before_text: &str, after_text: &str) -> bool {
 }
 
 fn is_category_link(candidate: &str) -> bool {
-    let lowered = candidate.trim().to_ascii_lowercase();
-    lowered.starts_with("[[category:") || lowered.starts_with("[[catégorie:")
+    ["[[category:", "[[catégorie:"].iter().any(|prefix| {
+        candidate
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    })
 }
 
 fn is_interwiki_link(candidate: &str) -> bool {
-    let lowered = candidate.trim().to_ascii_lowercase();
-    if !lowered.starts_with("[[") || !lowered.ends_with("]]") {
-        return false;
-    }
-    let inner = &lowered[2..lowered.len() - 2];
-    let Some((prefix, _target)) = inner.split_once(':') else {
+    let Some(inner) = candidate
+        .strip_prefix("[[")
+        .and_then(|s| s.strip_suffix("]]"))
+    else {
         return false;
     };
-    if prefix.is_empty() || prefix.contains(' ') {
+    is_interwiki_target(inner)
+}
+
+fn is_interwiki_target(inner: &str) -> bool {
+    // Stop at the first non-language-code byte, including a nested opener.
+    // Searching for ':' throughout the candidate would rescan overlapping links.
+    let Some(end) = inner
+        .bytes()
+        .position(|ch| !ch.is_ascii_alphabetic() && ch != b'-')
+    else {
+        return false;
+    };
+    if end == 0 || inner.as_bytes()[end] != b':' {
         return false;
     }
-
+    let prefix = &inner[..end];
     let excluded = [
         "category",
         "catégorie",
@@ -1283,13 +1232,9 @@ fn is_interwiki_link(candidate: &str) -> bool {
         "project",
         "wikipedia",
     ];
-    if excluded.contains(&prefix) {
-        return false;
-    }
-
-    prefix
-        .chars()
-        .all(|ch| ch.is_ascii_lowercase() || ch == '-')
+    !excluded
+        .iter()
+        .any(|name| prefix.eq_ignore_ascii_case(name))
 }
 
 fn detect_mass_blanking(diff: &StructuredDiff, parameters: &ScoringSignalParameters) -> bool {
@@ -1326,96 +1271,6 @@ fn max_repeated_character_run(value: &str) -> u8 {
         max_run = max_run.max(run);
     }
     max_run
-}
-
-fn consume_ref_tag(value: &str) -> Option<&str> {
-    let lowered = value.to_ascii_lowercase();
-    if !lowered.starts_with("<ref") {
-        return None;
-    }
-    let end = lowered.find("</ref>")?;
-    Some(&value[end + "</ref>".len()..])
-}
-
-fn consume_reference_template(value: &str) -> Option<&str> {
-    let lowered = value.to_ascii_lowercase();
-    if !(lowered.starts_with("{{cite")
-        || lowered.starts_with("{{citation")
-        || lowered.starts_with("{{sfn"))
-    {
-        return None;
-    }
-
-    let mut depth = 0usize;
-    let mut iter = value.char_indices().peekable();
-    while let Some((idx, ch)) = iter.next() {
-        if ch == '{' && iter.peek().is_some_and(|(_, next)| *next == '{') {
-            depth += 1;
-            let _ = iter.next();
-            continue;
-        }
-        if ch == '}' && iter.peek().is_some_and(|(_, next)| *next == '}') {
-            depth = depth.saturating_sub(1);
-            let _ = iter.next();
-            if depth == 0 {
-                return Some(&value[idx + 2..]);
-            }
-        }
-    }
-    None
-}
-
-fn remove_reference_constructs(value: &str) -> String {
-    let mut remaining = value;
-    let mut output = String::new();
-
-    while !remaining.is_empty() {
-        if let Some(next) = consume_ref_tag(remaining) {
-            remaining = next;
-            continue;
-        }
-        if let Some(next) = consume_reference_template(remaining) {
-            remaining = next;
-            continue;
-        }
-
-        let Some(ch) = remaining.chars().next() else {
-            break;
-        };
-        output.push(ch);
-        remaining = &remaining[ch.len_utf8()..];
-    }
-
-    output
-}
-
-fn remove_link_family(value: &str, predicate: fn(&str) -> bool) -> String {
-    let mut remaining = value;
-    let mut output = String::new();
-
-    while !remaining.is_empty() {
-        if let Some(next) = consume_link_family(remaining, predicate) {
-            remaining = next;
-            continue;
-        }
-
-        let Some(ch) = remaining.chars().next() else {
-            break;
-        };
-        output.push(ch);
-        remaining = &remaining[ch.len_utf8()..];
-    }
-
-    output
-}
-
-fn consume_link_family(value: &str, predicate: fn(&str) -> bool) -> Option<&str> {
-    if !value.starts_with("[[") {
-        return None;
-    }
-    let end = value.find("]]")?;
-    let candidate = &value[..end + 2];
-    predicate(candidate).then_some(&value[end + 2..])
 }
 
 #[cfg(test)]

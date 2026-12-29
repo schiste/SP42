@@ -78,6 +78,7 @@ pub fn build_article_inventory(wiki_id: &str, title: &str, wikitext: &str) -> Ar
     let (categories, interwiki_links) = extract_page_links(wikitext);
     let section_headings = extract_section_headings(wikitext);
     let media_references = extract_media_references(wikitext);
+    let notes = inventory_notes(references.is_empty(), media_references.is_empty());
 
     ArticleInventory {
         wiki_id: wiki_id.to_string(),
@@ -93,17 +94,24 @@ pub fn build_article_inventory(wiki_id: &str, title: &str, wikitext: &str) -> Ar
         interwiki_links,
         templates,
         media_references,
-        notes: article_inventory_notes(wikitext),
+        notes,
     }
 }
 
 #[must_use]
 pub fn article_inventory_notes(wikitext: &str) -> Vec<String> {
+    inventory_notes(
+        extract_references(wikitext).is_empty(),
+        extract_media_references(wikitext).is_empty(),
+    )
+}
+
+fn inventory_notes(no_refs: bool, no_media: bool) -> Vec<String> {
     let mut notes = Vec::new();
-    if extract_references(wikitext).is_empty() {
+    if no_refs {
         notes.push("No <ref> tags were detected in the current article text.".to_string());
     }
-    if extract_media_references(wikitext).is_empty() {
+    if no_media {
         notes.push(
             "No explicit file, gallery, or template media references were detected.".to_string(),
         );
@@ -120,7 +128,11 @@ fn extract_references(wikitext: &str) -> Vec<ArticleReference> {
     let mut cursor = 0usize;
     let mut ordinal = 1usize;
 
-    while let Some(start) = find_ascii_case_insensitive(wikitext, "<ref", cursor) {
+    // ASCII folding preserves the original byte offsets, including non-ASCII names.
+    let folded = wikitext.to_ascii_lowercase();
+    let mut closing_possible = true;
+    while let Some(relative) = folded[cursor..].find("<ref") {
+        let start = cursor + relative;
         let Some(open_end_rel) = wikitext[start..].find('>') else {
             break;
         };
@@ -129,13 +141,12 @@ fn extract_references(wikitext: &str) -> Vec<ArticleReference> {
         let self_closing = opening.trim_end().ends_with("/>");
         let (content, next_cursor) = if self_closing {
             ("", open_end)
-        } else if let Some(close_start) = find_ascii_case_insensitive(wikitext, "</ref>", open_end)
-        {
-            (
-                &wikitext[open_end..close_start],
-                close_start + "</ref>".len(),
-            )
+        } else if closing_possible && let Some(relative) = folded[open_end..].find("</ref>") {
+            let close = open_end + relative;
+            (&wikitext[open_end..close], close + "</ref>".len())
         } else {
+            // No later opener can find a closer either.
+            closing_possible = false;
             ("", open_end)
         };
 
@@ -145,7 +156,7 @@ fn extract_references(wikitext: &str) -> Vec<ArticleReference> {
             .count();
         references.push(ArticleReference {
             ordinal,
-            name: extract_attribute(opening, "name"),
+            name: extract_name(opening, &folded[start..open_end]),
             has_content: !content.trim().is_empty(),
             citation_template_count,
             bare_urls: extract_bare_urls(content),
@@ -263,10 +274,8 @@ fn extract_bare_urls(value: &str) -> Vec<String> {
         .collect()
 }
 
-fn extract_attribute(opening_tag: &str, name: &str) -> Option<String> {
-    let lowered = opening_tag.to_ascii_lowercase();
-    let key = format!("{name}=");
-    let start = lowered.find(&key)? + key.len();
+fn extract_name(opening_tag: &str, folded: &str) -> Option<String> {
+    let start = folded.find("name=")? + "name=".len();
     let value = opening_tag[start..].trim_start();
     let quote = value.chars().next()?;
     if quote == '"' || quote == '\'' {
@@ -280,20 +289,16 @@ fn extract_attribute(opening_tag: &str, name: &str) -> Option<String> {
         .filter(|entry| !entry.is_empty())
 }
 
-fn find_ascii_case_insensitive(haystack: &str, needle: &str, from: usize) -> Option<usize> {
-    let lower_haystack = haystack[from..].to_ascii_lowercase();
-    let lower_needle = needle.to_ascii_lowercase();
-    lower_haystack.find(&lower_needle).map(|index| from + index)
-}
-
 fn preview_text(value: &str) -> String {
-    let normalized = value.split_whitespace().collect::<Vec<_>>().join(" ");
-    let preview = normalized.chars().take(PREVIEW_LIMIT).collect::<String>();
-    if normalized.chars().count() > PREVIEW_LIMIT {
-        format!("{preview}...")
-    } else {
-        preview
+    let mut normalized = value
+        .split_whitespace()
+        .enumerate()
+        .flat_map(|(index, word)| (index > 0).then_some(' ').into_iter().chain(word.chars()));
+    let mut preview: String = normalized.by_ref().take(PREVIEW_LIMIT).collect();
+    if normalized.next().is_some() {
+        preview.push_str("...");
     }
+    preview
 }
 
 fn is_citation_template(name: &str) -> bool {
@@ -322,6 +327,23 @@ fn is_citation_needed_template(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::build_article_inventory;
+
+    #[test]
+    fn large_mixed_case_references_and_unclosed_suffix_keep_original_offsets() {
+        let article = format!(
+            "{}{}",
+            "π<ReF NaMe='名'>   École   Δ  </rEf>".repeat(3000),
+            "é<rEf name=x>abc".repeat(3000)
+        );
+        let inventory = build_article_inventory("enwiki", "Title", &article);
+        assert_eq!(inventory.reference_count(), 6000);
+        let last = &inventory.references[2999];
+        assert_eq!(last.name.as_deref(), Some("名"));
+        assert_eq!(last.preview, "École Δ");
+        assert_eq!(inventory.references[5999].ordinal, 6000);
+        assert!(!inventory.references[5999].has_content);
+        assert_eq!(inventory.notes, super::article_inventory_notes(&article));
+    }
 
     #[test]
     fn inventories_article_references_and_categories() {

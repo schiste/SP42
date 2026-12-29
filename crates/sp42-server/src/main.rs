@@ -907,7 +907,11 @@ async fn capability_report_for_subject(
         return probe().await;
     }
     let grant = owner.grant(wiki_id, state.clock.now_ms());
-    let ticket = owner.probes.enter(wiki_id.to_owned(), force_refresh);
+    // A replacement grant must not join an unfinished read that expired
+    // or lost admission to the bounded registry.
+    let ticket = owner
+        .probes
+        .enter((wiki_id.to_owned(), grant.id), force_refresh);
     let superseded = || unavailable_probe(wiki_id, "capability probe is no longer current".into());
     let report = ticket
         .result(async {

@@ -580,10 +580,10 @@ pub fn inject_manifest_link() -> bool {
     let Ok(link) = document.create_element("link") else {
         return false;
     };
-    let _ = link.set_attribute("rel", "manifest");
-    let _ = link.set_attribute("href", MANIFEST_PATH);
-
-    head.append_child(&link).is_ok()
+    link.set_attribute("rel", "manifest")
+        .and_then(|()| link.set_attribute("href", MANIFEST_PATH))
+        .and_then(|()| head.append_child(&link))
+        .is_ok()
 }
 
 // ---------------------------------------------------------------------------

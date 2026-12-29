@@ -12,7 +12,7 @@ use sp42_core::{
 use sp42_live::{LiveIngestionSupervisorStatus, RecentChangesBatch};
 use sp42_types::Clock;
 use sp42_wiki::WikiRegistry;
-use tokio::sync::{Mutex, Notify, RwLock};
+use tokio::sync::{Mutex, Notify, OnceCell, RwLock};
 
 use crate::coordination::CoordinationRegistry;
 use crate::deployment::DeploymentConfig;
@@ -167,28 +167,28 @@ pub(crate) type SharedReviewSessions = Arc<RwLock<HashMap<String, ReviewSessionE
 
 #[derive(Debug, Clone)]
 pub(crate) struct RevisionArtifacts {
-    pub(crate) diff: StructuredDiff,
-    pub(crate) media_diff: Option<sp42_core::MediaDiffReport>,
+    pub(crate) diff: Arc<StructuredDiff>,
+    pub(crate) media_diff: Option<Arc<sp42_core::MediaDiffReport>>,
 }
 
 #[derive(Debug)]
 pub(crate) struct CachedRevisionArtifacts {
     pub(crate) fetched_at_ms: i64,
     pub(crate) artifacts: RevisionArtifacts,
-    pub(crate) entity: Option<Mutex<CachedEntity>>,
+    pub(crate) entity: Option<CachedEntity>,
 }
 
 /// Retain only the rendered report once the content endpoint requests it.
 #[derive(Debug)]
-pub(crate) enum CachedEntity {
-    Pending(Box<EntityDiff>),
-    Ready(EntityDiffReport),
+pub(crate) struct CachedEntity {
+    pub(crate) pending: Mutex<Option<Arc<EntityDiff>>>,
+    pub(crate) report: OnceCell<Arc<EntityDiffReport>>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct CachedRenderedHunkPreview {
     pub(crate) fetched_at_ms: i64,
-    pub(crate) preview: RenderedHunkPreview,
+    pub(crate) preview: Arc<RenderedHunkPreview>,
 }
 
 #[derive(Clone)]

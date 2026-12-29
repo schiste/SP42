@@ -467,22 +467,29 @@ pub(crate) async fn load_selected_review_state(
     {
         context.liftwing_risk = Some(probability);
     }
-    let (diff, media_diff) =
-        artifacts?.map_or((None, None), |pair| (Some(pair.diff), pair.media_diff));
-    // Diff hints are wikitext-only signals; entity content does not get
-    // wikitext signal state populated (ADR-0016 Decision 5).
+    // Diff hints are wikitext-only signals (ADR-0016 Decision 5).
     let wikitext_signals = selected.is_none_or(|item| {
         sp42_core::derive_content_model_capabilities(item.event.content_model.as_deref())
             .wikitext_signals
     });
-    if wikitext_signals
-        && let Some(diff) = diff.as_ref()
+    let (diff, media_diff, hints) = if let Some(pair) = artifacts? {
+        let parameters = config.scoring.signal_parameters.clone();
+        crate::cpu::run(move || {
+            let hints = wikitext_signals
+                .then(|| sp42_core::diff_engine::analyze_diff_for_scoring(&pair.diff, &parameters));
+            (
+                Some((*pair.diff).clone()),
+                pair.media_diff.as_deref().cloned(),
+                hints,
+            )
+        })
+        .await?
+    } else {
+        (None, None, None)
+    };
+    if let Some(hints) = hints
         && let Some(context) = &mut scoring_context
     {
-        let hints = sp42_core::diff_engine::analyze_diff_for_scoring(
-            diff,
-            &config.scoring.signal_parameters,
-        );
         context.link_addition_only = FlagState::from(hints.link_addition_only());
         context.reference_addition_only = FlagState::from(hints.reference_addition_only());
         context.category_addition_only = FlagState::from(hints.category_addition_only());

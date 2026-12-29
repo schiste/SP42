@@ -23,7 +23,8 @@ use crate::components::rendered_highlight::{
     RenderedHighlightPhrase, RenderedHighlightSource, collect_rendered_highlight_phrases,
 };
 use crate::components::rendered_hunk_preview::{
-    RenderedHunkContext, RenderedHunkPreviewController, create_rendered_hunk_preview_controller,
+    Preview, RenderedHunkContext, RenderedHunkPreviewController,
+    create_rendered_hunk_preview_controller,
 };
 
 use super::ui_children;
@@ -620,105 +621,106 @@ fn render_rendered_hunk_preview(
                 return ().into_any();
             }
 
-            if rendered_hunks.is_loading(hunk_index) {
-                Card(
-                    CardProps::new(ui_children(|| view! {
-                        {Text(
-                            TextProps::new(ui_children(|| view! { "Rendering hunk context..." }.into_any()))
-                                .with_tone(Tone::Muted)
-                                .with_size(Size::XSmall)
-                        )}
-                    }.into_any()))
-                    .with_density(Density::Compact),
-                )
-                .into_any()
-            } else if let Some(error) = rendered_hunks.error(hunk_index) {
-                Card(
-                    CardProps::new(ui_children(move || view! {
-                        {Text(
-                            TextProps::new(ui_children(|| view! { "Rendered preview unavailable" }.into_any()))
-                                .with_tone(Tone::Danger)
-                                .with_size(Size::XSmall)
-                        )}
-                        {Text(
-                            TextProps::new(ui_children(move || view! { {error} }.into_any()))
-                                .with_tone(Tone::Muted)
-                                .with_size(Size::XSmall)
-                        )}
-                    }.into_any()))
-                    .with_density(Density::Compact)
-                    .with_surface(Surface::Danger),
-                )
-                .into_any()
-            } else {
-                let Some(preview) = rendered_hunks.preview(hunk_index) else {
-                    return ().into_any();
-                };
-
-                let warnings = preview.warnings.clone();
-                let before = preview.before.clone();
-                let after = preview.after.clone();
-                let before_highlights = before_highlights.clone();
-                let after_highlights = after_highlights.clone();
-                Card(
-                    CardProps::new(ui_children(move || view! {
-                        {Grid(
-                            GridProps::new(ui_children(move || view! {
-                                {Stack(
-                                    StackProps::new(ui_children(move || view! {
-                                        {SectionHeader(SectionHeaderProps::new(format!(
-                                            "Before · {}",
-                                            before.section_label.clone()
-                                        )))}
-                                        {Card(
-                                            CardProps::new(ui_children(move || view! {
-                                                <RenderedHtmlPane
-                                                    html=before.html().to_string()
-                                                    highlight_phrases=before_highlights.clone()
-                                                    highlight_tone=RenderedHighlightTone::Remove
-                                                />
-                                            }.into_any()))
-                                            .with_density(Density::Compact)
-                                        )}
-                                    }.into_any()))
-                                    .with_gap(Gap::Small)
-                                )}
-                                {Stack(
-                                    StackProps::new(ui_children(move || view! {
-                                        {SectionHeader(SectionHeaderProps::new(format!(
-                                            "After · {}",
-                                            after.section_label.clone()
-                                        )))}
-                                        {Card(
-                                            CardProps::new(ui_children(move || view! {
-                                                <RenderedHtmlPane
-                                                    html=after.html().to_string()
-                                                    highlight_phrases=after_highlights.clone()
-                                                    highlight_tone=RenderedHighlightTone::Add
-                                                />
-                                            }.into_any()))
-                                            .with_density(Density::Compact)
-                                        )}
-                                    }.into_any()))
-                                    .with_gap(Gap::Small)
-                                )}
-                            }.into_any()))
-                            .with_columns(GridColumns::Two)
-                        )}
-                        {warnings
-                            .into_iter()
-                            .map(|warning| {
-                                Text(
-                                    TextProps::new(ui_children(move || view! { {warning} }.into_any()))
-                                        .with_tone(Tone::Muted)
-                                        .with_size(Size::XSmall),
-                                )
-                            })
-                            .collect_view()}
-                    }.into_any()))
-                    .with_density(Density::Compact),
-                )
-                .into_any()
+            match rendered_hunks.state(hunk_index) {
+                None => ().into_any(),
+                Some(Preview::Loading) => {
+                    Card(
+                        CardProps::new(ui_children(|| view! {
+                            {Text(
+                                TextProps::new(ui_children(|| view! { "Rendering hunk context..." }.into_any()))
+                                    .with_tone(Tone::Muted)
+                                    .with_size(Size::XSmall)
+                            )}
+                        }.into_any()))
+                        .with_density(Density::Compact),
+                    )
+                    .into_any()
+                }
+                Some(Preview::Failed(error)) => {
+                    Card(
+                        CardProps::new(ui_children(move || view! {
+                            {Text(
+                                TextProps::new(ui_children(|| view! { "Rendered preview unavailable" }.into_any()))
+                                    .with_tone(Tone::Danger)
+                                    .with_size(Size::XSmall)
+                            )}
+                            {Text(
+                                TextProps::new(ui_children(move || view! { {error} }.into_any()))
+                                    .with_tone(Tone::Muted)
+                                    .with_size(Size::XSmall)
+                            )}
+                        }.into_any()))
+                        .with_density(Density::Compact)
+                        .with_surface(Surface::Danger),
+                    )
+                    .into_any()
+                }
+                Some(Preview::Ready(preview)) => {
+                    let warnings = preview.warnings.clone();
+                    let before = preview.before.clone();
+                    let after = preview.after.clone();
+                    let before_highlights = before_highlights.clone();
+                    let after_highlights = after_highlights.clone();
+                    Card(
+                        CardProps::new(ui_children(move || view! {
+                            {Grid(
+                                GridProps::new(ui_children(move || view! {
+                                    {Stack(
+                                        StackProps::new(ui_children(move || view! {
+                                            {SectionHeader(SectionHeaderProps::new(format!(
+                                                "Before · {}",
+                                                before.section_label.clone()
+                                            )))}
+                                            {Card(
+                                                CardProps::new(ui_children(move || view! {
+                                                    <RenderedHtmlPane
+                                                        html=before.html().to_string()
+                                                        highlight_phrases=before_highlights.clone()
+                                                        highlight_tone=RenderedHighlightTone::Remove
+                                                    />
+                                                }.into_any()))
+                                                .with_density(Density::Compact)
+                                            )}
+                                        }.into_any()))
+                                        .with_gap(Gap::Small)
+                                    )}
+                                    {Stack(
+                                        StackProps::new(ui_children(move || view! {
+                                            {SectionHeader(SectionHeaderProps::new(format!(
+                                                "After · {}",
+                                                after.section_label.clone()
+                                            )))}
+                                            {Card(
+                                                CardProps::new(ui_children(move || view! {
+                                                    <RenderedHtmlPane
+                                                        html=after.html().to_string()
+                                                        highlight_phrases=after_highlights.clone()
+                                                        highlight_tone=RenderedHighlightTone::Add
+                                                    />
+                                                }.into_any()))
+                                                .with_density(Density::Compact)
+                                            )}
+                                        }.into_any()))
+                                        .with_gap(Gap::Small)
+                                    )}
+                                }.into_any()))
+                                .with_columns(GridColumns::Two)
+                            )}
+                            {warnings
+                                .into_iter()
+                                .map(|warning| {
+                                    Text(
+                                        TextProps::new(ui_children(move || view! { {warning} }.into_any()))
+                                            .with_tone(Tone::Muted)
+                                            .with_size(Size::XSmall),
+                                    )
+                                })
+                                .collect_view()}
+                        }.into_any()))
+                        .with_density(Density::Compact),
+                    )
+                    .into_any()
+                }
             }
         }}
     }

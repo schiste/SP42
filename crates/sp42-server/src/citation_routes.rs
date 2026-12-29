@@ -278,7 +278,7 @@ pub(crate) async fn fetch_latest_revid(
 /// route and must not be reachable unauthenticated once the server is bound beyond
 /// loopback (ADR-0011 §5). The gate runs before any inference client is built.
 ///
-/// Per-request inference edge from env (dev route). Resolves wiki config, then
+/// Uses the configured inference clients (dev route). Resolves wiki config, then
 /// builds a model panel and client from inference environment variables. Extracts
 /// blocks via the editor (Parsoid), then use-sites, then runs `verify_page`, and
 /// returns a `PageVerificationReport`.
@@ -305,27 +305,7 @@ pub(crate) async fn post_verify_page(
         payload.rev_id = target.rev_id;
     }
 
-    // Per-request inference edge from env (dev route).
-    let panel = sp42_inference::panel_from_env().map_err(|error| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({ "error": error })),
-        )
-    })?;
-    let model_client = sp42_inference::client_from_env().map_err(|error| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({ "error": error })),
-        )
-    })?;
-
-    let http_client =
-        sp42_fetch::source_client_from_env(sp42_core::branding::USER_AGENT).map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": error })),
-            )
-        })?;
+    let clients = verification_clients(&state)?;
 
     // `rev_id == 0` means "latest": resolve it to a concrete revision before
     // verifying, so the report records the exact revision that was checked. Use the
@@ -370,10 +350,10 @@ pub(crate) async fn post_verify_page(
     // attached, the rest is simply omitted.
     let options = VerifyOptions::default();
     let verify = verify_page(
-        &http_client,
-        &model_client,
+        &clients.http,
+        &clients.model,
         state.clock.as_ref(),
-        &panel,
+        &clients.panel,
         &payload,
         extract,
         options,
@@ -395,37 +375,13 @@ pub(crate) async fn post_verify_page(
     Ok(Json(report))
 }
 
-/// The per-request inference and fetch clients the reverify route wires up.
-type ReverifyClients = (
-    Vec<sp42_types::ModelRef>,
-    sp42_inference::GenaiModelClient,
-    sp42_fetch::GuardedHttpClient,
-);
-
-/// Build the per-request model panel, model client, and SSRF-guarded source-fetch client for the
-/// reverify route, mapping construction failures to the same `503`/`500` responses `verify-page`
-/// uses. Extracted so `post_citation_reverify` stays within the function-length budget.
-fn reverify_inference_clients() -> Result<ReverifyClients, (StatusCode, Json<serde_json::Value>)> {
-    let panel = sp42_inference::panel_from_env().map_err(|error| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({ "error": error })),
-        )
-    })?;
-    let model_client = sp42_inference::client_from_env().map_err(|error| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({ "error": error })),
-        )
-    })?;
-    let http_client =
-        sp42_fetch::source_client_from_env(sp42_core::branding::USER_AGENT).map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": error })),
-            )
-        })?;
-    Ok((panel, model_client, http_client))
+fn verification_clients(
+    state: &AppState,
+) -> Result<&crate::config::Verification, (StatusCode, Json<serde_json::Value>)> {
+    state.verification.as_deref().ok_or_else(|| (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({ "error": "set SP42_INFERENCE_MODELS to a comma-separated list of model ids" })),
+    ))
 }
 
 /// Re-verify one finding in place (PRD-0014): operator-triggered only, never
@@ -459,7 +415,7 @@ pub(crate) async fn post_citation_reverify(
         ));
     }
 
-    let (panel, model_client, http_client) = reverify_inference_clients()?;
+    let clients = verification_clients(&state)?;
 
     if payload.rev_id == 0 {
         let wiki_client =
@@ -517,10 +473,10 @@ pub(crate) async fn post_citation_reverify(
 
     let options = VerifyOptions::default();
     let (_, _, outcome) = verify_one_use_site(
-        &http_client,
-        &model_client,
+        &clients.http,
+        &clients.model,
         state.clock.as_ref(),
-        &panel,
+        &clients.panel,
         use_site,
         &std::collections::HashMap::new(),
         &options,

@@ -28,6 +28,7 @@ pub(crate) type SharedRenderedHunkCache = Arc<RwLock<HashMap<String, CachedRende
 
 #[derive(Clone)]
 pub(crate) struct AppState {
+    pub(crate) verification: Option<Arc<crate::config::Verification>>,
     pub(crate) capability_cache: SharedCapabilityCache,
     pub(crate) sessions: SharedSessions,
     pub(crate) pending_oauth_logins: SharedPendingOAuthLogins,

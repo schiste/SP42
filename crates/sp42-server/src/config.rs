@@ -12,6 +12,28 @@ pub(crate) struct Startup {
     pub poll_ms: u64,
     pub supervisor_wikis: Vec<String>,
     pub targets: CapabilityProbeTargets,
+    pub verification: Option<std::sync::Arc<Verification>>,
+}
+
+pub(crate) struct Verification {
+    pub panel: Vec<sp42_types::ModelRef>,
+    pub model: sp42_inference::GenaiModelClient,
+    pub http: sp42_fetch::GuardedHttpClient,
+}
+
+impl Verification {
+    fn load() -> Result<Option<Self>, String> {
+        if env::var_os("SP42_INFERENCE_MODELS").is_none()
+            && env::var_os("SP42_INFERENCE_URL").is_none()
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            panel: sp42_inference::panel_from_env()?,
+            model: sp42_inference::client_from_env()?,
+            http: sp42_fetch::source_client_from_env(sp42_core::branding::USER_AGENT)?,
+        }))
+    }
 }
 
 fn setting(name: &str) -> Result<Option<String>, String> {
@@ -67,6 +89,7 @@ impl Startup {
         }
         targets.api_url = endpoint("SP42_TEST_API_URL")?.map(String::from);
         Ok(Self {
+            verification: Verification::load()?.map(std::sync::Arc::new),
             bind_addr: setting("SP42_BIND_ADDR")?.unwrap_or_else(|| "127.0.0.1:8788".to_owned()),
             poll_ms: poll_interval(setting("SP42_INGESTION_POLL_MS")?.as_deref())?,
             supervisor_wikis: wiki_ids(setting("SP42_SUPERVISOR_WIKIS")?.as_deref(), default_wiki)?,

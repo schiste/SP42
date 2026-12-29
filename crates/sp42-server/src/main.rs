@@ -68,9 +68,7 @@ use crate::runtime_adapters::{BearerHttpClient, build_http_client, init_tracing}
 use crate::runtime_status::{
     RoomInspectionCollection, ServerHealthStatus, empty_room_inspection, room_inspection,
 };
-use crate::session_runtime::{
-    current_session_snapshot, prune_expired_sessions, session_expires_at_ms,
-};
+use crate::session_runtime::{current_session_snapshot, prune_expired_sessions};
 use crate::state::{AppState, CachedCapabilityReport, SessionSnapshot};
 use crate::wikimedia_capabilities::probe_with_targets;
 
@@ -1032,7 +1030,6 @@ async fn cached_capabilities_for_session(
     let cache = session.capability_cache.get(wiki_id)?;
     if cache_is_fresh(cache, current_time_ms) {
         session.last_seen_at_ms = current_time_ms;
-        session.expires_at_ms = Some(session_expires_at_ms(session, current_time_ms));
         Some(cache.report.clone())
     } else {
         session.capability_cache.remove(wiki_id);

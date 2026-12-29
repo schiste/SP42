@@ -21,9 +21,8 @@ use crate::oauth_runtime::{
 use crate::runtime_adapters::ServerRng;
 use crate::runtime_status::DevAuthBootstrapStatus;
 use crate::session_runtime::{
-    OAuthSessionView, SESSION_IDLE_TIMEOUT_MS, auth_session_view,
-    auth_session_view_without_session, bootstrap_status, current_status, effective_session_scopes,
-    expired_session_cookie_header, install_session, next_session_id, prune_expired_sessions,
+    OAuthSessionView, auth_session_view, auth_session_view_without_session, bootstrap_status,
+    current_status, effective_session_scopes, expired_session_cookie_header, install_session,
     require_session_csrf, session_cookie_header, session_cookie_value, store_pending_oauth_login,
     take_pending_oauth_login, to_status,
 };
@@ -133,6 +132,9 @@ pub(crate) async fn complete_auth_callback(
     )
     .await
     .map_err(|message| invalid_payload(&message))?;
+    // Upstream lifetime starts when the token arrives. Profile and capability
+    // lookups must not extend it.
+    let token_received_ms = state.clock.now_ms();
     let profile = fetch_oauth_profile(
         &state.http_client,
         &token_response.access_token,
@@ -167,13 +169,12 @@ pub(crate) async fn complete_auth_callback(
                 .as_deref()
                 .map_or_else(Vec::new, split_scope_string)
         },
-        expires_at_ms: Some(current_ms + SESSION_IDLE_TIMEOUT_MS),
         access_token: token_response.access_token,
         refresh_token: token_response.refresh_token,
         upstream_access_expires_at_ms: token_response
             .expires_in
             .and_then(|seconds| i64::try_from(seconds).ok())
-            .map(|seconds| current_ms.saturating_add(seconds.saturating_mul(1000))),
+            .map(|seconds| token_received_ms.saturating_add(seconds.saturating_mul(1000))),
         bridge_mode: "wikimedia-oauth".to_string(),
         csrf_token: next_csrf_token(),
         created_at_ms: current_ms,
@@ -187,8 +188,7 @@ pub(crate) async fn complete_auth_callback(
         )]),
         action_history: Vec::new(),
     };
-    let session_id =
-        install_session(state, session_cookie_value(headers), stored, current_ms).await;
+    let session_id = install_session(state, session_cookie_value(headers), stored).await?;
 
     let cookie = session_cookie_header(state, &session_id)
         .ok_or_else(|| internal_error("failed to build session cookie header"))?;
@@ -318,11 +318,9 @@ pub(crate) async fn post_bootstrap_session(
     };
 
     let current_ms = state.clock.now_ms();
-    let session_id = next_session_id();
     let stored = StoredSession {
         username,
         scopes: effective_session_scopes(&capabilities),
-        expires_at_ms: Some(current_ms + SESSION_IDLE_TIMEOUT_MS),
         access_token: access_token.to_string(),
         refresh_token: None,
         upstream_access_expires_at_ms: None,
@@ -340,19 +338,12 @@ pub(crate) async fn post_bootstrap_session(
         action_history: Vec::new(),
     };
 
-    let prior_session_id = session_cookie_value(&headers);
-    let mut sessions = state.sessions.write().await;
-    prune_expired_sessions(&mut sessions, current_ms);
-    if let Some(prior_session_id) = prior_session_id {
-        sessions.remove(&prior_session_id);
-    }
-    sessions.insert(session_id.clone(), stored);
     let status = to_status(
-        sessions.get(&session_id),
+        Some(&stored),
         state.shared_local_access_token().is_some(),
         current_ms,
     );
-    drop(sessions);
+    let session_id = install_session(&state, session_cookie_value(&headers), stored).await?;
     info!(
         bridge_mode = "local-env-token",
         "bootstrapped local dev-auth session"

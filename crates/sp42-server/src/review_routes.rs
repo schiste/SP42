@@ -504,7 +504,8 @@ pub(crate) async fn post_review_end(
     info!(
         wiki_id = %payload.wiki_id,
         title = %payload.title,
-        "review session ended by agent"
+        ended_by = ?snapshot.ended_by,
+        "review session end requested by agent"
     );
     Ok(Json(ReviewAckResponse {
         contract_version: REVIEW_SESSION_CONTRACT_VERSION,
@@ -517,7 +518,10 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use sp42_core::{ReviewFeedbackTake, ReviewPrompt, ReviewPromptKind, ReviewSession};
+    use sp42_core::{
+        ReviewEndedBy, ReviewFeedbackTake, ReviewPollStatus, ReviewPrompt, ReviewPromptKind,
+        ReviewSession,
+    };
     use tokio::sync::Notify;
 
     use super::{ReviewSessionEntry, new_review_session_store};
@@ -528,6 +532,26 @@ mod tests {
             prompt: text.to_string(),
             anchor: None,
         }
+    }
+
+    #[test]
+    fn final_batch_identifies_the_agent_when_the_agent_ended_the_session() {
+        let mut session = ReviewSession::open("frwiki", "Exemple", 42, 1);
+        session
+            .queue_prompts(vec![message_prompt("last words")], false, 2)
+            .expect("open");
+        session.end(ReviewEndedBy::Agent, 3);
+        let batch = super::poll_response(session.take_feedback(4), "Exemple");
+        assert_eq!(batch.status, ReviewPollStatus::Feedback);
+        assert_eq!(batch.prompts.len(), 1);
+        assert!(batch.session_ended);
+        assert_eq!(batch.ended_by, Some(ReviewEndedBy::Agent));
+        assert!(batch.next_step.contains("agent ended"));
+        assert!(!batch.next_step.contains("operator ended"));
+        let end = super::poll_response(session.take_feedback(5), "Exemple");
+        assert_eq!(end.status, ReviewPollStatus::Ended);
+        assert_eq!(end.ended_by, batch.ended_by);
+        assert_eq!(session.gate_reopen(false), Ok(()));
     }
 
     #[tokio::test]

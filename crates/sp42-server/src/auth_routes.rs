@@ -15,8 +15,8 @@ use tracing::info;
 use crate::http_errors::invalid_payload;
 use crate::oauth_runtime::{
     exchange_authorization_code, fetch_oauth_profile, internal_error,
-    oauth_client_config_for_request, oauth_client_config_from_pending, redirect_with_status,
-    sanitize_redirect_target, validate_bootstrap_payload,
+    oauth_client_config_for_request, oauth_client_config_from_pending, public_base_url,
+    redirect_with_status, sanitize_redirect_target, validate_bootstrap_payload,
 };
 use crate::runtime_adapters::ServerRng;
 use crate::runtime_status::DevAuthBootstrapStatus;
@@ -60,7 +60,9 @@ pub(crate) async fn get_auth_login(
         .wiki_id
         .as_deref()
         .unwrap_or_else(|| state.default_wiki_id());
-    let oauth_config = oauth_client_config_for_request(&state, &headers, wiki_id)?;
+    let callback_base = public_base_url(&headers, state.deployment.public_base_url.as_deref())
+        .map_err(|message| invalid_payload(&message))?;
+    let oauth_config = oauth_client_config_for_request(&state, &callback_base, wiki_id)?;
     let redirect_after_login =
         sanitize_redirect_target(query.next.as_deref(), &state.deployment.allowed_origins);
     let mut rng = ServerRng;
@@ -93,8 +95,20 @@ pub(crate) fn oauth_redirect_target(pending: Option<&PendingOAuthLogin>) -> Stri
 
 pub(crate) fn oauth_error_redirect_response(
     pending: Option<&PendingOAuthLogin>,
-    message: &str,
+    code: &str,
 ) -> Response {
+    // Only relay standard OAuth error codes. Free-form provider descriptions
+    // and unknown codes would otherwise be retained in browser history.
+    let message = match code {
+        "invalid_request"
+        | "unauthorized_client"
+        | "access_denied"
+        | "unsupported_response_type"
+        | "invalid_scope"
+        | "server_error"
+        | "temporarily_unavailable" => code,
+        _ => "authorization_failed",
+    };
     Redirect::temporary(&redirect_with_status(
         &oauth_redirect_target(pending),
         "auth_error",
@@ -209,14 +223,9 @@ pub(crate) async fn get_auth_callback(
     };
 
     match callback {
-        OAuthCallback::AuthorizationError {
-            error,
-            error_description,
-            ..
-        } => Ok(oauth_error_redirect_response(
-            pending.as_ref(),
-            &error_description.unwrap_or(error),
-        )),
+        OAuthCallback::AuthorizationError { error, .. } => {
+            Ok(oauth_error_redirect_response(pending.as_ref(), &error))
+        }
         OAuthCallback::AuthorizationCode {
             code,
             state: callback_state,
@@ -345,7 +354,6 @@ pub(crate) async fn post_bootstrap_session(
     );
     drop(sessions);
     info!(
-        session_id = session_id.as_str(),
         bridge_mode = "local-env-token",
         "bootstrapped local dev-auth session"
     );
@@ -356,7 +364,7 @@ pub(crate) async fn post_bootstrap_session(
     Ok((StatusCode::OK, [(SET_COOKIE, cookie)], Json(status)))
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(serde::Deserialize)]
 pub(crate) struct LocalCredentialsRequest {
     #[serde(default)]
     access_token: Option<String>,
@@ -441,10 +449,7 @@ pub(crate) async fn delete_session(
         require_session_csrf(&state, &headers).await?;
         let mut sessions = state.sessions.write().await;
         sessions.remove(&session_id);
-        info!(
-            session_id = session_id.as_str(),
-            "cleared local dev-auth session"
-        );
+        info!("cleared local dev-auth session");
     }
 
     Ok((
@@ -470,4 +475,21 @@ pub(crate) async fn get_bootstrap_status(
 fn next_csrf_token() -> String {
     let mut rng = ServerRng;
     generate_oauth_state(&mut rng)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::oauth_error_redirect_response;
+    use axum::http::header::LOCATION;
+
+    #[test]
+    fn oauth_error_redirect_only_forwards_standard_codes() {
+        let response = oauth_error_redirect_response(None, "sensitive-sentinel");
+        assert_eq!(
+            response.headers()[LOCATION],
+            "/?auth_error=authorization_failed"
+        );
+        let denied = oauth_error_redirect_response(None, "access_denied");
+        assert_eq!(denied.headers()[LOCATION], "/?auth_error=access_denied");
+    }
 }

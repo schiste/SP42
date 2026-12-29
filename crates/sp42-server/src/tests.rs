@@ -1452,8 +1452,8 @@ fn public_base_url_accepts_loopback_host() {
         axum::http::HeaderValue::from_static("127.0.0.1:8788"),
     );
 
-    let base =
-        crate::oauth_runtime::public_base_url(&headers).expect("loopback host should be accepted");
+    let base = crate::oauth_runtime::public_base_url(&headers, None)
+        .expect("loopback host should be accepted");
 
     assert_eq!(base, "http://127.0.0.1:8788");
 }
@@ -1466,7 +1466,7 @@ fn public_base_url_rejects_non_local_host_without_override() {
         axum::http::HeaderValue::from_static("example.org"),
     );
 
-    let error = crate::oauth_runtime::public_base_url(&headers)
+    let error = crate::oauth_runtime::public_base_url(&headers, None)
         .expect_err("non-local host should be rejected");
 
     assert!(error.contains("SP42_PUBLIC_BASE_URL"));

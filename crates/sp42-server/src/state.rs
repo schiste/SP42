@@ -16,6 +16,7 @@ use tokio::sync::{Mutex, Notify, OnceCell, RwLock};
 
 use crate::coordination::CoordinationRegistry;
 use crate::deployment::DeploymentConfig;
+use crate::flights::Flights;
 use crate::local_env::LocalOAuthConfig;
 use crate::wikimedia_capabilities::CapabilityProbeTargets;
 
@@ -142,7 +143,12 @@ impl<T: Expiring> ExpiringEntries<T> {
 }
 
 pub(crate) type SharedSessions = Arc<RwLock<ExpiringEntries<StoredSession>>>;
-pub(crate) type SharedCapabilityCache = Arc<RwLock<Option<CachedCapabilityReport>>>;
+#[derive(Default)]
+pub(crate) struct LocalCapabilities {
+    pub(crate) report: RwLock<Option<CachedCapabilityReport>>,
+    pub(crate) probes: Flights<String, DevAuthCapabilityReport>,
+}
+pub(crate) type SharedCapabilityCache = Arc<LocalCapabilities>;
 pub(crate) type SharedPendingOAuthLogins = Arc<RwLock<ExpiringEntries<PendingOAuthLogin>>>;
 pub(crate) type SharedIngestionSupervisor =
     Arc<RwLock<HashMap<String, Arc<IngestionSupervisorSnapshot>>>>;
@@ -257,6 +263,7 @@ pub(crate) struct CachedCapabilityReport {
 /// A fresh owner for each sign-in. Snapshots can outlive a logout, but
 /// cannot repopulate the retired owner's reports.
 pub(crate) struct SessionCache {
+    pub(crate) probes: Flights<String, DevAuthCapabilityReport>,
     active: AtomicBool,
     reports: std::sync::Mutex<BoundedCache<String, CachedCapabilityReport>>,
 }
@@ -265,6 +272,7 @@ impl Default for SessionCache {
     fn default() -> Self {
         Self {
             active: AtomicBool::new(true),
+            probes: Flights::default(),
             reports: std::sync::Mutex::new(BoundedCache::new(
                 16,
                 512 * 1024,
@@ -289,7 +297,24 @@ impl SessionCache {
 
     fn retire(&self) {
         self.active.store(false, Ordering::Release);
+        self.probes.clear();
         self.reports.lock().expect("reports").clear();
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn invalidate(&self, wiki_id: &str) {
+        self.probes
+            .invalidate(&wiki_id.to_owned(), || self.evict(wiki_id));
+    }
+
+    pub(crate) fn evict(&self, wiki_id: &str) {
+        self.reports
+            .lock()
+            .expect("reports")
+            .remove(&wiki_id.to_owned());
     }
 
     pub(crate) fn get(&self, wiki_id: &str, now: i64) -> Option<DevAuthCapabilityReport> {

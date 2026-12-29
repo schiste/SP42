@@ -85,7 +85,7 @@ pub(crate) fn test_state() -> AppState {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     AppState {
         operations: Arc::default(),
-        capability_cache: Arc::new(tokio::sync::RwLock::new(None)),
+        capability_cache: Arc::default(),
         sessions: Arc::default(),
         pending_oauth_logins: Arc::default(),
         revision_artifacts: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -1282,7 +1282,7 @@ async fn healthz_reports_ready_when_local_token_is_loaded() {
 
     let state = AppState {
         operations: Arc::default(),
-        capability_cache: Arc::new(tokio::sync::RwLock::new(None)),
+        capability_cache: Arc::default(),
         sessions: Arc::default(),
         pending_oauth_logins: Arc::default(),
         revision_artifacts: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -2140,6 +2140,61 @@ async fn action_status_route_returns_shell_feedback() {
 }
 
 #[tokio::test]
+async fn ten_probes_share_each_cold_read_and_retry_after_failed_refresh() {
+    let calls = Arc::new(AtomicU64::new(0));
+    let count = calls.clone();
+    let app = Router::new()
+        .route("/profile", get(move || {
+            let call = count.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if call == 1 {
+                    return (StatusCode::BAD_REQUEST, Json(serde_json::Value::Null));
+                }
+                (StatusCode::OK, Json(serde_json::json!({
+                    "username":"Schiste","grants":["basic","editpage","patrol","rollback"]
+                })))
+            }
+        }))
+        .route("/api", get(|axum::extract::Query(params): axum::extract::Query<HashMap<String,String>>| async move {
+            Json(mock_api_response(&params))
+        }));
+    let (url, _server) = spawn_test_server(app).await;
+    let mut state = test_state();
+    state.capability_targets = CapabilityProbeTargets {
+        profile_url: format!("{url}/profile"),
+        api_url: Some(format!("{url}/api")),
+    };
+    let id = install_session(
+        &state,
+        None,
+        test_session("Schiste", "private", state.clock.now_ms()),
+    )
+    .await
+    .unwrap();
+    let session =
+        crate::session_runtime::session_snapshot_and_count(&state, Some(id.clone()), false)
+            .await
+            .0
+            .unwrap();
+    let probe = |force| crate::capability_report_for_session(&state, &session, "frwiki", force);
+    let first = futures::future::join_all((0..10).map(|_| probe(false))).await;
+    assert!(
+        first
+            .iter()
+            .all(|report| report.capabilities.editing.can_edit)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let failed = futures::future::join_all((0..10).map(|_| probe(true))).await;
+    assert!(failed.iter().all(|report| report.error.is_some()));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(probe(false).await.capabilities.editing.can_edit);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    state.sessions.write().await.remove(&id);
+    assert!(probe(false).await.error.is_some());
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
 async fn capability_route_uses_injected_targets() {
     let (_directory, local_env_path) = temp_local_env_file(
         "WIKIMEDIA_CLIENT_APPLICATION_KEY=client-key\nWIKIMEDIA_CLIENT_APPLICATION_SECRET=client-secret\nWIKIMEDIA_ACCESS_TOKEN=token-value\n",
@@ -2148,7 +2203,7 @@ async fn capability_route_uses_injected_targets() {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let state = AppState {
         operations: Arc::default(),
-        capability_cache: Arc::new(tokio::sync::RwLock::new(None)),
+        capability_cache: Arc::default(),
         sessions: Arc::default(),
         pending_oauth_logins: Arc::default(),
         revision_artifacts: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -2221,7 +2276,7 @@ async fn live_operator_route_returns_canonical_operator_contract() {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let state = AppState {
         operations: Arc::default(),
-        capability_cache: Arc::new(tokio::sync::RwLock::new(None)),
+        capability_cache: Arc::default(),
         sessions: Arc::default(),
         pending_oauth_logins: Arc::default(),
         revision_artifacts: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -2317,7 +2372,7 @@ async fn live_operator_route_surfaces_cached_backlog_state() {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let state = AppState {
         operations: Arc::default(),
-        capability_cache: Arc::new(tokio::sync::RwLock::new(None)),
+        capability_cache: Arc::default(),
         sessions: Arc::default(),
         pending_oauth_logins: Arc::default(),
         revision_artifacts: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -2711,7 +2766,7 @@ async fn logical_storage_document_route_resolves_profile_page() {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let state = AppState {
         operations: Arc::default(),
-        capability_cache: Arc::new(tokio::sync::RwLock::new(None)),
+        capability_cache: Arc::default(),
         sessions: Arc::default(),
         pending_oauth_logins: Arc::default(),
         revision_artifacts: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -2797,7 +2852,7 @@ async fn public_storage_document_route_returns_typed_preferences() {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let state = AppState {
         operations: Arc::default(),
-        capability_cache: Arc::new(tokio::sync::RwLock::new(None)),
+        capability_cache: Arc::default(),
         sessions: Arc::default(),
         pending_oauth_logins: Arc::default(),
         revision_artifacts: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -2889,7 +2944,7 @@ async fn bootstrap_derives_username_and_scopes_from_validated_token() {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let state = AppState {
         operations: Arc::default(),
-        capability_cache: Arc::new(tokio::sync::RwLock::new(None)),
+        capability_cache: Arc::default(),
         sessions: Arc::default(),
         pending_oauth_logins: Arc::default(),
         revision_artifacts: Arc::new(tokio::sync::RwLock::new(HashMap::new())),

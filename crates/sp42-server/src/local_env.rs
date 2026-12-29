@@ -1,3 +1,4 @@
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -6,12 +7,20 @@ use sp42_core::{LocalOAuthConfigStatus, LocalOAuthSourceReport};
 const LOCAL_ENV_FILE_NAME: &str = ".env.wikimedia.local";
 const FALLBACK_ENV_FILE_NAME: &str = ".env";
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct LocalOAuthConfig {
     source_path: Option<PathBuf>,
     client_application_key: Option<String>,
     client_application_secret: Option<String>,
     access_token: Option<String>,
+}
+
+impl fmt::Debug for LocalOAuthConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalOAuthConfig")
+            .field("status", &self.status())
+            .finish_non_exhaustive()
+    }
 }
 
 impl LocalOAuthConfig {
@@ -311,6 +320,20 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{LocalOAuthConfig, parse_local_env};
+
+    #[test]
+    fn debug_exposes_presence_only() {
+        let marker = "private-config-canary";
+        let config = LocalOAuthConfig {
+            source_path: Some(PathBuf::from(marker)),
+            client_application_key: Some(marker.into()),
+            client_application_secret: Some(marker.into()),
+            access_token: Some(marker.into()),
+        };
+        let log = format!("{config:?}");
+        assert!(log.contains("access_token_present: true"));
+        assert!(!log.contains(marker));
+    }
 
     #[test]
     fn parses_local_env_values() {

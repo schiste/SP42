@@ -12,6 +12,7 @@
 //! auditable and replayable (ADR-0006 Decision 8).
 
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
@@ -201,7 +202,7 @@ pub enum EndpointMode {
 /// token in `SponsorProxy` mode), never a provider key; `capability_tag` rides as
 /// transport authorization metadata a sponsor proxy may gate on (Decision 6), never model
 /// input.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelEndpointConfig {
     /// Where inference runs / how it is authenticated.
     pub mode: EndpointMode,
@@ -215,6 +216,14 @@ pub struct ModelEndpointConfig {
     /// metadata for a sponsor proxy; never added to the model input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capability_tag: Option<String>,
+}
+
+impl fmt::Debug for ModelEndpointConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ModelEndpointConfig")
+            .field("mode", &self.mode)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The provider-agnostic model edge (ADR-0006). Concrete adapters (OpenAI-compatible,
@@ -274,10 +283,26 @@ impl ModelClient for StubModelClient {
 #[cfg(test)]
 mod tests {
     use super::{
-        ChatMessage, ChatRole, ModelClient, ModelCompletion, ModelCompletionRequest, ModelRef,
-        SamplingParams, StubModelClient,
+        ChatMessage, ChatRole, ModelClient, ModelCompletion, ModelCompletionRequest,
+        ModelEndpointConfig, ModelRef, SamplingParams, StubModelClient,
     };
     use futures::executor::block_on;
+
+    #[test]
+    fn endpoint_debug_hides_credentials_without_changing_transport_fields() {
+        let marker = "private-model-canary";
+        let wire = serde_json::json!({
+            "mode": "sponsor_proxy",
+            "base_url": format!("https://example.org/{marker}"),
+            "auth_token": marker,
+            "capability_tag": marker,
+        });
+        let config: ModelEndpointConfig = serde_json::from_value(wire.clone()).unwrap();
+        let log = format!("{config:#?}");
+        assert!(log.contains("SponsorProxy"));
+        assert!(!log.contains(marker));
+        assert_eq!(serde_json::to_value(config).unwrap(), wire);
+    }
 
     #[test]
     fn chat_message_helpers_set_roles() {

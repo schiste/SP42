@@ -29,10 +29,11 @@ pub(crate) async fn run_ingestion_supervisors(
         wikis.insert(handle.id(), wiki_id);
     }
 
-    // Dropping the set with the HTTP server cancels its workers. An earlier
-    // worker exit must never leave a stale active queue serving that wiki.
+    // A worker exiting before shutdown must not leave a stale active queue.
+    let stop = state.shutdown.listen();
     while let Some(result) = tasks.join_next_with_id().await {
         let (id, panicked) = match result {
+            Ok(_) if stop.requested() => continue,
             Ok((id, ())) => (id, false),
             Err(error) => (error.id(), error.is_panic()),
         };
@@ -58,7 +59,9 @@ pub(crate) async fn run_ingestion_supervisor_for_wiki(
     wiki_id: String,
     poll_interval_ms: u64,
 ) {
-    loop {
+    // Finish the current poll, including its checkpoint, before retiring.
+    let mut stop = state.shutdown.listen();
+    while !stop.requested() {
         let started_at_ms = state.clock.now_ms();
         let snapshot =
             supervisor_snapshot_iteration(&state, &wiki_id, poll_interval_ms, started_at_ms).await;
@@ -67,7 +70,10 @@ pub(crate) async fn run_ingestion_supervisor_for_wiki(
             let mut guard = state.ingestion_supervisor.write().await;
             guard.insert(wiki_id.clone(), snapshot);
         }
-        tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+        tokio::select! {
+            () = stop.wait() => break,
+            () = tokio::time::sleep(Duration::from_millis(sleep_ms)) => (),
+        }
     }
 }
 
@@ -239,4 +245,46 @@ pub(crate) async fn perform_supervisor_poll(
         })
     })?;
     Ok((batch, backlog_status, stream_status, queue))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shutdown_wakes_sleeping_supervisors_without_reporting_failure() {
+        let state = crate::tests::test_state();
+        let workers = run_ingestion_supervisors(state.clone(), vec!["frwiki".into()], 60_000);
+        let signal = async {
+            while !state
+                .ingestion_supervisor
+                .read()
+                .await
+                .contains_key("frwiki")
+            {
+                tokio::task::yield_now().await;
+            }
+            Ok(())
+        };
+        let mut http = state.shutdown.listen();
+        let server = async move {
+            http.wait().await;
+            Ok(())
+        };
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            state
+                .shutdown
+                .run(server, workers, signal, Duration::from_secs(1)),
+        )
+        .await
+        .expect("first poll")
+        .expect("drain");
+        assert_eq!(
+            state.ingestion_supervisor.read().await["frwiki"]
+                .status
+                .run_count,
+            1
+        );
+    }
 }

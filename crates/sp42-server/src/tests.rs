@@ -81,7 +81,7 @@ fn test_wikitext_editor() -> std::sync::Arc<dyn sp42_core::WikitextEditor> {
     ))
 }
 
-fn test_state() -> AppState {
+pub(crate) fn test_state() -> AppState {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     AppState {
         operations: Arc::default(),
@@ -101,6 +101,7 @@ fn test_state() -> AppState {
         capability_targets: CapabilityProbeTargets::default(),
         clock: clock.clone(),
         coordination: CoordinationRegistry::new(clock),
+        shutdown: crate::shutdown::Shutdown::default(),
         review_sessions: crate::review_routes::new_review_session_store(),
         deployment: test_deployment(),
         verification: None,
@@ -1244,6 +1245,7 @@ async fn healthz_reports_ready_when_local_token_is_loaded() {
         },
         clock: clock.clone(),
         coordination: CoordinationRegistry::new(clock),
+        shutdown: crate::shutdown::Shutdown::default(),
         review_sessions: crate::review_routes::new_review_session_store(),
         deployment: test_deployment(),
         verification: None,
@@ -2026,6 +2028,7 @@ async fn capability_route_uses_injected_targets() {
         },
         clock: clock.clone(),
         coordination: CoordinationRegistry::new(clock),
+        shutdown: crate::shutdown::Shutdown::default(),
         review_sessions: crate::review_routes::new_review_session_store(),
         deployment: test_deployment(),
         verification: None,
@@ -2098,6 +2101,7 @@ async fn live_operator_route_returns_canonical_operator_contract() {
         },
         clock: clock.clone(),
         coordination: CoordinationRegistry::new(clock),
+        shutdown: crate::shutdown::Shutdown::default(),
         review_sessions: crate::review_routes::new_review_session_store(),
         deployment: test_deployment(),
         verification: None,
@@ -2193,6 +2197,7 @@ async fn live_operator_route_surfaces_cached_backlog_state() {
         },
         clock: clock.clone(),
         coordination: CoordinationRegistry::new(clock),
+        shutdown: crate::shutdown::Shutdown::default(),
         review_sessions: crate::review_routes::new_review_session_store(),
         deployment: test_deployment(),
         verification: None,
@@ -2415,6 +2420,7 @@ async fn logical_storage_document_route_resolves_profile_page() {
         },
         clock: clock.clone(),
         coordination: CoordinationRegistry::new(clock),
+        shutdown: crate::shutdown::Shutdown::default(),
         review_sessions: crate::review_routes::new_review_session_store(),
         deployment: test_deployment(),
         verification: None,
@@ -2500,6 +2506,7 @@ async fn public_storage_document_route_returns_typed_preferences() {
         },
         clock: clock.clone(),
         coordination: CoordinationRegistry::new(clock),
+        shutdown: crate::shutdown::Shutdown::default(),
         review_sessions: crate::review_routes::new_review_session_store(),
         deployment: test_deployment(),
         verification: None,
@@ -2592,6 +2599,7 @@ async fn bootstrap_derives_username_and_scopes_from_validated_token() {
         },
         clock: clock.clone(),
         coordination: CoordinationRegistry::new(clock),
+        shutdown: crate::shutdown::Shutdown::default(),
         review_sessions: crate::review_routes::new_review_session_store(),
         deployment: test_deployment(),
         verification: None,

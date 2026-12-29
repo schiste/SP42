@@ -1,11 +1,13 @@
 mod readiness;
+mod sidecar;
 
 use readiness::wait_for_sidecar;
+use sidecar::{Generation, Sidecar};
 use std::env;
 use std::error::Error;
 use std::io;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Weak};
 
 use sp42_core::branding::{PROJECT_NAME, USER_AGENT};
 use tauri::webview::WebviewWindowBuilder;
@@ -91,37 +93,41 @@ impl DesktopBackendConfig {
     }
 }
 
-#[derive(Default)]
-struct SidecarState {
-    child: Mutex<Option<CommandChild>>,
+struct Process {
+    child: CommandChild,
+    monitor: tauri::async_runtime::JoinHandle<()>,
 }
 
 pub fn run() -> tauri::Result<()> {
     let context = tauri::generate_context!();
+    let sidecar = Arc::new(Sidecar::default());
+    let startup = Arc::clone(&sidecar);
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
-        .manage(SidecarState::default())
-        .setup(|app| {
+        .setup(move |app| {
             let config = DesktopBackendConfig::load(app.handle())?;
+            let mut launch = None;
             if config.mode == DesktopBackendMode::Sidecar {
-                let ready = start_sidecar(app.handle(), &config)?;
+                let (generation, ready) = start_sidecar(app.handle(), &config, &startup)?;
                 if let Err(error) = wait_for_sidecar(&ready, std::time::Duration::from_secs(30)) {
-                    stop_sidecar(app.handle());
+                    stop_sidecar(startup.take(&generation));
                     return Err(error.into());
                 }
+                launch = Some(generation);
             }
-            if let Err(error) = create_main_window(app, &config) {
-                stop_sidecar(app.handle());
-                return Err(error);
+            let window = create_main_window(app, &config);
+            if window.is_err()
+                && let Some(generation) = launch
+            {
+                stop_sidecar(startup.take(&generation));
             }
-            Ok(())
+            window
         })
         .build(context)?;
 
-    app.run(|app_handle, event| {
-        if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
-            stop_sidecar(app_handle);
-        }
+    app.run(move |_, event| {
+        // An ExitRequested event can still be vetoed.
+        stop_sidecar(sidecar.take_on_exit(matches!(event, RunEvent::Exit)));
     });
     Ok(())
 }
@@ -129,7 +135,8 @@ pub fn run() -> tauri::Result<()> {
 fn start_sidecar(
     app: &AppHandle,
     config: &DesktopBackendConfig,
-) -> SetupResult<std::sync::mpsc::Receiver<()>> {
+    sidecar: &Arc<Sidecar<Process>>,
+) -> SetupResult<(Generation, std::sync::mpsc::Receiver<()>)> {
     std::fs::create_dir_all(&config.runtime_dir)?;
 
     let command = app
@@ -144,62 +151,59 @@ fn start_sidecar(
             "SP42_ALLOWED_ORIGINS",
             "tauri://localhost,http://tauri.localhost,https://tauri.localhost",
         );
-    let state = app.state::<SidecarState>();
-    let mut slot = state
-        .child
-        .lock()
-        .map_err(|_| setup_error("desktop sidecar state lock is poisoned"))?;
-    if slot.is_some() {
-        return Err(setup_error("desktop sidecar is already running"));
-    }
-    let (mut rx, child) = command.spawn()?;
-    *slot = Some(child);
-    drop(slot);
-    let (mut startup, ready) = readiness::channel();
-
-    tauri::async_runtime::spawn(async move {
-        while let Some(event) = rx.recv().await {
-            match event {
-                CommandEvent::Stdout(bytes) if startup.observe(&bytes) => {}
-                CommandEvent::Stdout(bytes) => {
-                    eprintln!(
-                        "[sp42-server] {}",
-                        String::from_utf8_lossy(&bytes).trim_end()
-                    );
-                }
-                CommandEvent::Stderr(bytes) => {
-                    eprintln!(
-                        "[sp42-server] {}",
-                        String::from_utf8_lossy(&bytes).trim_end()
-                    );
-                }
-                CommandEvent::Error(_) => {
-                    startup.failed();
-                    eprintln!("Desktop sidecar output failed");
-                }
-                CommandEvent::Terminated(status) => {
-                    startup.failed();
-                    eprintln!("[sp42-server] sidecar terminated: {status:?}");
-                }
-                _ => {}
-            }
-        }
-    });
-
-    Ok(ready)
+    let (startup, ready) = readiness::channel();
+    let generation = sidecar.start(|generation| {
+        let (rx, child) = command.spawn()?;
+        let monitor = tauri::async_runtime::spawn(monitor_sidecar(
+            rx,
+            startup,
+            Arc::downgrade(sidecar),
+            generation,
+        ));
+        Ok(Process { child, monitor })
+    })?;
+    Ok((generation, ready))
 }
 
-fn stop_sidecar(app: &AppHandle) {
-    let state = app.state::<SidecarState>();
-    let child = state
-        .child
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
-    if let Some(child) = child
-        && child.kill().is_err()
-    {
-        eprintln!("Could not stop the desktop sidecar");
+async fn monitor_sidecar(
+    mut rx: tauri::async_runtime::Receiver<CommandEvent>,
+    mut startup: readiness::Startup,
+    sidecar: Weak<Sidecar<Process>>,
+    generation: Generation,
+) {
+    while let Some(event) = rx.recv().await {
+        match event {
+            CommandEvent::Stdout(bytes) if startup.observe(&bytes) => {}
+            CommandEvent::Stdout(bytes) | CommandEvent::Stderr(bytes) => {
+                eprintln!(
+                    "[sp42-server] {}",
+                    String::from_utf8_lossy(&bytes).trim_end()
+                );
+            }
+            CommandEvent::Error(_) => {
+                startup.failed();
+                eprintln!("Desktop sidecar output failed");
+            }
+            CommandEvent::Terminated(status) => {
+                // Retire before waking setup so it cannot kill a reaped child.
+                if let Some(sidecar) = sidecar.upgrade() {
+                    drop(sidecar.take(&generation));
+                }
+                startup.failed();
+                eprintln!("[sp42-server] sidecar terminated: {status:?}");
+                break;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn stop_sidecar(process: Option<Process>) {
+    if let Some(Process { child, monitor }) = process {
+        if child.kill().is_err() {
+            eprintln!("Could not stop the desktop sidecar");
+        }
+        monitor.abort();
     }
 }
 

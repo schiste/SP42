@@ -6,7 +6,6 @@ use axum::{
     http::{HeaderMap, StatusCode},
 };
 use sp42_live::{LiveOperatorPhaseTiming, LiveOperatorTelemetry};
-use sp42_patrol::LiveOperatorView;
 
 use crate::http_errors::gateway_error;
 use crate::live_queue::{
@@ -31,15 +30,14 @@ pub(crate) async fn get_live_operator_view(
     axum::extract::Query(filters): axum::extract::Query<LiveViewFilterParams>,
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<LiveOperatorView>, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<axum::response::Response, (StatusCode, Json<serde_json::Value>)> {
     let total_started = Instant::now();
     let assembly = load_live_operator_assembly(&state, &headers, &wiki_id, &filters).await?;
-    let finalization = build_live_operator_finalization(&wiki_id, total_started, assembly);
-    Ok(Json(finalize_live_operator_view(
-        &state,
-        &wiki_id,
-        finalization,
-    )))
+    Box::pin(crate::cpu::json(move || {
+        let finalization = build_live_operator_finalization(&wiki_id, total_started, assembly);
+        finalize_live_operator_view(&state, &wiki_id, finalization)
+    }))
+    .await
 }
 
 async fn load_live_operator_assembly(

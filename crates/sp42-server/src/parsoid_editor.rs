@@ -32,6 +32,19 @@ impl ParsoidWikitextEditor {
     }
 }
 
+/// Keep network I/O on Tokio. Only immutable revisions enter or leave
+/// the blocking worker, so DOM handles never cross threads.
+async fn dom_work<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, WikitextEditorError> + Send + 'static,
+) -> Result<T, WikitextEditorError> {
+    crate::cpu::run(work)
+        .await
+        .map_err(|message| WikitextEditorError::Unavailable {
+            message: message.to_owned(),
+            retryable: false,
+        })?
+}
+
 fn dom_interpretation_error(error: &parsoid::Error) -> WikitextEditorError {
     WikitextEditorError::Unavailable {
         message: format!("Parsoid HTML could not be interpreted: {error}"),
@@ -267,7 +280,7 @@ impl WikitextEditor for ParsoidWikitextEditor {
             .get_revision(&page.title, page.rev_id)
             .await
             .map_err(map_parsoid_error)?;
-        enumerate_revision(&revision, kind)
+        dom_work(move || enumerate_revision(&revision, kind)).await
     }
 
     async fn replace_node(
@@ -284,7 +297,9 @@ impl WikitextEditor for ParsoidWikitextEditor {
         );
         let revision = revision.map_err(map_parsoid_error)?;
         let fragment = fragment.map_err(map_parsoid_error)?;
-        match apply_revision_edit(revision, locator, &EditRequest::Replace { fragment })? {
+        let locator = locator.clone();
+        let edit = EditRequest::Replace { fragment };
+        match dom_work(move || apply_revision_edit(revision, &locator, &edit)).await? {
             AppliedEdit::Refused(refusal) => Ok(WikitextEditOutcome::Refused(refusal)),
             AppliedEdit::Edited(edited) => {
                 let new_wikitext = client
@@ -316,7 +331,8 @@ impl WikitextEditor for ParsoidWikitextEditor {
         let edit = EditRequest::SetTemplateParams {
             params: params.to_vec(),
         };
-        match apply_revision_edit(revision, locator, &edit)? {
+        let locator = locator.clone();
+        match dom_work(move || apply_revision_edit(revision, &locator, &edit)).await? {
             AppliedEdit::Refused(refusal) => Ok(WikitextEditOutcome::Refused(refusal)),
             AppliedEdit::Edited(edited) => {
                 let new_wikitext = client
@@ -333,7 +349,11 @@ impl WikitextEditor for ParsoidWikitextEditor {
         config: &WikiConfig,
         page: &WikitextPageRef,
     ) -> Result<Vec<ParsoidBlock>, WikitextEditorError> {
-        sp42_parsoid::fetch_page_blocks(config, page).await
+        let revision = editor_client(config)?
+            .get_revision(&page.title, page.rev_id)
+            .await
+            .map_err(map_parsoid_error)?;
+        dom_work(move || sp42_parsoid::blocks_from_revision(&revision)).await
     }
 }
 

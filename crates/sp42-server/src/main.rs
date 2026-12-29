@@ -5,6 +5,7 @@ mod calendar;
 mod citation_routes;
 mod config;
 mod coordination;
+mod cpu;
 mod deployment;
 mod endpoint_manifest;
 mod http_errors;
@@ -52,12 +53,11 @@ use tracing::{info, warn};
 
 use sp42_coordination::CoordinationSnapshot;
 use sp42_core::{
-    ArticleInventory, DevAuthCapabilityReport, DevAuthSessionStatus, FlagState,
-    PublicStorageDocumentData, TokenKind, WikiConfig, WikiStorageConfig, WikiStorageDocument,
-    WikiStorageDocumentKind, WikiStorageLoadedDocument, WikiStoragePlan, WikiStoragePlanInput,
-    WikiStorageWriteOutcome, WikiStorageWriteRequest, build_article_inventory,
-    build_wiki_storage_plan, execute_fetch_token, load_wiki_storage_document,
-    render_wiki_storage_document_page, render_wiki_storage_index_page,
+    DevAuthCapabilityReport, DevAuthSessionStatus, FlagState, PublicStorageDocumentData, TokenKind,
+    WikiConfig, WikiStorageConfig, WikiStorageDocument, WikiStorageDocumentKind,
+    WikiStorageLoadedDocument, WikiStoragePlan, WikiStoragePlanInput, WikiStorageWriteOutcome,
+    WikiStorageWriteRequest, build_article_inventory, build_wiki_storage_plan, execute_fetch_token,
+    load_wiki_storage_document, render_wiki_storage_document_page, render_wiki_storage_index_page,
     resolve_wiki_storage_document, save_wiki_storage_document,
 };
 use sp42_live::LiveOperatorBackendStatus;
@@ -759,7 +759,7 @@ async fn get_article_inventory(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<ArticleInventoryQuery>,
-) -> Result<Json<ArticleInventory>, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<axum::response::Response, (StatusCode, Json<serde_json::Value>)> {
     let title = query.title.trim();
     if title.is_empty() {
         return Err(invalid_payload("title is required"));
@@ -770,7 +770,8 @@ async fn get_article_inventory(
         .await
         .map_err(|error| gateway_error(format!("article fetch failed: {error}")))?;
 
-    Ok(Json(build_article_inventory(&wiki_id, title, &wikitext)))
+    let title = title.to_owned();
+    cpu::json(move || build_article_inventory(&wiki_id, &title, &wikitext)).await
 }
 
 pub(crate) async fn fetch_page_wikitext(
@@ -815,7 +816,15 @@ pub(crate) async fn fetch_page_wikitext(
         });
     }
 
-    wiki_response::wikitext(&response.body, title)
+    let title = title.to_owned();
+    cpu::run(move || wiki_response::wikitext(&response.body, &title))
+        .await
+        .map_err(|message| ActionError::Execution {
+            message: message.to_owned(),
+            code: None,
+            http_status: None,
+            retryable: false,
+        })?
 }
 
 async fn capability_report_for_request(

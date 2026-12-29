@@ -85,7 +85,10 @@ pub(crate) async fn post_execute_action(
         capability_report_for_session(&state, &session, &payload.wiki_id, false).await;
     authorize_action(payload.kind, &capabilities)?;
     let config = config_for_state_wiki(&state, &payload.wiki_id)?;
-    let client = BearerHttpClient::new(state.http_client.clone(), session.access_token.clone());
+    let client =
+        BearerHttpClient::new(state.http_client.clone(), session.access_token.clone()).on_denial(
+            crate::session_runtime::revoke_grant(&session.capability_cache, &payload.wiki_id),
+        );
     let executed_at_ms = state.clock.now_ms();
     info!(
         wiki_id = payload.wiki_id.as_str(),

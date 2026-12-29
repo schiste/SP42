@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -69,6 +70,7 @@ pub(crate) fn init_tracing() -> io::Result<()> {
 pub(crate) struct BearerHttpClient {
     client: reqwest::Client,
     access_token: String,
+    on_denial: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl BearerHttpClient {
@@ -76,8 +78,59 @@ impl BearerHttpClient {
         Self {
             client,
             access_token,
+            on_denial: None,
         }
     }
+
+    /// Observe typed denials before the storage and action adapters turn
+    /// upstream errors into their different public response shapes.
+    pub(crate) fn on_denial(mut self, callback: impl Fn() + Send + Sync + 'static) -> Self {
+        self.on_denial = Some(Arc::new(callback));
+        self
+    }
+
+    fn invalidate_grant(&self) {
+        if let Some(callback) = &self.on_denial {
+            callback();
+        }
+    }
+}
+
+fn revoked_grant(body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Receipt {
+        error: ApiError,
+    }
+    #[derive(serde::Deserialize)]
+    struct ApiError {
+        code: String,
+    }
+
+    // Only the API error code is authoritative. A page may mention these
+    // words in its content or in a warning without revoking any grants.
+    serde_json::from_slice::<Receipt>(body).is_ok_and(|receipt| {
+        matches!(
+            receipt.error.code.as_str(),
+            "permissiondenied"
+                | "badaccess"
+                | "badaccess-groups"
+                | "readapidenied"
+                | "writeapidenied"
+                | "assertuserfailed"
+                | "assertnameduserfailed"
+                | "notloggedin"
+                | "mustbeloggedin"
+                | "blocked"
+                | "autoblocked"
+                | "globalblocked"
+                | "mwoauth-invalid-authorization"
+                | "mwoauth-insufficient-rights"
+                | "patroldisabled"
+                | "cantpatrol"
+                | "cantrollback"
+                | "noedit"
+        )
+    })
 }
 
 #[async_trait]
@@ -113,6 +166,11 @@ impl HttpClient for BearerHttpClient {
         })?;
 
         let status = response.status().as_u16();
+        let denied = matches!(status, 401 | 403);
+        if denied {
+            // Even an unreadable denial retires the grant.
+            self.invalidate_grant();
+        }
         let mut headers = BTreeMap::new();
         for (key, value) in response.headers() {
             if let Ok(value) = value.to_str() {
@@ -125,6 +183,9 @@ impl HttpClient for BearerHttpClient {
                 message: format!("unreadable wiki response (HTTP {status})"),
             })?;
 
+        if !denied && self.on_denial.is_some() && revoked_grant(&body) {
+            self.invalidate_grant();
+        }
         Ok(HttpResponse {
             status,
             headers,
@@ -142,6 +203,79 @@ mod tests {
     use axum::routing::{get, post};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn only_permission_errors_retire_cached_grants() {
+        for code in [
+            "permissiondenied",
+            "blocked",
+            "assertuserfailed",
+            "writeapidenied",
+        ] {
+            let body = serde_json::json!({"error":{"code":code}});
+            assert!(revoked_grant(body.to_string().as_bytes()));
+        }
+        for body in [
+            r#"{"edit":{"result":"Success"}}"#,
+            r#"{"error":{"code":"editconflict"}}"#,
+            r#"{"warnings":{"code":"blocked"}}"#,
+            "permissiondenied",
+            r#"{"error":{"code":"maxlag"}}"#,
+        ] {
+            assert!(!revoked_grant(body.as_bytes()));
+        }
+    }
+
+    #[tokio::test]
+    async fn denial_invalidates_only_the_originating_session_and_wiki() {
+        use crate::state::{CachedCapabilityReport, SessionCache};
+        use sp42_core::DevAuthCapabilityReport;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let routes = Router::new()
+            .route(
+                "/denied",
+                post(|| async { axum::http::StatusCode::FORBIDDEN }),
+            )
+            .route(
+                "/revoked",
+                post(|| async { r#"{"error":{"code":"permissiondenied"}}"# }),
+            );
+        let server = crate::tests::MockServer::start(listener, routes);
+        let seed = |wiki: &str| DevAuthCapabilityReport {
+            checked: true,
+            wiki_id: wiki.into(),
+            ..DevAuthCapabilityReport::default()
+        };
+        for path in ["denied", "revoked"] {
+            let first = SessionCache::seeded(seed("enwiki"), 10);
+            let sibling = SessionCache::seeded(seed("enwiki"), 10);
+            first.insert(
+                "frwiki".into(),
+                CachedCapabilityReport {
+                    fetched_at_ms: 10,
+                    report: seed("frwiki"),
+                },
+            );
+            let client = BearerHttpClient::new(build_http_client().unwrap(), "test".into())
+                .on_denial(crate::session_runtime::revoke_grant(&first, "enwiki"));
+            assert!(first.get("enwiki", 11).is_some());
+            let response = client
+                .execute(HttpRequest {
+                    url: format!("{base}/{path}").parse().unwrap(),
+                    method: HttpMethod::Post,
+                    headers: BTreeMap::new(),
+                    body: Vec::new(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(response.status, if path == "denied" { 403 } else { 200 });
+            assert!(first.get("enwiki", 11).is_none());
+            assert!(first.get("frwiki", 11).is_some());
+            assert!(sibling.get("enwiki", 11).is_some());
+        }
+        drop(server);
+    }
 
     #[tokio::test]
     async fn oversized_auth_and_metadata_are_rejected_without_provider_details() {

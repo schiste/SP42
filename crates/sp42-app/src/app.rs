@@ -162,6 +162,11 @@ impl SessionGate {
 /// Root gate: SP42 requires a Wikimedia login (ADR-0014). Fetch the session on
 /// mount; render the workspace when authenticated, otherwise the login screen.
 #[component]
+#[must_use]
+#[expect(
+    clippy::must_use_candidate,
+    reason = "Leptos forwards must_use to the public App but strips it from the hidden __component_app body."
+)]
 pub fn App() -> impl IntoView {
     let gate = SessionGate::new();
     crate::start_diagnostics(gate.diagnostics);

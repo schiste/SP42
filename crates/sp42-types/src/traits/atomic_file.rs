@@ -22,9 +22,11 @@ fn create_sibling(target: &Path, sequence: &AtomicU64) -> io::Result<(PathBuf, F
 
 pub(super) fn replace(target: &Path, bytes: &[u8]) -> io::Result<()> {
     static SEQUENCE: AtomicU64 = AtomicU64::new(1);
-    let (temp, mut file) = create_sibling(target, &SEQUENCE)?;
-    let result = file.write_all(bytes);
-    drop(file);
+    // Close the temporary file before either publishing it or cleaning it up.
+    let (temp, result) = {
+        let (temp, mut file) = create_sibling(target, &SEQUENCE)?;
+        (temp, file.write_all(bytes))
+    };
     let result = result.and_then(|()| fs::rename(&temp, target));
     if let Err(error) = &result
         && let Err(cleanup) = fs::remove_file(&temp)

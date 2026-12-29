@@ -5,14 +5,14 @@ use sp42_ui::{
     GridProps, Panel, PanelProps, TextList, TextListItem, TextListItemProps, TextListProps,
 };
 
+use super::status_badge::{finding_summary_tone, queue_badge, readiness_badge};
 use super::{InspectorFeed, StatusBadge, Tone, inspector_entries_from_lines, ui_children};
 
 #[component]
 pub fn PatrolSessionDigestPanel(report: PatrolScenarioReport) -> impl IntoView {
     let badges = session_digest_badges(&report);
     let digest_lines = session_digest_lines(&report);
-    let recommendation = recommended_next_step(&report);
-    let recommendation_tone = recommendation_tone(&report);
+    let (recommendation, recommendation_tone) = recommended_next_step(&report);
     let findings = report.findings.clone();
     let finding_count = findings.len();
     let finding_tone = finding_summary_tone(&findings);
@@ -34,7 +34,7 @@ pub fn PatrolSessionDigestPanel(report: PatrolScenarioReport) -> impl IntoView {
                 GridProps::new(ui_children(move || view! {
                     {Card(CardProps::new(ui_children(move || view! {
                         {CardHeader(CardHeaderProps::new("Session Flow").with_actions(ui_children(move || view! {
-                            <StatusBadge label=recommendation tone=recommendation_tone />
+                            <StatusBadge label=recommendation.to_owned() tone=recommendation_tone />
                         }.into_any())))}
                         <InspectorFeed entries=inspector_entries_from_lines(&digest_lines) />
                     }.into_any())))}
@@ -84,18 +84,8 @@ pub fn session_digest_badges(report: &PatrolScenarioReport) -> Vec<(String, Tone
         .unwrap_or_else(|| ("no selection".to_string(), Tone::Warning));
 
     vec![
-        (
-            format!("{} queue", report.queue_depth),
-            if report.queue_depth == 0 {
-                Tone::Warning
-            } else {
-                Tone::Success
-            },
-        ),
-        (
-            readiness_label(report.readiness).to_string(),
-            readiness_tone(report.readiness),
-        ),
+        queue_badge(report.queue_depth),
+        readiness_badge(report.readiness),
         selected_badge,
         (
             format!("{} finding(s)", report.findings.len()),
@@ -125,78 +115,29 @@ pub fn session_digest_lines(report: &PatrolScenarioReport) -> Vec<String> {
         format!("diff {}", section_summary(report, "Diff")),
         format!("action rail {}", section_summary(report, "Workbench")),
         format!("coordination {}", section_summary(report, "Coordination")),
-        format!("next_step={}", recommended_next_step(report)),
+        format!("next_step={}", recommended_next_step(report).0),
     ]);
 
     lines
 }
 
-#[must_use]
-pub fn recommended_next_step(report: &PatrolScenarioReport) -> String {
+fn recommended_next_step(report: &PatrolScenarioReport) -> (&'static str, Tone) {
     if report.queue_depth == 0 || report.readiness == PatrolScenarioReadiness::Blocked {
-        "inspect the live signal before acting".to_string()
+        ("inspect the live signal before acting", Tone::Warning)
     } else if report
         .findings
         .iter()
         .any(|finding| finding.severity != ReportSeverity::Info)
     {
-        "inspect diff before action".to_string()
+        ("inspect diff before action", Tone::Accent)
     } else {
-        "prepare patrol action".to_string()
-    }
-}
-
-#[must_use]
-pub fn recommendation_tone(report: &PatrolScenarioReport) -> Tone {
-    if report.queue_depth == 0 || report.readiness == PatrolScenarioReadiness::Blocked {
-        Tone::Warning
-    } else if report
-        .findings
-        .iter()
-        .any(|finding| finding.severity != ReportSeverity::Info)
-    {
-        Tone::Accent
-    } else {
-        Tone::Success
-    }
-}
-
-#[must_use]
-pub fn finding_summary_tone(findings: &[sp42_patrol::PatrolScenarioFinding]) -> Tone {
-    if findings
-        .iter()
-        .any(|finding| finding.severity == ReportSeverity::Blocker)
-    {
-        Tone::Warning
-    } else if findings
-        .iter()
-        .any(|finding| finding.severity == ReportSeverity::Warning)
-    {
-        Tone::Accent
-    } else {
-        Tone::Success
+        ("prepare patrol action", Tone::Success)
     }
 }
 
 #[must_use]
 pub fn finding_summary_line(finding: &sp42_patrol::PatrolScenarioFinding) -> String {
     format!("{} {}: {}", finding.severity, finding.code, finding.message)
-}
-
-fn readiness_label(readiness: PatrolScenarioReadiness) -> &'static str {
-    match readiness {
-        PatrolScenarioReadiness::Blocked => "Blocked",
-        PatrolScenarioReadiness::Limited => "Limited",
-        PatrolScenarioReadiness::Ready => "Ready",
-    }
-}
-
-fn readiness_tone(readiness: PatrolScenarioReadiness) -> Tone {
-    match readiness {
-        PatrolScenarioReadiness::Blocked => Tone::Warning,
-        PatrolScenarioReadiness::Limited => Tone::Info,
-        PatrolScenarioReadiness::Ready => Tone::Success,
-    }
 }
 
 fn section_summary(report: &PatrolScenarioReport, name: &str) -> String {
@@ -292,13 +233,19 @@ mod tests {
 
     #[wasm_bindgen_test]
     fn next_step_reflects_readiness_and_findings() {
+        let mut report = sample_report(PatrolScenarioReadiness::Ready);
+        report.findings[0].severity = ReportSeverity::Warning;
+        assert_eq!(
+            recommended_next_step(&report),
+            ("inspect diff before action", Tone::Accent)
+        );
         assert_eq!(
             recommended_next_step(&sample_report(PatrolScenarioReadiness::Blocked)),
-            "inspect the live signal before acting"
+            ("inspect the live signal before acting", Tone::Warning)
         );
         assert_eq!(
             recommended_next_step(&sample_report(PatrolScenarioReadiness::Ready)),
-            "prepare patrol action"
+            ("prepare patrol action", Tone::Success)
         );
     }
 

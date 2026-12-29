@@ -1,5 +1,6 @@
+use super::status_badge::{queue_badge, readiness_badge};
 use leptos::prelude::*;
-use sp42_patrol::{PatrolScenarioReadiness, ShellStateModel, ShellTimelineStage};
+use sp42_patrol::{ShellStateModel, ShellTimelineStage};
 use sp42_ui::{
     BadgeHeader, BadgeHeaderProps, Card, CardHeader, CardHeaderProps, CardProps, Grid, GridColumns,
     GridProps, Panel, PanelProps, TextList, TextListItem, TextListItemProps, TextListProps,
@@ -83,18 +84,8 @@ pub fn ShellStatePanel(model: ShellStateModel) -> impl IntoView {
 #[must_use]
 pub fn shell_state_badges(model: &ShellStateModel) -> Vec<(String, Tone)> {
     vec![
-        (
-            format!("{} queue", model.queue_depth),
-            if model.queue_depth == 0 {
-                Tone::Warning
-            } else {
-                Tone::Success
-            },
-        ),
-        (
-            readiness_label(model.readiness).to_string(),
-            readiness_tone(model.readiness),
-        ),
+        queue_badge(model.queue_depth),
+        readiness_badge(model.readiness),
         (
             format!(
                 "{} timeline",
@@ -173,20 +164,4 @@ pub fn shell_state_panel_lines(model: &ShellStateModel) -> Vec<String> {
             lines
         })
         .collect()
-}
-
-fn readiness_label(readiness: PatrolScenarioReadiness) -> &'static str {
-    match readiness {
-        PatrolScenarioReadiness::Blocked => "Blocked",
-        PatrolScenarioReadiness::Limited => "Limited",
-        PatrolScenarioReadiness::Ready => "Ready",
-    }
-}
-
-fn readiness_tone(readiness: PatrolScenarioReadiness) -> Tone {
-    match readiness {
-        PatrolScenarioReadiness::Blocked => Tone::Warning,
-        PatrolScenarioReadiness::Limited => Tone::Info,
-        PatrolScenarioReadiness::Ready => Tone::Success,
-    }
 }

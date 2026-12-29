@@ -84,20 +84,22 @@ pub fn PatrolSurface() -> impl IntoView {
     let set_bootstrap_attempted = load_controller.set_bootstrap_attempted;
     let load_action = load_controller.load_action;
 
+    let writes = super::concurrency::MutationSlot::new();
     let action_controller = create_patrol_action_controller(PatrolActionControllerInput {
+        writes,
         view_data,
         selected_edit,
         review_note,
         set_review_note,
         group_rev_ids,
         queue: queue_signal,
-        all_edits,
+        selected_rev_id,
         set_all_edits,
         selected_index,
         set_selected_rev_id,
         reload_after_action: load_action,
     });
-    let set_action_trigger = action_controller.set_action_trigger;
+    let submit_action = action_controller.submit_action;
     let set_skip_trigger = action_controller.set_skip_trigger;
     let action_pending = action_controller.action_pending;
     let action_status = action_controller.action_status;
@@ -192,14 +194,14 @@ pub fn PatrolSurface() -> impl IntoView {
                         set_review_note=set_review_note
                         has_selection=has_selection
                         action_pending=action_pending
-                        set_action_trigger=set_action_trigger
+                        submit_action=submit_action
                         set_skip_trigger=set_skip_trigger
                     />
                 }.into_any()))
                 .on_keydown(move |event| {
                         handle_patrol_keydown(
                             event,
-                            set_action_trigger,
+                            submit_action,
                             set_skip_trigger,
                             selected_index,
                             queue_signal,

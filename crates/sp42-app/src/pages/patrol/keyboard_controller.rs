@@ -3,7 +3,7 @@ use sp42_core::{QueuedEdit, SessionActionKind};
 
 pub(super) fn handle_patrol_keydown(
     event: leptos::ev::KeyboardEvent,
-    set_action_trigger: WriteSignal<Option<SessionActionKind>>,
+    submit_action: Callback<SessionActionKind>,
     set_skip_trigger: WriteSignal<bool>,
     selected_index: Memo<usize>,
     queue: Memo<Vec<QueuedEdit>>,
@@ -16,9 +16,9 @@ pub(super) fn handle_patrol_keydown(
     }
 
     match event.key().as_str() {
-        "r" | "R" => set_action_trigger.set(Some(SessionActionKind::Rollback)),
-        "u" | "U" => set_action_trigger.set(Some(SessionActionKind::Undo)),
-        "p" | "P" => set_action_trigger.set(Some(SessionActionKind::Patrol)),
+        "r" | "R" => submit_action.run(SessionActionKind::Rollback),
+        "u" | "U" => submit_action.run(SessionActionKind::Undo),
+        "p" | "P" => submit_action.run(SessionActionKind::Patrol),
         "s" | "S" => set_skip_trigger.set(true),
         "ArrowUp" => {
             event.prevent_default();

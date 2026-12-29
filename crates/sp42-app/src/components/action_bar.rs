@@ -14,7 +14,7 @@ pub fn ActionBar(
     capabilities: DevAuthCapabilityReport,
     has_selection: Signal<bool>,
     action_pending: Signal<bool>,
-    on_action: WriteSignal<Option<SessionActionKind>>,
+    on_action: Callback<SessionActionKind>,
     on_skip: WriteSignal<bool>,
 ) -> impl IntoView {
     let recommended = preflight.recommended_kind;
@@ -58,7 +58,7 @@ pub fn ActionBar(
                             .with_disabled(Signal::derive(move || {
                                 !rollback_available || !has_selection.get() || action_pending.get()
                             }))
-                            .on_click(move |_| on_action.set(Some(SessionActionKind::Rollback))),
+                            .on_click(move |_| on_action.run(SessionActionKind::Rollback)),
                         recommended == Some(SessionActionKind::Rollback),
                     ))}
 
@@ -70,7 +70,7 @@ pub fn ActionBar(
                             .with_disabled(Signal::derive(move || {
                                 !undo_available || !has_selection.get() || action_pending.get()
                             }))
-                            .on_click(move |_| on_action.set(Some(SessionActionKind::Undo))),
+                            .on_click(move |_| on_action.run(SessionActionKind::Undo)),
                         recommended == Some(SessionActionKind::Undo),
                     ))}
 
@@ -83,7 +83,7 @@ pub fn ActionBar(
                             .with_disabled(Signal::derive(move || {
                                 !patrol_available || !has_selection.get() || action_pending.get()
                             }))
-                            .on_click(move |_| on_action.set(Some(SessionActionKind::Patrol))),
+                            .on_click(move |_| on_action.run(SessionActionKind::Patrol)),
                         recommended == Some(SessionActionKind::Patrol),
                     ))}
 

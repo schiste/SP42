@@ -167,7 +167,7 @@ fn LoginGate(session: AuthSession, refresh: Callback<()>) -> impl IntoView {
         Text(
             TextProps::new(ui_children(|| {
                 view! {
-                    "Wikimedia OAuth is not configured on this server (set WIKIMEDIA_CLIENT_APPLICATION_KEY and WIKIMEDIA_CLIENT_APPLICATION_SECRET)."
+                    "Ask the server administrator to configure the Wikimedia OAuth consumer key and secret, then restart the server."
                 }
                 .into_any()
             }))
@@ -231,6 +231,13 @@ fn LoginGate(session: AuthSession, refresh: Callback<()>) -> impl IntoView {
     .into_any()
 }
 
+// A user may edit the field while a save is in flight.
+fn clear_saved_credential(current: &mut String, submitted: &str) {
+    if current == submitted {
+        *current = String::new();
+    }
+}
+
 /// First-run local setup: capture Wikimedia credentials and write them into
 /// `.env.wikimedia.local` via the local-only endpoint (ADR-0014).
 #[component]
@@ -241,12 +248,14 @@ fn LocalSetupPanel() -> impl IntoView {
     let (result, set_result) = signal(None::<Result<String, String>>);
 
     let save = Action::new_local(move |(): &()| async move {
-        let outcome = save_local_credentials(
-            &token.get_untracked(),
-            &key.get_untracked(),
-            &secret.get_untracked(),
-        )
-        .await;
+        let submitted_token = token.get_untracked();
+        let submitted_secret = secret.get_untracked();
+        let outcome =
+            save_local_credentials(&submitted_token, &key.get_untracked(), &submitted_secret).await;
+        if outcome.is_ok() {
+            set_token.update(|value| clear_saved_credential(value, &submitted_token));
+            set_secret.update(|value| clear_saved_credential(value, &submitted_secret));
+        }
         set_result.set(Some(outcome));
     });
 
@@ -576,5 +585,20 @@ fn set_workspace_hash(view: WorkspaceView) {
             WorkspaceView::Citation => "view=citation",
         };
         let _ = window.location().set_hash(hash);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clear_saved_credential;
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn clear_only_the_credential_that_was_saved() {
+        let mut current = "submitted".to_string();
+        clear_saved_credential(&mut current, "previous");
+        assert_eq!(current, "submitted");
+        clear_saved_credential(&mut current, "submitted");
+        assert!(current.is_empty());
     }
 }

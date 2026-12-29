@@ -84,7 +84,7 @@ pub(super) fn AuthRequiredView(
                 Text(
                     TextProps::new(ui_children(|| {
                         view! {
-                            "No WIKIMEDIA_ACCESS_TOKEN found. Create a .env.wikimedia.local file with your token and restart the server."
+                            "Add your Wikimedia access token to .env.wikimedia.local and restart the local server."
                         }
                         .into_any()
                     }))

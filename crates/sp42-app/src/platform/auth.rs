@@ -3,15 +3,13 @@ use serde_json::Value;
 use sp42_core::{
     ActionExecutionHistoryReport, ActionExecutionStatusReport, DEV_AUTH_ACTION_HISTORY_PATH,
     DEV_AUTH_ACTION_STATUS_PATH, DEV_AUTH_BOOTSTRAP_SESSION_PATH, DEV_AUTH_SESSION_PATH,
-    DevAuthBootstrapRequest, DevAuthSessionStatus, OAuthCallback, OAuthClientConfig,
-    SessionActionExecutionRequest, SessionActionExecutionResponse, parse_action_execution_history,
-    parse_action_execution_status, parse_callback_query, parse_dev_auth_status,
-    prepare_oauth_launch, routes,
+    DevAuthBootstrapRequest, DevAuthSessionStatus, OAuthCallback, SessionActionExecutionRequest,
+    SessionActionExecutionResponse, parse_action_execution_history, parse_action_execution_status,
+    parse_callback_query, parse_dev_auth_status, prepare_oauth_launch, routes,
 };
 use sp42_types::Rng;
-use url::Url;
 
-use super::config::api_url;
+use super::config::{api_url, oauth_preview_config};
 
 #[cfg(target_arch = "wasm32")]
 use super::{
@@ -30,42 +28,33 @@ pub struct BrowserAuthPreview {
 }
 
 pub fn preview_browser_auth() -> BrowserAuthPreview {
-    let config = OAuthClientConfig {
-        client_id: configured_client_id(),
-        authorize_url: Url::parse("https://meta.wikimedia.org/w/rest.php/oauth2/authorize")
-            .expect("authorize url should parse"),
-        token_url: Url::parse("https://meta.wikimedia.org/w/rest.php/oauth2/access_token")
-            .expect("token url should parse"),
-        redirect_uri: Url::parse(&configured_redirect_uri()).expect("redirect uri should parse"),
-        scopes: vec![
-            "basic".to_string(),
-            "editpage".to_string(),
-            "patrol".to_string(),
-            "rollback".to_string(),
-        ],
-    };
-    let mut rng = PreviewRng::default();
-    let launch = prepare_oauth_launch(&config, &mut rng).ok();
-    let authorization_url = launch
-        .as_ref()
-        .map(|launch| launch.authorization_url.to_string());
-
-    BrowserAuthPreview {
-        redirect_uri: config.redirect_uri.to_string(),
-        authorization_url,
+    let mut preview = BrowserAuthPreview {
+        redirect_uri: String::new(),
+        authorization_url: None,
         dev_bridge_url: api_url(DEV_AUTH_BOOTSTRAP_SESSION_PATH),
         callback_preview: current_callback_preview(),
-        launch_state_preview: launch
-            .map(|launch| {
-                format!(
-                    "state={}, verifier_len={}",
-                    launch.state,
-                    launch.verifier.len()
-                )
-            })
-            .unwrap_or_else(|| "OAuth launch context unavailable.".to_string()),
+        launch_state_preview: "OAuth launch context unavailable.".to_string(),
         notes: build_notes(),
+    };
+    let config = match oauth_preview_config() {
+        Ok(config) => config,
+        Err(message) => {
+            preview.notes.push(message.to_string());
+            return preview;
+        }
+    };
+    preview.redirect_uri = config.redirect_uri.to_string();
+    match prepare_oauth_launch(&config, &mut PreviewRng::default()) {
+        Ok(launch) => {
+            preview.authorization_url = Some(launch.authorization_url.to_string());
+            preview.launch_state_preview =
+                format!("state=redacted, verifier_len={}", launch.verifier.len());
+        }
+        Err(_) => preview
+            .notes
+            .push("Could not prepare the OAuth preview.".to_string()),
     }
+    preview
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,18 +107,6 @@ fn build_notes() -> Vec<String> {
     );
 
     notes
-}
-
-fn configured_client_id() -> String {
-    option_env!("SP42_WIKIMEDIA_CLIENT_APPLICATION_KEY")
-        .unwrap_or("local-dev-client-id")
-        .to_string()
-}
-
-fn configured_redirect_uri() -> String {
-    option_env!("SP42_WIKIMEDIA_OAUTH_CALLBACK_URL")
-        .unwrap_or("http://localhost:4173/oauth/callback")
-        .to_string()
 }
 
 /// Browser view of the real Wikimedia OAuth session (`GET /auth/session`,
@@ -324,31 +301,15 @@ fn current_callback_preview() -> String {
     callback_preview(&search)
 }
 
-fn mask_code(code: &str) -> String {
-    let visible = code.chars().take(6).collect::<String>();
-    format!("{visible}...")
-}
-
 #[must_use]
 pub fn callback_preview(search: &str) -> String {
+    // All callback values, including provider error descriptions, are untrusted.
     match parse_callback_query(search) {
-        Ok(OAuthCallback::AuthorizationCode { code, state }) => {
-            format!(
-                "OAuth callback detected: code={}, state={state}",
-                mask_code(&code)
-            )
-        }
-        Ok(OAuthCallback::AuthorizationError {
-            error,
-            error_description,
-            state,
-        }) => format!(
-            "OAuth callback error: error={error}, state={}, description={}",
-            state.unwrap_or_else(|| "missing".to_string()),
-            error_description.unwrap_or_else(|| "missing".to_string())
-        ),
-        Err(error) => format!("OAuth callback parse error: {error}"),
+        Ok(OAuthCallback::AuthorizationCode { .. }) => "OAuth callback detected.",
+        Ok(OAuthCallback::AuthorizationError { .. }) => "OAuth authorization failed.",
+        Err(_) => "Invalid OAuth callback.",
     }
+    .to_string()
 }
 
 #[must_use]
@@ -445,7 +406,7 @@ impl Rng for PreviewRng {
 #[cfg(test)]
 mod tests {
     use super::{
-        DevAuthBootstrapStatus, bootstrap_status_lines, callback_preview, configured_redirect_uri,
+        DevAuthBootstrapStatus, bootstrap_status_lines, callback_preview, oauth_preview_config,
         preview_browser_auth,
     };
     use sp42_core::{DevAuthSessionStatus, LocalOAuthConfigStatus};
@@ -455,7 +416,10 @@ mod tests {
     fn preview_contains_redirect_uri() {
         let preview = preview_browser_auth();
 
-        assert_eq!(preview.redirect_uri, configured_redirect_uri());
+        assert_eq!(
+            preview.redirect_uri,
+            oauth_preview_config().unwrap().redirect_uri.as_str()
+        );
         assert!(preview.authorization_url.is_some());
         assert_eq!(preview.dev_bridge_url, "/dev/auth/session/bootstrap");
         assert!(!preview.callback_preview.is_empty());
@@ -467,13 +431,21 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
-    fn callback_preview_masks_codes() {
-        let preview = callback_preview("?code=supersecret&state=abc");
-
-        // `mask_code` keeps 6 leading characters. The full secret must not leak.
-        assert!(preview.contains("code=supers..."), "{preview}");
-        assert!(!preview.contains("supersecret"), "{preview}");
-        assert!(preview.contains("state=abc"));
+    fn callback_preview_does_not_echo_input() {
+        assert_eq!(
+            callback_preview("?code=x&state=state-canary"),
+            "OAuth callback detected."
+        );
+        assert_eq!(
+            callback_preview(
+                "?error=error-canary&state=state-canary&error_description=detail-canary"
+            ),
+            "OAuth authorization failed."
+        );
+        assert_eq!(
+            callback_preview("?code=code-canary"),
+            "Invalid OAuth callback."
+        );
     }
 
     #[wasm_bindgen_test]

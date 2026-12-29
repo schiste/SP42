@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use futures::future::{AbortHandle, abortable};
 use leptos::prelude::*;
 use sp42_core::RenderedHunkPreview;
 
@@ -46,14 +47,28 @@ impl Preview {
     }
 }
 
+// Own cancellation with the viewer, not with the click handler's scope.
+#[derive(Default)]
+struct PendingPreviews(HashMap<usize, AbortHandle>);
+
+impl Drop for PendingPreviews {
+    fn drop(&mut self) {
+        for handle in self.0.values() {
+            handle.abort();
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct RenderedHunkPreviewController {
+    pending: StoredValue<PendingPreviews>,
     expanded: RwSignal<HashSet<usize>>,
     previews: RwSignal<HashMap<usize, Preview>>,
 }
 
 pub(crate) fn create_rendered_hunk_preview_controller() -> RenderedHunkPreviewController {
     RenderedHunkPreviewController {
+        pending: StoredValue::new(PendingPreviews::default()),
         expanded: RwSignal::new(HashSet::new()),
         previews: RwSignal::new(HashMap::new()),
     }
@@ -90,14 +105,24 @@ impl RenderedHunkPreviewController {
         self.previews.update(|items| {
             items.insert(hunk_index, Preview::Loading);
         });
-        wasm_bindgen_futures::spawn_local(async move {
-            let response = fetch_rendered_hunk(
+        let (task, abort) = abortable(async move {
+            fetch_rendered_hunk(
                 &context.wiki_id,
                 context.rev_id,
                 context.old_rev_id,
                 hunk_index,
             )
-            .await;
+            .await
+        });
+        self.pending.update_value(|reads| {
+            reads.0.insert(hunk_index, abort);
+        });
+        wasm_bindgen_futures::spawn_local(async move {
+            let Ok(response) = task.await else {
+                return;
+            };
+            self.pending
+                .try_update_value(|reads| reads.0.remove(&hunk_index));
             self.previews.try_update(|items| {
                 items.insert(hunk_index, Preview::from_response(response));
             });
@@ -107,8 +132,18 @@ impl RenderedHunkPreviewController {
 
 #[cfg(test)]
 mod tests {
-    use super::Preview;
+    use super::{PendingPreviews, Preview};
+    use futures::future::abortable;
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    async fn leaving_the_diff_cancels_pending_hunks() {
+        let mut pending = PendingPreviews::default();
+        let (task, handle) = abortable(std::future::pending::<()>());
+        pending.0.insert(0, handle);
+        drop(pending);
+        assert!(task.await.is_err());
+    }
 
     #[wasm_bindgen_test]
     fn previews_retry_only_after_failure() {

@@ -1,3 +1,6 @@
+mod readiness;
+
+use readiness::wait_for_sidecar;
 use std::env;
 use std::error::Error;
 use std::io;
@@ -101,9 +104,16 @@ pub fn run() -> tauri::Result<()> {
         .setup(|app| {
             let config = DesktopBackendConfig::load(app.handle())?;
             if config.mode == DesktopBackendMode::Sidecar {
-                start_sidecar(app.handle(), &config)?;
+                let ready = start_sidecar(app.handle(), &config)?;
+                if let Err(error) = wait_for_sidecar(&ready, std::time::Duration::from_secs(30)) {
+                    stop_sidecar(app.handle());
+                    return Err(error.into());
+                }
             }
-            create_main_window(app, &config)?;
+            if let Err(error) = create_main_window(app, &config) {
+                stop_sidecar(app.handle());
+                return Err(error);
+            }
             Ok(())
         })
         .build(context)?;
@@ -116,13 +126,17 @@ pub fn run() -> tauri::Result<()> {
     Ok(())
 }
 
-fn start_sidecar(app: &AppHandle, config: &DesktopBackendConfig) -> SetupResult<()> {
+fn start_sidecar(
+    app: &AppHandle,
+    config: &DesktopBackendConfig,
+) -> SetupResult<std::sync::mpsc::Receiver<()>> {
     std::fs::create_dir_all(&config.runtime_dir)?;
 
     let command = app
         .shell()
         .sidecar(SIDECAR_COMMAND)?
         .env("SP42_DEPLOYMENT_MODE", "desktop")
+        .env("SP42_SIDECAR_READY", "stdout-v1")
         .env("SP42_BIND_ADDR", &config.sidecar_bind_addr)
         .env("SP42_PUBLIC_BASE_URL", &config.api_base_url)
         .env("SP42_RUNTIME_DIR", &config.runtime_dir)
@@ -130,17 +144,23 @@ fn start_sidecar(app: &AppHandle, config: &DesktopBackendConfig) -> SetupResult<
             "SP42_ALLOWED_ORIGINS",
             "tauri://localhost,http://tauri.localhost,https://tauri.localhost",
         );
-    let (mut rx, child) = command.spawn()?;
-
-    app.state::<SidecarState>()
+    let state = app.state::<SidecarState>();
+    let mut slot = state
         .child
         .lock()
-        .map_err(|_| setup_error("desktop sidecar state lock is poisoned"))?
-        .replace(child);
+        .map_err(|_| setup_error("desktop sidecar state lock is poisoned"))?;
+    if slot.is_some() {
+        return Err(setup_error("desktop sidecar is already running"));
+    }
+    let (mut rx, child) = command.spawn()?;
+    *slot = Some(child);
+    drop(slot);
+    let (mut startup, ready) = readiness::channel();
 
     tauri::async_runtime::spawn(async move {
         while let Some(event) = rx.recv().await {
             match event {
+                CommandEvent::Stdout(bytes) if startup.observe(&bytes) => {}
                 CommandEvent::Stdout(bytes) => {
                     eprintln!(
                         "[sp42-server] {}",
@@ -153,7 +173,12 @@ fn start_sidecar(app: &AppHandle, config: &DesktopBackendConfig) -> SetupResult<
                         String::from_utf8_lossy(&bytes).trim_end()
                     );
                 }
+                CommandEvent::Error(_) => {
+                    startup.failed();
+                    eprintln!("Desktop sidecar output failed");
+                }
                 CommandEvent::Terminated(status) => {
+                    startup.failed();
                     eprintln!("[sp42-server] sidecar terminated: {status:?}");
                 }
                 _ => {}
@@ -161,15 +186,20 @@ fn start_sidecar(app: &AppHandle, config: &DesktopBackendConfig) -> SetupResult<
         }
     });
 
-    Ok(())
+    Ok(ready)
 }
 
 fn stop_sidecar(app: &AppHandle) {
     let state = app.state::<SidecarState>();
-    if let Ok(mut child) = state.child.lock()
-        && let Some(child) = child.take()
+    let child = state
+        .child
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(child) = child
+        && child.kill().is_err()
     {
-        let _ = child.kill();
+        eprintln!("Could not stop the desktop sidecar");
     }
 }
 

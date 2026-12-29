@@ -345,7 +345,17 @@ async fn main() -> Result<(), std::io::Error> {
         settings.supervisor_wikis,
         settings.poll_ms,
     );
+    let signal_sidecar =
+        settings.signal_sidecar && state.deployment.mode == deployment::DeploymentMode::Desktop;
     let server = axum::serve(listener, build_router(state)).into_future();
+    if signal_sidecar {
+        // Only the desktop parent reads this opt-in line on this child's pipe.
+        // Emit after all fallible setup, binding and router construction.
+        use std::io::Write;
+        let mut output = io::stdout().lock();
+        writeln!(output, "SP42_SIDECAR_READY_V1")?;
+        output.flush()?;
+    }
     tokio::pin!(server);
     tokio::select! {
         result = &mut server => result,

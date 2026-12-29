@@ -324,6 +324,7 @@ pub(crate) async fn inspect_session<T>(
 
 pub(crate) fn snapshot(session_id: String, session: &StoredSession) -> SessionSnapshot {
     SessionSnapshot {
+        capability_cache: session.capability_cache.clone(),
         session_id,
         username: session.username.clone(),
         scopes: session.scopes.clone(),

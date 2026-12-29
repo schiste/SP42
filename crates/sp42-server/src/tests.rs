@@ -429,7 +429,7 @@ fn test_session(username: &str, access_token: &str, created_at_ms: i64) -> Store
         csrf_token: "csrf-token".to_string(),
         created_at_ms,
         last_seen_at_ms: created_at_ms,
-        capability_cache: HashMap::new(),
+        capability_cache: Arc::default(),
         action_history: Vec::new(),
     }
 }
@@ -678,7 +678,7 @@ fn to_status_hides_token_value() {
             csrf_token: "csrf-token".to_string(),
             created_at_ms: 0,
             last_seen_at_ms: 0,
-            capability_cache: HashMap::new(),
+            capability_cache: Arc::default(),
             action_history: Vec::new(),
         }),
         false,
@@ -1986,7 +1986,7 @@ async fn action_history_route_returns_recorded_entries() {
             csrf_token: "csrf-token".to_string(),
             created_at_ms,
             last_seen_at_ms: created_at_ms,
-            capability_cache: HashMap::new(),
+            capability_cache: Arc::default(),
             action_history: vec![
                 ActionExecutionLogEntry {
                     executed_at_ms: 10,
@@ -2071,7 +2071,7 @@ async fn action_status_route_returns_shell_feedback() {
             csrf_token: "csrf-token".to_string(),
             created_at_ms,
             last_seen_at_ms: created_at_ms,
-            capability_cache: HashMap::new(),
+            capability_cache: Arc::default(),
             action_history: vec![ActionExecutionLogEntry {
                 executed_at_ms: 10,
                 wiki_id: "frwiki".to_string(),
@@ -2753,7 +2753,7 @@ async fn logical_storage_document_route_resolves_profile_page() {
             csrf_token: "csrf-token".to_string(),
             created_at_ms: current_ms,
             last_seen_at_ms: current_ms,
-            capability_cache: HashMap::new(),
+            capability_cache: Arc::default(),
             action_history: Vec::new(),
         },
     )
@@ -2839,7 +2839,7 @@ async fn public_storage_document_route_returns_typed_preferences() {
             csrf_token: "csrf-token".to_string(),
             created_at_ms: current_ms,
             last_seen_at_ms: current_ms,
-            capability_cache: HashMap::new(),
+            capability_cache: Arc::default(),
             action_history: Vec::new(),
         },
     )
@@ -4268,7 +4268,7 @@ fn wiki_config_for_backend(base_url: &str) -> sp42_core::WikiConfig {
 
 async fn install_edit_session(state: &AppState) -> String {
     let now = state.clock.now_ms();
-    let mut session = test_session("Reviewer", "test-token", now);
+    let session = test_session("Reviewer", "test-token", now);
     session.capability_cache.insert(
         "frwiki".into(),
         crate::state::CachedCapabilityReport {

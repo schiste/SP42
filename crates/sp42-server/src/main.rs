@@ -921,13 +921,13 @@ async fn store_capability_report_for_subject(
     match subject {
         CapabilityProbeSubject::LocalToken => {
             let mut guard = state.capability_cache.write().await;
-            *guard = Some(CachedCapabilityReport {
+            *guard = (report.checked && report.error.is_none()).then(|| CachedCapabilityReport {
                 fetched_at_ms: state.clock.now_ms(),
                 report: report.clone(),
             });
         }
         CapabilityProbeSubject::Session(session) => {
-            store_capabilities_for_session(state, &session.session_id, report).await;
+            store_capabilities_for_session(state, session, report).await;
         }
     }
 }
@@ -1040,39 +1040,34 @@ async fn cached_capabilities_for_session(
     let current_time_ms = state.clock.now_ms();
     sessions.inspect(Some(session_id), current_time_ms, |current| {
         let (_, session) = current?;
-        let cache = session.capability_cache.get(wiki_id)?;
-        if cache_is_fresh(cache, current_time_ms) {
-            session.last_seen_at_ms = current_time_ms;
-            Some(cache.report.clone())
-        } else {
-            session.capability_cache.remove(wiki_id);
-            None
-        }
+        let report = session.capability_cache.get(wiki_id, current_time_ms)?;
+        session.last_seen_at_ms = current_time_ms;
+        Some(report)
     })
 }
 
 async fn store_capabilities_for_session(
     state: &AppState,
-    session_id: &str,
+    session: &SessionSnapshot,
     report: &DevAuthCapabilityReport,
 ) {
-    let mut sessions = state.sessions.write().await;
-    let current_time_ms = state.clock.now_ms();
-    sessions.inspect(Some(session_id), current_time_ms, |current| {
-        if let Some((_, session)) = current {
-            session.capability_cache.insert(
-                report.wiki_id.clone(),
-                CachedCapabilityReport {
-                    fetched_at_ms: current_time_ms,
-                    report: report.clone(),
-                },
-            );
-        }
-    });
+    let now = state.clock.now_ms();
+    state.sessions.write().await.expire(now);
+    session.capability_cache.insert(
+        report.wiki_id.clone(),
+        CachedCapabilityReport {
+            fetched_at_ms: now,
+            report: report.clone(),
+        },
+    );
 }
 
 fn cache_is_fresh(cache: &CachedCapabilityReport, current_time_ms: i64) -> bool {
-    current_time_ms.saturating_sub(cache.fetched_at_ms) < CAPABILITY_CACHE_TTL_MS
+    cache.report.checked
+        && cache.report.error.is_none()
+        && current_time_ms
+            .checked_sub(cache.fetched_at_ms)
+            .is_some_and(|age| (0..CAPABILITY_CACHE_TTL_MS).contains(&age))
 }
 
 fn config_for_state_wiki(

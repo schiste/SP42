@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use sp42_core::{
@@ -10,7 +10,7 @@ use sp42_core::{
     RenderedHunkPreview, ReviewSession, StructuredDiff, WikitextEditor,
 };
 use sp42_live::{LiveIngestionSupervisorStatus, RecentChangesBatch};
-use sp42_types::Clock;
+use sp42_types::{Clock, cache::BoundedCache};
 use sp42_wiki::WikiRegistry;
 use tokio::sync::{Mutex, Notify, OnceCell, RwLock};
 
@@ -28,11 +28,16 @@ pub(crate) struct ExpiringEntries<T> {
 
 pub(crate) trait Expiring {
     fn deadline(&self) -> i64;
+    fn retire(&self) {}
 }
 
 impl Expiring for StoredSession {
     fn deadline(&self) -> i64 {
         self.expires_at_ms()
+    }
+
+    fn retire(&self) {
+        self.capability_cache.retire();
     }
 }
 
@@ -61,6 +66,7 @@ impl<T: Expiring> ExpiringEntries<T> {
     pub(crate) fn remove(&mut self, id: &str) -> Option<T> {
         let (key, value) = self.entries.remove_entry(id)?;
         self.deadlines.remove(&(value.deadline(), key));
+        value.retire();
         Some(value)
     }
 
@@ -71,7 +77,9 @@ impl<T: Expiring> ExpiringEntries<T> {
             .is_some_and(|(deadline, _)| *deadline <= now)
         {
             let (_, id) = self.deadlines.pop_first().expect("deadline was present");
-            self.entries.remove(&id);
+            if let Some(value) = self.entries.remove(&id) {
+                value.retire();
+            }
         }
     }
 
@@ -119,6 +127,9 @@ impl<T> std::ops::Deref for ExpiringEntries<T> {
 #[cfg(test)]
 impl<T: Expiring> ExpiringEntries<T> {
     pub(crate) fn clear(&mut self) {
+        for entry in self.entries.values() {
+            entry.retire();
+        }
         self.entries.clear();
         self.deadlines.clear();
     }
@@ -243,6 +254,76 @@ pub(crate) struct CachedCapabilityReport {
     pub(crate) report: DevAuthCapabilityReport,
 }
 
+/// A fresh owner for each sign-in. Snapshots can outlive a logout, but
+/// cannot repopulate the retired owner's reports.
+pub(crate) struct SessionCache {
+    active: AtomicBool,
+    reports: std::sync::Mutex<BoundedCache<String, CachedCapabilityReport>>,
+}
+
+impl Default for SessionCache {
+    fn default() -> Self {
+        Self {
+            active: AtomicBool::new(true),
+            reports: std::sync::Mutex::new(BoundedCache::new(
+                16,
+                512 * 1024,
+                crate::CAPABILITY_CACHE_TTL_MS,
+            )),
+        }
+    }
+}
+
+impl SessionCache {
+    pub(crate) fn seeded(report: DevAuthCapabilityReport, fetched_at_ms: i64) -> Arc<Self> {
+        let owner = Arc::new(Self::default());
+        owner.insert(
+            report.wiki_id.clone(),
+            CachedCapabilityReport {
+                fetched_at_ms,
+                report,
+            },
+        );
+        owner
+    }
+
+    fn retire(&self) {
+        self.active.store(false, Ordering::Release);
+        self.reports.lock().expect("reports").clear();
+    }
+
+    pub(crate) fn get(&self, wiki_id: &str, now: i64) -> Option<DevAuthCapabilityReport> {
+        let mut reports = self.reports.lock().expect("reports");
+        if !self.active.load(Ordering::Acquire) {
+            return None;
+        }
+        reports
+            .get(&wiki_id.to_owned(), now)
+            .map(|entry| entry.report.clone())
+    }
+
+    pub(crate) fn insert(&self, wiki_id: String, entry: CachedCapabilityReport) {
+        let report = &entry.report;
+        let weight = if report.checked && report.error.is_none() && report.wiki_id == wiki_id {
+            serde_json::to_vec(report)
+                .ok()
+                .map(|bytes| bytes.len().saturating_add(wiki_id.len()))
+        } else {
+            None
+        };
+        let mut reports = self.reports.lock().expect("reports");
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(weight) = weight {
+            let time = entry.fetched_at_ms;
+            reports.insert(wiki_id, entry, weight, time);
+        } else {
+            reports.remove(&wiki_id);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct StoredSession {
     pub(crate) username: String,
@@ -254,7 +335,7 @@ pub(crate) struct StoredSession {
     pub(crate) csrf_token: String,
     pub(crate) created_at_ms: i64,
     pub(crate) last_seen_at_ms: i64,
-    pub(crate) capability_cache: HashMap<String, CachedCapabilityReport>,
+    pub(crate) capability_cache: Arc<SessionCache>,
     pub(crate) action_history: Vec<ActionExecutionLogEntry>,
 }
 
@@ -289,6 +370,7 @@ pub(crate) struct PendingOAuthLogin {
 
 #[derive(Clone)]
 pub(crate) struct SessionSnapshot {
+    pub(crate) capability_cache: Arc<SessionCache>,
     pub(crate) session_id: String,
     pub(crate) username: String,
     pub(crate) scopes: Vec<String>,
@@ -326,9 +408,49 @@ impl fmt::Debug for SessionSnapshot {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use super::{PendingOAuthLogin, SessionCache, SessionSnapshot, StoredSession};
 
-    use super::{PendingOAuthLogin, SessionSnapshot, StoredSession};
+    #[test]
+    fn bounded_reports_reject_failed_seeds_and_clock_rollback() {
+        let report = |wiki: &str| sp42_core::DevAuthCapabilityReport {
+            checked: true,
+            wiki_id: wiki.into(),
+            ..Default::default()
+        };
+        let mut failure = report("test");
+        failure.error = Some("failed lookup".into());
+        assert!(SessionCache::seeded(failure, 50).get("test", 51).is_none());
+        let cache = SessionCache::seeded(report("test"), 50);
+        assert!(cache.get("test", 49).is_none());
+        for i in 0..20 {
+            let key = format!("wiki{i}");
+            cache.insert(
+                key.clone(),
+                super::CachedCapabilityReport {
+                    fetched_at_ms: 50,
+                    report: report(&key),
+                },
+            );
+        }
+        assert_eq!(cache.reports.lock().unwrap().len(), 16);
+        assert!(cache.get("wiki0", 51).is_none());
+        assert!(cache.get("wiki19", 51).is_some());
+        assert!(
+            cache
+                .get("wiki19", 50 + crate::CAPABILITY_CACHE_TTL_MS)
+                .is_none()
+        );
+        let mut huge = report("oversize");
+        huge.notes.push("x".repeat(512 * 1024));
+        cache.insert(
+            "oversize".into(),
+            super::CachedCapabilityReport {
+                fetched_at_ms: 50,
+                report: huge,
+            },
+        );
+        assert!(cache.get("oversize", 51).is_none());
+    }
 
     #[test]
     fn session_debug_excludes_identity_credentials_and_redirects() {
@@ -343,7 +465,7 @@ mod tests {
             csrf_token: marker.into(),
             created_at_ms: 0,
             last_seen_at_ms: 0,
-            capability_cache: HashMap::new(),
+            capability_cache: std::sync::Arc::default(),
             action_history: vec![],
         };
         let pending = PendingOAuthLogin {
@@ -355,6 +477,7 @@ mod tests {
             expires_at_ms: 42,
         };
         let snapshot = SessionSnapshot {
+            capability_cache: stored.capability_cache.clone(),
             session_id: marker.into(),
             username: marker.into(),
             scopes: vec![marker.into()],

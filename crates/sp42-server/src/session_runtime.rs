@@ -9,7 +9,23 @@ use sp42_core::{
 };
 
 use crate::http_errors::{forbidden_error, invalid_payload, unauthorized_error};
-use crate::state::{AppState, PendingOAuthLogin, SessionSnapshot, StoredSession};
+use crate::state::{AppState, PendingOAuthLogin, SessionCache, SessionSnapshot, StoredSession};
+use std::sync::Arc;
+
+/// A slow upstream response must never invalidate a replacement session or
+/// keep the previous owner alive beyond logout.
+pub(crate) fn revoke_grant(
+    owner: &Arc<SessionCache>,
+    wiki_id: &str,
+) -> impl Fn() + Send + Sync + 'static + use<> {
+    let owner = Arc::downgrade(owner);
+    let wiki_id = wiki_id.to_owned();
+    move || {
+        if let Some(cache) = owner.upgrade() {
+            cache.invalidate(&wiki_id);
+        }
+    }
+}
 
 pub(crate) const SESSION_COOKIE_NAME: &str = "sp42_dev_session";
 pub(crate) use sp42_core::routes::CSRF_HEADER_NAME;

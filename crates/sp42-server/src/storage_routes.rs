@@ -29,6 +29,21 @@ use crate::{
     wiki_context_for_token,
 };
 
+fn write_context(
+    state: &AppState,
+    wiki_id: &str,
+    session: SessionSnapshot,
+) -> Result<crate::AuthenticatedWikiContext, (StatusCode, Json<serde_json::Value>)> {
+    let mut context = wiki_context_for_token(state, wiki_id, session.access_token)?;
+    context.client = context
+        .client
+        .on_denial(crate::session_runtime::revoke_grant(
+            &session.capability_cache,
+            wiki_id,
+        ));
+    Ok(context)
+}
+
 pub(crate) async fn get_storage_document(
     Path(wiki_id): Path<String>,
     Query(query): Query<StorageDocumentQuery>,
@@ -70,7 +85,7 @@ pub(crate) async fn put_storage_document(
         return Err(invalid_payload("document.title is required"));
     }
 
-    let context = wiki_context_for_token(&state, &wiki_id, session.access_token)?;
+    let context = write_context(&state, &wiki_id, session)?;
     let csrf_token = required_csrf_token(&context).await?;
     let request = WikiStorageWriteRequest {
         document: document.clone(),
@@ -127,7 +142,9 @@ pub(crate) async fn put_logical_storage_document(
     Json(payload): Json<LogicalStorageDocumentSavePayload>,
 ) -> Result<Json<LogicalStorageDocumentWriteView>, (StatusCode, Json<serde_json::Value>)> {
     let session = require_session_csrf(&state, &headers).await?;
-    query.username.get_or_insert(session.username);
+    query
+        .username
+        .get_or_insert_with(|| session.username.clone());
 
     let document = resolve_storage_document(
         &state,
@@ -138,7 +155,7 @@ pub(crate) async fn put_logical_storage_document(
     )
     .await
     .map_err(|message| invalid_payload(&message))?;
-    let context = wiki_context_for_token(&state, &wiki_id, session.access_token)?;
+    let context = write_context(&state, &wiki_id, session)?;
     let csrf_token = required_csrf_token(&context).await?;
     let request = WikiStorageWriteRequest {
         document: document.clone(),
@@ -666,7 +683,10 @@ pub(crate) async fn append_public_audit_entry(
     entry: &ActionExecutionLogEntry,
 ) -> Result<(), String> {
     let config = resolved_wiki_config(state, &payload.wiki_id)?;
-    let client = BearerHttpClient::new(state.http_client.clone(), session.access_token.clone());
+    let client =
+        BearerHttpClient::new(state.http_client.clone(), session.access_token.clone()).on_denial(
+            crate::session_runtime::revoke_grant(&session.capability_cache, &payload.wiki_id),
+        );
     let period_slug = crate::calendar::month_key(entry.executed_at_ms);
     let document = resolve_public_storage_document(
         state,
@@ -892,7 +912,9 @@ pub(crate) async fn put_public_storage_document(
     Json(payload): Json<PublicStorageDocumentSavePayload>,
 ) -> Result<Json<PublicStorageDocumentWriteView>, (StatusCode, Json<serde_json::Value>)> {
     let session = require_session_csrf(&state, &headers).await?;
-    query.username.get_or_insert(session.username);
+    query
+        .username
+        .get_or_insert_with(|| session.username.clone());
 
     let document = resolve_public_storage_document(&state, &headers, &wiki_id, &kind, &query)
         .await
@@ -902,7 +924,7 @@ pub(crate) async fn put_public_storage_document(
         .ensure_matches_document_kind(&document.kind)
         .map_err(|error| invalid_payload(&error.to_string()))?;
 
-    let context = wiki_context_for_token(&state, &wiki_id, session.access_token)?;
+    let context = write_context(&state, &wiki_id, session)?;
     let csrf_token = required_csrf_token(&context).await?;
 
     let json_data = payload

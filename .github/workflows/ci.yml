@@ -117,6 +117,12 @@ jobs:
           node scripts/service-worker.test.mjs
       - name: Install pinned toolchain (rust-toolchain.toml)
         run: rustup show
+      - name: Check concurrency and desktop startup ordering
+        run: |
+          python3 scripts/check-concurrency.py --self-test
+          python3 scripts/check-concurrency.py
+          rustc --edition 2024 --test crates/sp42-desktop/src-tauri/src/desktop/readiness.rs -o "$RUNNER_TEMP/ready"
+          "$RUNNER_TEMP/ready"
       - name: Cache cargo + target
         uses: Swatinem/rust-cache@v2
       - name: Install gate tools

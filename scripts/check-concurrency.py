@@ -15,6 +15,10 @@ ORDER = [
     ("live_queue.rs", ".poll(", "lock_poll(", "unguarded shared cursor"),
     ("ingestion_supervisor.rs", ".poll(", "lock_poll(", "unguarded supervisor cursor"),
     ("local_env.rs", "read_credential_file(", "lock_credentials(", "unguarded credential merge"),
+    ("action_controller.rs", "execute_dev_auth_action(", ".claim(", "toolbar write without synchronous claim"),
+    ("revision_artifacts.rs", "execute_dev_auth_action(", ".claim(", "inline write without synchronous claim"),
+    ("auth.rs", "&api_url(routes::AUTH_LOGOUT_PATH)", "SessionChange::begin(", "logout without a session fence"),
+    ("http.rs", "controller.signal(", "AbortController::new(", "unscoped read"),
     ("desktop.rs", "create_main_window(app,", "wait_for_sidecar(", "unconfirmed sidecar"),
 ]
 RULES = [
@@ -25,7 +29,9 @@ RULES = [
      "second credential lookup for write"),
     ("load_controller.rs", r"\bselection_only_refetch:\s*ReadSignal", "shared mutable reload mode"),
     ("action_controller.rs", r"let\s+revs_to_remove\s*=\s*group_rev_ids\s*\.get_untracked", "reread group after write"),
-    ("app.rs", r"match\s+fetch_auth_session\(\)\.await", "unguarded session publication"),
+    ("app.rs", r"(?<!run\()fetch_auth_session\(\)\.await", "unguarded session publication"),
+    ("revision_artifacts.rs", r"(?:match|=)\s*fetch_(?:content|media)_diff\([^;]+?\)\.await", "uncancellable diff read"),
+    ("load_controller.rs", r"(?:match|=)\s*fetch_live_operator_view\([^;]+?\)\.await", "uncancellable queue read"),
     ("auth.rs", r"(?m)^\s*remember_csrf_token\((?:session|status)\.", "unconditional token update"),
     ("citation.rs", r"!\s*matches!\(\s*fetch_dev_auth_session_status\(\)\.await", "bootstrap after failed probe"),
 ]
@@ -43,11 +49,15 @@ def findings(path, source):
                 yield line(m.start()), message
 
     ordered = [rule for rule in ORDER if path.endswith(rule[0])]
-    if not ordered and not ("find(" in source and "update(" in source or "Effect::new" in source):
+    if not ordered and not path.endswith("storage_routes.rs") and not ("find(" in source and "update(" in source or "Effect::new" in source):
         return
     for fn in FUNCTION.finditer(source):
         end = source.find("\n}", fn.end())
         body = source[fn.end():end if end >= 0 else None]
+        if path.endswith("storage_routes.rs") and fn[1] == "append_public_audit_entry":
+            lock, load = body.find(".lock_audit("), body.find("load_or_bootstrap_public_storage_document(")
+            if not 0 <= lock < load:
+                yield line(fn.start()), "audit append reads before locking the document"
         for _, call, guard, issue in ordered:
             pos = body.find(call)
             if pos >= 0 and guard not in body[:pos]:
@@ -72,6 +82,7 @@ def self_test():
     for path, call, guard, _ in ORDER:
         assert list(findings(path, f"fn f() {{ {call}); {guard}); }}"))
         assert not list(findings(path, f"fn f() {{ {guard}); {call}); }}"))
+    assert list(findings("storage_routes.rs", "fn append_public_audit_entry() { load_or_bootstrap_public_storage_document(); }"))
     assert list(findings("traits.rs", "fs::write(&temp_path, bytes)?;"))
     print("Concurrency self-test passed")
 

@@ -23,7 +23,8 @@ use axum::{
     response::IntoResponse,
 };
 
-use crate::wiki_reads::{Citoid, CitoidLookup, fetch_latest_revid};
+use crate::page_reads::{page_target, read_page};
+use crate::wiki_reads::{Citoid, CitoidLookup};
 
 use crate::action_routes::{
     ActionOutcome, ExecutedAction, action_error_from_editor, action_error_response, authorize_edit,
@@ -202,40 +203,13 @@ pub(crate) async fn post_verify_page(
     let session = require_session_csrf(&state, &headers).await?;
     let config = config_for_state_wiki(&state, &payload.wiki_id)?;
 
-    // Accept a pasted wiki URL in `title`, not just a bare page title — the action
-    // API treats a URL as a literal (missing) title. A bare title parses to itself
-    // (idempotent with any client-side parse); an oldid URL also yields a revision,
-    // honored only when the request did not already pin one.
-    let target = sp42_core::parse_page_target(&payload.title);
-    payload.title = target.title;
-    if payload.rev_id == 0 {
-        payload.rev_id = target.rev_id;
-    }
-
+    let target = page_target(&payload.title, payload.rev_id);
     let clients = verification_clients(&state)?;
-
-    // `rev_id == 0` means "latest": resolve it to a concrete revision before
-    // verifying, so the report records the exact revision that was checked. Use the
-    // trusted wiki-API client (not the SSRF-guarded source client) so this works
-    // for loopback/private wiki configs the same way a pinned --rev does.
-    if payload.rev_id == 0 {
-        let wiki_client =
-            BearerHttpClient::new(state.http_client.clone(), session.access_token.clone());
-        payload.rev_id = fetch_latest_revid(&wiki_client, &config, &payload.title)
-            .await
-            .map_err(|error| action_error_response(&error))?;
-    }
-
-    // Extract blocks via the editor (Parsoid), then use-sites, then verify.
-    let page_ref = WikitextPageRef {
-        title: payload.title.clone(),
-        rev_id: payload.rev_id,
-    };
-    let blocks = state
-        .wikitext_editor
-        .extract_blocks(&config, &page_ref)
+    let (page, blocks) = read_page(&state, &session, &config, target)
         .await
-        .map_err(|error| action_error_response(&action_error_from_editor(&error)))?;
+        .map_err(|error| action_error_response(&error))?;
+    payload.title = page.title;
+    payload.rev_id = page.rev_id;
     let extract = extract_use_sites(&blocks, &payload);
 
     // Distinct live source URLs for deduped Citoid metadata lookups.
@@ -320,27 +294,19 @@ pub(crate) async fn post_citation_reverify(
 
     let clients = verification_clients(&state)?;
 
-    if payload.rev_id == 0 {
-        let wiki_client =
-            BearerHttpClient::new(state.http_client.clone(), session.access_token.clone());
-        payload.rev_id = fetch_latest_revid(&wiki_client, &config, &payload.title)
-            .await
-            .map_err(|error| action_error_response(&error))?;
-    }
-
-    let page_ref = WikitextPageRef {
+    // A re-verification carries the original report title, not a pasted URL.
+    let target = WikitextPageRef {
         title: payload.title.clone(),
         rev_id: payload.rev_id,
     };
-    let blocks = state
-        .wikitext_editor
-        .extract_blocks(&config, &page_ref)
+    let (page, blocks) = read_page(&state, &session, &config, target)
         .await
-        .map_err(|error| action_error_response(&action_error_from_editor(&error)))?;
+        .map_err(|error| action_error_response(&error))?;
+    payload.rev_id = page.rev_id;
     let page_request = PageVerificationRequest {
         wiki_id: payload.wiki_id.clone(),
-        title: payload.title.clone(),
-        rev_id: payload.rev_id,
+        title: page.title,
+        rev_id: page.rev_id,
     };
     let extract = extract_use_sites(&blocks, &page_request);
     // Select by the stable `(ref_id, source_url)` key so re-verify targets the citation the

@@ -13,6 +13,7 @@ mod local_env;
 mod oauth_runtime;
 mod operation_locks;
 mod operator_live;
+mod page_reads;
 mod parsoid_editor;
 mod review_routes;
 mod revision_artifacts;

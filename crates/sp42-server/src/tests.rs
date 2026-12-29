@@ -4907,6 +4907,28 @@ async fn review_test_router() -> (Router, String) {
 }
 
 #[tokio::test]
+async fn review_open_pins_explicit_revision_before_url_revision_without_fetching_latest() {
+    let (router, cookie) = review_test_router().await;
+    for (explicit, expected) in [(0, 37), (42, 42)] {
+        let body = serde_json::json!({
+            "wiki_id":"frwiki",
+            "target":"https://fr.wikipedia.org/w/index.php?title=Exemple&oldid=37",
+            "rev_id":explicit,
+        });
+        let (status, response) = post_review_json(
+            router.clone(),
+            &cookie,
+            sp42_core::routes::DEV_REVIEW_OPEN_PATH,
+            &body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response["session"]["title"], "Exemple");
+        assert_eq!(response["session"]["rev_id"], expected);
+    }
+}
+
+#[tokio::test]
 async fn ten_review_opens_queue_by_canonical_title_before_resolving_latest() {
     use sp42_core::routes::DEV_REVIEW_OPEN_PATH;
     use tokio::sync::Notify;

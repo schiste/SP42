@@ -192,7 +192,7 @@ where
         }
     }
 
-    async fn send_message(
+    pub(crate) async fn send_message(
         &mut self,
         message: CoordinationMessage,
     ) -> Result<(), CoordinationError> {

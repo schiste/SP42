@@ -597,40 +597,44 @@ pub struct RevisionContent {
 pub fn parse_revision_contents(
     body: &[u8],
 ) -> Result<BTreeMap<u64, RevisionContent>, WikibaseError> {
-    let parsed: Value = serde_json::from_slice(body)?;
+    let mut parsed: Value = serde_json::from_slice(body)?;
     let pages = parsed
-        .get("query")
-        .and_then(|value| value.get("pages"))
-        .and_then(Value::as_array)
+        .get_mut("query")
+        .and_then(|value| value.get_mut("pages"))
+        .and_then(Value::as_array_mut)
         .ok_or_else(|| WikibaseError::InvalidEntity {
             message: "revision payload does not contain query.pages".to_string(),
         })?;
 
     let mut contents = BTreeMap::new();
     for page in pages {
-        let Some(revisions) = page.get("revisions").and_then(Value::as_array) else {
+        let Some(revisions) = page.get_mut("revisions").and_then(Value::as_array_mut) else {
             continue;
         };
         for revision in revisions {
             let Some(rev_id) = revision.get("revid").and_then(Value::as_u64) else {
                 continue;
             };
-            let main = revision.get("slots").and_then(|slots| slots.get("main"));
-            let Some(content) = main
-                .and_then(|main| main.get("content"))
-                .and_then(Value::as_str)
+            let Some(main) = revision
+                .get_mut("slots")
+                .and_then(|slots| slots.get_mut("main"))
+                .and_then(Value::as_object_mut)
             else {
                 continue;
             };
-            let content_model = main
-                .and_then(|main| main.get("contentmodel"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+            // Move potentially large main-slot strings out of the parsed tree.
+            let mut take_text = |field: &str| match main.remove(field) {
+                Some(Value::String(text)) => Some(text),
+                _ => None,
+            };
+            let Some(content) = take_text("content") else {
+                continue;
+            };
             contents.insert(
                 rev_id,
                 RevisionContent {
-                    content: content.to_owned(),
-                    content_model,
+                    content,
+                    content_model: take_text("contentmodel"),
                 },
             );
         }
@@ -710,47 +714,103 @@ const MODELED_OR_BOOKKEEPING_KEYS: [&str; 12] = [
     "ns",
 ];
 
+fn entity_identity<'a>(
+    requested_id: &'a str,
+    entity: &'a serde_json::Map<String, Value>,
+) -> Result<&'a str, WikibaseError> {
+    match entity.get("id") {
+        None => Ok(requested_id),
+        Some(Value::String(id)) if !id.trim().is_empty() => Ok(id),
+        Some(_) => Err(WikibaseError::InvalidEntity {
+            message: "invalid entity id".to_string(),
+        }),
+    }
+}
+
+// Both projections validate every statement container, even when the caller
+// needs only one claim. Avoid constructing unrelated snaks and raw JSON copies.
+fn visit_claims(
+    entity: &serde_json::Map<String, Value>,
+    mut visit: impl FnMut(&str, &[Value]),
+) -> Result<(), WikibaseError> {
+    // An empty PHP map can arrive as []. Some serializations use statements.
+    let claims = entity.get("claims").or_else(|| entity.get("statements"));
+    let Some(claims) = claims.filter(|v| !v.as_array().is_some_and(Vec::is_empty)) else {
+        return Ok(());
+    };
+    let claims = claims
+        .as_object()
+        .ok_or_else(|| WikibaseError::InvalidEntity {
+            message: "invalid entity claims map".to_string(),
+        })?;
+    for (property, list) in claims {
+        let invalid = || WikibaseError::InvalidEntity {
+            message: format!("invalid statements for property {property}"),
+        };
+        let statements = list.as_array().ok_or_else(invalid)?;
+        if statements.iter().any(|statement| {
+            !statement.is_object() || statement.get("mainsnak").is_some_and(|v| !v.is_object())
+        }) {
+            return Err(invalid());
+        }
+        visit(property, statements);
+    }
+    Ok(())
+}
+
+/// Read a subject label and a single full statement for citation verification.
+/// The label falls back to the resolved entity id. A missing statement returns
+/// `None`. Without a GUID the first statement for the property is selected.
+///
+/// # Errors
+///
+/// Returns the same JSON and entity validation errors as [`parse_entity`].
+pub fn parse_statement_for_verification(
+    entity_id: &str,
+    body: &[u8],
+    property: &str,
+    statement_id: Option<&str>,
+    language: &str,
+) -> Result<Option<(String, WikibaseStatement)>, WikibaseError> {
+    let doc: Value = serde_json::from_slice(body)?;
+    let (resolved_id, entity) = locate_entity_object(entity_id, &doc)?;
+    let id = entity_identity(resolved_id, entity)?;
+    let subject = entity
+        .get("labels")
+        .and_then(|terms| terms.get(language))
+        .and_then(|term| term.get("value"))
+        .and_then(Value::as_str)
+        .unwrap_or(id);
+    let mut selected = None;
+    visit_claims(entity, |candidate, statements| {
+        if candidate == property {
+            selected = statements
+                .iter()
+                .find(|statement| {
+                    statement_id.is_none_or(|guid| {
+                        statement.get("id").and_then(Value::as_str) == Some(guid)
+                    })
+                })
+                .map(|statement| parse_statement_object(property, statement));
+        }
+    })?;
+    Ok(selected.map(|statement| (subject.to_owned(), statement)))
+}
+
 fn parse_entity_object(
     requested_id: &str,
     entity: &serde_json::Map<String, Value>,
 ) -> Result<WikibaseEntity, WikibaseError> {
-    let id = match entity.get("id") {
-        None => requested_id,
-        Some(Value::String(id)) if !id.trim().is_empty() => id,
-        Some(_) => {
-            return Err(WikibaseError::InvalidEntity {
-                message: "invalid entity id".to_string(),
-            });
-        }
-    };
+    let id = entity_identity(requested_id, entity)?;
     let last_revid = entity.get("lastrevid").and_then(Value::as_u64);
-
     let mut statements = BTreeMap::new();
-    // Some Wikibase serializations use statements. An empty PHP map can
-    // arrive as [], but nonempty claim maps must be keyed by property.
-    let claims = entity.get("claims").or_else(|| entity.get("statements"));
-    if let Some(claims) = claims.filter(|v| !v.as_array().is_some_and(Vec::is_empty)) {
-        let claims = claims
-            .as_object()
-            .ok_or_else(|| WikibaseError::InvalidEntity {
-                message: "invalid entity claims map".to_string(),
-            })?;
-        for (property, list) in claims {
-            let invalid = || WikibaseError::InvalidEntity {
-                message: format!("invalid statements for property {property}"),
-            };
-            let mut parsed = Vec::new();
-            for statement in list.as_array().ok_or_else(invalid)? {
-                if !statement.is_object()
-                    || statement.get("mainsnak").is_some_and(|v| !v.is_object())
-                {
-                    return Err(invalid());
-                }
-                parsed.push(parse_statement_object(property, statement));
-            }
-            statements.insert(property.clone(), parsed);
-        }
-    }
+    visit_claims(entity, |property, list| {
+        let parsed = list
+            .iter()
+            .map(|statement| parse_statement_object(property, statement))
+            .collect();
+        statements.insert(property.to_owned(), parsed);
+    })?;
 
     let mut extra = BTreeMap::new();
     for (key, value) in entity {
@@ -1854,6 +1914,9 @@ pub fn diff_entities(old: Option<&WikibaseEntity>, new: &WikibaseEntity) -> Enti
 
     diff
 }
+
+#[cfg(test)]
+mod projection_tests;
 
 #[cfg(test)]
 mod tests {

@@ -152,9 +152,64 @@ pub(crate) type SharedCapabilityCache = Arc<LocalCapabilities>;
 pub(crate) type SharedPendingOAuthLogins = Arc<RwLock<ExpiringEntries<PendingOAuthLogin>>>;
 pub(crate) type SharedIngestionSupervisor =
     Arc<RwLock<HashMap<String, Arc<IngestionSupervisorSnapshot>>>>;
+/// A process-local generation, never a session cookie, username or bearer.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct RevisionKey {
+    pub(crate) generation: u64,
+    pub(crate) wiki_id: String,
+    rev_id: u64,
+    old_rev_id: u64,
+    hunk: Option<usize>,
+}
+
+pub(crate) struct RevisionAccess {
+    pub(crate) token: String,
+    pub(crate) owner: Option<Arc<SessionCache>>,
+}
+
+impl RevisionAccess {
+    pub(crate) fn resolve(state: &AppState, session: Option<&SessionSnapshot>) -> Option<Self> {
+        match session {
+            Some(session) => Some(Self {
+                token: session.access_token.clone(),
+                owner: Some(Arc::clone(&session.capability_cache)),
+            }),
+            None => state.shared_local_access_token().map(|token| Self {
+                token: token.to_owned(),
+                owner: None,
+            }),
+        }
+    }
+
+    pub(crate) fn key(
+        &self,
+        wiki_id: &str,
+        rev_id: u64,
+        old_rev_id: u64,
+        hunk: Option<usize>,
+    ) -> RevisionKey {
+        RevisionKey {
+            generation: self.owner.as_ref().map_or(0, |owner| owner.generation),
+            wiki_id: wiki_id.into(),
+            rev_id,
+            old_rev_id,
+            hunk,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture() -> Self {
+        Self {
+            token: "fixture".into(),
+            owner: None,
+        }
+    }
+}
+
 pub(crate) type SharedRevisionArtifactCache =
-    Arc<RwLock<HashMap<String, Arc<CachedRevisionArtifacts>>>>;
-pub(crate) type SharedRenderedHunkCache = Arc<RwLock<HashMap<String, CachedRenderedHunkPreview>>>;
+    Arc<RwLock<HashMap<RevisionKey, Arc<CachedRevisionArtifacts>>>>;
+pub(crate) type SharedRenderedHunkCache =
+    Arc<RwLock<HashMap<RevisionKey, CachedRenderedHunkPreview>>>;
 
 #[derive(Debug)]
 pub(crate) struct IngestionSupervisorSnapshot {
@@ -263,6 +318,7 @@ pub(crate) struct CachedCapabilityReport {
 /// A fresh owner for each sign-in. Snapshots can outlive a logout, but
 /// cannot repopulate the retired owner's reports.
 pub(crate) struct SessionCache {
+    generation: u64,
     pub(crate) probes: Flights<String, DevAuthCapabilityReport>,
     active: AtomicBool,
     reports: std::sync::Mutex<BoundedCache<String, CachedCapabilityReport>>,
@@ -270,7 +326,9 @@ pub(crate) struct SessionCache {
 
 impl Default for SessionCache {
     fn default() -> Self {
+        static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
         Self {
+            generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
             active: AtomicBool::new(true),
             probes: Flights::default(),
             reports: std::sync::Mutex::new(BoundedCache::new(

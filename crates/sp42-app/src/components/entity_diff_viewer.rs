@@ -13,7 +13,7 @@ use sp42_ui::{
     EntityDiffSectionProps,
 };
 
-use super::ui_children;
+use super::{paged_rows, ui_children};
 
 const fn row_style(kind: EntityChangeKind) -> (DiffTone, &'static str) {
     match kind {
@@ -33,25 +33,18 @@ pub fn EntityDiffViewer(report: EntityDiffReport) -> impl IntoView {
         ))
         .into_any();
     }
-    let sections: Vec<AnyView> = report
-        .sections
-        .into_iter()
-        .map(|section| {
-            let rows: Vec<AnyView> = section
-                .rows
-                .into_iter()
-                .map(|row| {
+    let sections = paged_rows(report.sections, |section| {
+        EntityDiffSection(EntityDiffSectionProps::new(
+            section.title,
+            ui_children(move || {
+                paged_rows(section.rows, |row| {
                     let (tone, badge) = row_style(row.kind);
                     EntityChangeRow(EntityChangeRowProps::new(tone, badge, row.text)).into_any()
                 })
-                .collect();
-            EntityDiffSection(EntityDiffSectionProps::new(
-                section.title,
-                ui_children(move || rows.into_any()),
-            ))
-            .into_any()
-        })
-        .collect();
+            }),
+        ))
+        .into_any()
+    });
     DiffViewerShell(DiffViewerShellProps::new(
         "Entity diff viewer",
         ui_children(move || {

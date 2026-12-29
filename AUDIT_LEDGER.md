@@ -23,7 +23,7 @@ Green topics go directly to a worker. For Yellow topics, scope each turn to one 
 - [ ] #1 Implicit state machines and lifecycle flags — Red · A–D verified locally, merge pending
 - [ ] #7 Error swallowing and silent failures — Green · A–D verified locally, merge pending
 - [ ] #8 Races and concurrency hazards — Red · A–D verified locally, merge pending
-- [ ] #9 Duplicate business logic and semantic drift — Red · A recorded
+- [ ] #9 Duplicate business logic and semantic drift — Red · A–D verified locally, merge pending
 
 ## Wave 4 · Latency, CPU and memory
 
@@ -491,3 +491,15 @@ Snapshot `98b2c11`. Locations below omit `crates/sp42-` and the crate's `src/`. 
 ### #9 B · Policy and copy detection
 
 The combined run on production sources took 0.58 s and rejected 34 policy sites. A synthetic duplicate pair failed jscpd at 50% against the 2% limit. The check omits test modules, preserves production items after inline tests, and checks for ad-hoc browser formatters. CI tooling uses jscpd 5.5.0 (MIT) from an isolated npm lock with lifecycle scripts disabled. The tool uses one platform-specific binary on Linux. It does not enter the application bundle.
+
+### #9 A–B addendum · CLI runtime
+
+A real loopback check showed a second form of drift in `cli/main.rs:1733,1741,2619,2710`. Verify and review entered Tokio, while bare URL, action and report paths used a fixture executor. The action command exited 101 with a missing-reactor panic before reaching the bridge. Apply one runtime constructor to network commands, restrict fixture execution to offline previews and exercise the real CLI against a local two-step bridge.
+
+### #9 C–D · Shared policies
+
+- The CLI now binds a checked cookie and CSRF header to one bridge, with credentials redacted and redirects disabled on authenticated calls. The actual command passed the two-request integration fixture. An unavailable loopback bridge now exits 1 with a normal diagnostic. Anonymous read-only proposals still work separately.
+- The server checks CSRF before refreshing idle time, shares grant and logout rules, classifies save outcomes once and pins revisions before extraction. Public storage resolution uses an explicit subset of logical keys. No training documents became public. Shared dates use injected time, including leap-day and signed-calendar tests.
+- Patrol keyboard and toolbar decisions use the same revision. Filter tests exercise all four flag combinations plus reserved delimiters through Axum. Numeric names, IPv6, temporary users and additions now produce the correct quick signals. Browser reads, inputs, selection and status displays share the relevant adapters. A checked heading parser handles all-equals rows. Summary builders count generated records independently of quoted newlines in CSV.
+- The 34 policy findings and four executor findings are clear. jscpd measured 66 pairs and 1.29% duplicated production lines in 0.65 s including the policy scan. Independent UI prop declarations, report shapes and fixture data remain separate. The benchmark excludes tests. The CLI integration fixture exercises real sockets.
+- Passed 1,347 host and 134 Wasm tests with one live test ignored. Current Chromium passed session races, retry and workspace smoke tests. Release size was 1,765,024 raw and 711,049 gzip bytes. Diff review checked route-specific error codes, authorization timing, cancellation, selection and explicit revision precedence.

@@ -259,8 +259,7 @@ pub(crate) async fn post_verify_page(
     // sidecar (never grounded); it is fetched deduped + paced (CITOID_PACE) so a
     // citation-heavy page does not burst the shared Citoid service. The fetch is
     // time-boxed (METADATA_BUDGET) so the completed report is never held behind the
-    // ~1 req/s pacing on a many-source page — whatever resolved by the deadline is
-    // attached, the rest is simply omitted.
+    // ~1 req/s pacing on a many-source page. A timeout omits the entire sidecar.
     let options = VerifyOptions::default();
     let verify = verify_page(
         &clients.http,
@@ -276,7 +275,10 @@ pub(crate) async fn post_verify_page(
     let metadata =
         tokio::time::timeout(METADATA_BUDGET, fetch_page_metadata(&citoid, metadata_urls));
     let (mut report, metadata_result) = tokio::join!(verify, metadata);
-    let metadata_by_url = metadata_result.unwrap_or_default();
+    let metadata_by_url = metadata_result.unwrap_or_else(|_| {
+        tracing::warn!("Citoid metadata budget exhausted, returning verification without metadata");
+        std::collections::HashMap::new()
+    });
 
     for finding in &mut report.findings {
         if let Some(meta) = metadata_by_url.get(&finding.provenance.url.to_string()) {

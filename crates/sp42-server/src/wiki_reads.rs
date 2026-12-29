@@ -41,12 +41,24 @@ impl CitoidLookup for Citoid<'_> {
             None => canonical.url.to_string(),
             Some(base) => format!("{}{}", base.trim_end_matches('/'), canonical.url.path()),
         };
-        let response = self.client.get(&url).send().await.ok()?;
-        if !response.status().is_success() {
+        let Ok(response) = self.client.get(&url).send().await else {
+            warn!("Citoid request failed, omitting metadata");
+            return None;
+        };
+        let status = response.status();
+        if !status.is_success() {
+            warn!(status = status.as_u16(), "Citoid declined metadata request");
             return None;
         }
-        let body = response.bytes().await.ok()?;
-        sp42_core::parse_citoid_response(&body)
+        let Ok(body) = response.bytes().await else {
+            warn!("Citoid response read failed, omitting metadata");
+            return None;
+        };
+        let metadata = sp42_core::parse_citoid_response(&body);
+        if metadata.is_none() {
+            warn!("Citoid returned no usable metadata");
+        }
+        metadata
     }
 }
 
@@ -75,8 +87,8 @@ pub(crate) async fn fetch_latest_revid(
             body: Vec::new(),
         })
         .await
-        .map_err(|error| ActionError::Execution {
-            message: format!("latest-revision lookup failed: {error}"),
+        .map_err(|_| ActionError::Execution {
+            message: "latest-revision lookup transport failed".into(),
             code: None,
             http_status: None,
             retryable: true,
@@ -143,14 +155,10 @@ impl WikiQuery for reqwest::Client {
             match response {
                 Ok(response) => {
                     let status = response.status();
-                    let body = response
-                        .bytes()
-                        .await
-                        .map_err(|error| format!("{label} body failed: {error}"))?
-                        .to_vec();
-
                     if status.is_success() {
-                        return Ok(body);
+                        return response.bytes().await.map(|body| body.to_vec()).map_err(|_| {
+                            format!("{label} body failed after HTTP {} on attempt {attempt}/{WIKIMEDIA_API_RETRY_ATTEMPTS}", status.as_u16())
+                        });
                     }
 
                     let retryable = matches!(
@@ -161,10 +169,8 @@ impl WikiQuery for reqwest::Client {
                             | StatusCode::GATEWAY_TIMEOUT
                     );
                     let message = format!(
-                        "{label} failed with HTTP {} on attempt {attempt}/{}: {}",
-                        status.as_u16(),
-                        WIKIMEDIA_API_RETRY_ATTEMPTS,
-                        truncate_response_body(&body)
+                        "{label} failed with HTTP {} on attempt {attempt}/{WIKIMEDIA_API_RETRY_ATTEMPTS}",
+                        status.as_u16()
                     );
                     if retryable && attempt < WIKIMEDIA_API_RETRY_ATTEMPTS {
                         warn!(
@@ -181,11 +187,21 @@ impl WikiQuery for reqwest::Client {
                     return Err(message);
                 }
                 Err(error) => {
+                    let reason = if error.is_timeout() {
+                        "timeout"
+                    } else if error.is_connect() {
+                        "connection"
+                    } else {
+                        "request"
+                    };
                     let message = format!(
-                        "{label} transport failed on attempt {attempt}/{WIKIMEDIA_API_RETRY_ATTEMPTS}: {error}"
+                        "{label} transport failed on attempt {attempt}/{WIKIMEDIA_API_RETRY_ATTEMPTS}: {reason}"
                     );
                     if attempt < WIKIMEDIA_API_RETRY_ATTEMPTS {
-                        warn!(label, attempt, error = %error, "retrying wikimedia api transport failure");
+                        warn!(
+                            label,
+                            attempt, reason, "retrying wikimedia api transport failure"
+                        );
                         tokio::time::sleep(Duration::from_millis(WIKIMEDIA_API_RETRY_DELAY_MS))
                             .await;
                         last_error = Some(message);
@@ -210,6 +226,38 @@ mod tests {
     use axum::routing::get;
 
     use super::{Citoid, CitoidLookup, WikiQuery};
+
+    #[tokio::test]
+    async fn query_failures_hide_response_bodies_and_request_urls() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("loopback");
+        let base = format!("http://{}", listener.local_addr().expect("address"));
+        let routes =
+            Router::new().fallback(|| async { (StatusCode::FORBIDDEN, "private-response") });
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await });
+        let client = crate::runtime_adapters::build_http_client().expect("pool");
+        let mut config = sp42_wiki::WikiRegistry::embedded_default()
+            .expect("registry")
+            .default_config();
+        config.api_url = format!("{base}/private-url").parse().expect("local URL");
+        let error = client
+            .query_bytes("fixture", &config, &[], "lookup")
+            .await
+            .expect_err("rejected");
+        assert_eq!(error, "lookup failed with HTTP 403 on attempt 1/3");
+        server.abort();
+        assert!(server.await.expect_err("cancelled").is_cancelled());
+
+        // Unsupported scheme produces a deterministic transport error without a network call.
+        config.api_url = "file:///private-url".parse().expect("file URL");
+        let error = client
+            .query_bytes("fixture", &config, &[], "lookup")
+            .await
+            .expect_err("transport");
+        assert!(error.starts_with("lookup transport failed on attempt 3/3"));
+        assert!(!error.contains("private-url"));
+    }
 
     #[tokio::test]
     async fn anonymous_lookup_and_authenticated_retries_share_only_the_pool() {

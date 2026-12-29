@@ -23,7 +23,7 @@ pub fn ArticleSurface() -> impl IntoView {
     let inventory = RwSignal::new(LoadState::<InventoryPreview>::Idle);
 
     let reads = ReadSlot::new();
-    let load_action = Action::new_local(move |_: &()| {
+    let load_action = Action::new_local(move |(): &()| {
         let ticket = reads.begin();
         let wiki = wiki_id.get_untracked();
         let article_title = title.get_untracked();

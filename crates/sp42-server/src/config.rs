@@ -4,7 +4,8 @@ use std::env;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
-use crate::deployment::parse_http_url;
+use url::Url;
+
 use crate::wikimedia_capabilities::CapabilityProbeTargets;
 
 pub(crate) struct Startup {
@@ -44,7 +45,25 @@ fn setting(name: &str) -> Result<Option<String>, String> {
     }
 }
 
-pub(crate) fn endpoint(name: &str) -> Result<Option<url::Url>, String> {
+pub(crate) fn parse_http_url(label: &str, value: &str) -> Result<Url, String> {
+    let url =
+        Url::parse(value).map_err(|error| format!("{label} contains invalid URL: {error}"))?;
+    if matches!(url.scheme(), "http" | "https")
+        && url.has_host()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+    {
+        Ok(url)
+    } else {
+        Err(format!(
+            "{label} must use HTTP(S) without credentials, query or fragment"
+        ))
+    }
+}
+
+pub(crate) fn endpoint(name: &str) -> Result<Option<Url>, String> {
     setting(name)?
         .filter(|value| !value.is_empty())
         .map(|value| parse_http_url(name, &value))

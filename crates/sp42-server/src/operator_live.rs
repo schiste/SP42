@@ -59,6 +59,11 @@ async fn load_live_operator_assembly(
 
     let phase_started = Instant::now();
     let client = BearerHttpClient::new(state.http_client.clone(), access.token.clone());
+    let client = if let Some(owner) = &access.owner {
+        client.on_denial(crate::session_runtime::revoke_grant(owner, wiki_id))
+    } else {
+        client
+    };
     let public_context = storage_routes::load_live_operator_public_context(
         state,
         headers,

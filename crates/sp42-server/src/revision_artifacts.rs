@@ -22,7 +22,7 @@ use crate::state::{
     AppState, CachedEntity, CachedRevisionArtifacts, EntityValue, RevisionAccess,
     RevisionArtifacts, RevisionBucket, RevisionKey,
 };
-use crate::wiki_reads::WikiQuery;
+use crate::wiki_reads::{ScopedQuery, WikiQuery};
 
 /// Count serialized bytes without allocating a second copy of the document.
 /// Serialization failure makes an entry ineligible for retention only.
@@ -103,6 +103,22 @@ async fn shared_json<T: serde::Serialize + Send + Sync + 'static>(
     cpu::run(move || Json(value.as_deref()).into_response())
         .await
         .map_err(cpu::internal_error)
+}
+
+fn scoped_query<'a>(
+    state: &'a AppState,
+    access: &RevisionAccess,
+    config: &WikiConfig,
+) -> ScopedQuery<'a> {
+    let revoke = access
+        .owner
+        .as_ref()
+        .map(|owner| crate::session_runtime::revoke_grant(owner, &config.wiki_id));
+    ScopedQuery::new(&state.http_client, move || {
+        if let Some(callback) = &revoke {
+            callback();
+        }
+    })
 }
 
 async fn request_access(
@@ -258,8 +274,13 @@ pub(crate) async fn fetch_revision_content_diff_by_ids(
                     (diff, ids)
                 })
                 .await?;
-                let labels =
-                    resolve_entity_labels(&state.http_client, &access.token, config, &ids).await;
+                let labels = resolve_entity_labels(
+                    &scoped_query(state, access, config),
+                    &access.token,
+                    config,
+                    &ids,
+                )
+                .await;
                 let resolved = labels.is_some();
                 let (report, bytes) = cpu::run(move || {
                     let report = render_entity_diff_report(&diff, &labels.unwrap_or_default());
@@ -323,16 +344,17 @@ async fn load_hunk(
         return Ok(None);
     };
 
+    let query = scoped_query(state, access, config);
     let (before, after) = tokio::join!(
         render_revision_section_side(
-            &state.http_client,
+            &query,
             &access.token,
             config,
             old_rev_id,
             hunk.section.before.as_deref()
         ),
         render_revision_section_side(
-            &state.http_client,
+            &query,
             &access.token,
             config,
             rev_id,
@@ -384,7 +406,7 @@ async fn revision_artifacts_for_pair(
     let cache_key = access.key(&config.wiki_id, rev_id, old_rev_id, None);
     cached(state, access, &state.revisions.pairs, cache_key, || async {
         let Some((before, after)) = fetch_revision_content_pair(
-            &state.http_client,
+            &scoped_query(state, access, config),
             &access.token,
             config,
             rev_id,

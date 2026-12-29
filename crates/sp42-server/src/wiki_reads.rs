@@ -7,6 +7,8 @@ use sp42_types::{HttpClient, HttpMethod, HttpRequest};
 use std::time::Duration;
 use tracing::warn;
 
+use crate::runtime_adapters::{denied_status, observe_wiki_body};
+
 /// This public metadata service never receives an operator credential.
 pub(crate) struct Citoid<'a> {
     client: &'a reqwest::Client,
@@ -120,7 +122,40 @@ pub(crate) trait WikiQuery {
     ) -> Result<Vec<u8>, String>;
 }
 
+/// Bind denial handling to the same login and wiki as the requested artifacts.
+pub(crate) struct ScopedQuery<'a> {
+    client: &'a reqwest::Client,
+    on_denial: Box<dyn Fn() + Send + Sync>,
+}
+
+impl<'a> ScopedQuery<'a> {
+    pub(crate) fn new(
+        client: &'a reqwest::Client,
+        on_denial: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            client,
+            on_denial: Box::new(on_denial),
+        }
+    }
+}
+
+#[cfg(test)]
 impl WikiQuery for reqwest::Client {
+    async fn query_bytes(
+        &self,
+        access_token: &str,
+        config: &WikiConfig,
+        query: &[(&str, &str)],
+        label: &str,
+    ) -> Result<Vec<u8>, String> {
+        ScopedQuery::new(self, || {})
+            .query_bytes(access_token, config, query, label)
+            .await
+    }
+}
+
+impl WikiQuery for ScopedQuery<'_> {
     async fn query_bytes(
         &self,
         access_token: &str,
@@ -133,6 +168,7 @@ impl WikiQuery for reqwest::Client {
         // serial-io: Retry only failed reads after backoff and stop at first success.
         for attempt in 1..=WIKIMEDIA_API_RETRY_ATTEMPTS {
             let response = self
+                .client
                 .get(config.api_url.clone())
                 .bearer_auth(access_token)
                 .query(query)
@@ -143,9 +179,21 @@ impl WikiQuery for reqwest::Client {
                 Ok(response) => {
                     let status = response.status();
                     if status.is_success() {
-                        return read_bounded(response, DOCUMENT_BODY_BYTES).await.map_err(|_| {
-                            format!("{label} body failed after HTTP {} on attempt {attempt}/{WIKIMEDIA_API_RETRY_ATTEMPTS}", status.as_u16())
-                        });
+                        let unreadable = || {
+                            format!(
+                                "{label} body failed after HTTP {} on attempt {attempt}/{WIKIMEDIA_API_RETRY_ATTEMPTS}",
+                                status.as_u16()
+                            )
+                        };
+                        let body = read_bounded(response, DOCUMENT_BODY_BYTES)
+                            .await
+                            .map_err(|_| unreadable())?;
+                        return observe_wiki_body(body, self.on_denial.as_ref())
+                            .await
+                            .map_err(|_| unreadable());
+                    }
+                    if denied_status(status) {
+                        (self.on_denial)();
                     }
 
                     let retryable = matches!(
@@ -212,7 +260,51 @@ mod tests {
     use axum::http::{HeaderMap, StatusCode};
     use axum::routing::get;
 
-    use super::{Citoid, CitoidLookup, WikiQuery};
+    use super::{Citoid, CitoidLookup, ScopedQuery, WikiQuery};
+
+    #[tokio::test]
+    async fn scoped_reads_observe_http_and_api_denials_without_rewriting_receipts() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let denied = r#"{"error":{"code":"readapidenied"}}"#;
+        let transient = r#"{"error":{"code":"maxlag"}}"#;
+        let app = Router::new()
+            .route("/expired", get(|| async { StatusCode::UNAUTHORIZED }))
+            .route("/refused", get(|| async { StatusCode::FORBIDDEN }))
+            .route("/denied", get(move || async move { denied }))
+            .route("/retry", get(move || async move { transient }));
+        let _server = crate::tests::MockServer::start(listener, app);
+        let client = crate::runtime_adapters::build_http_client().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let query = ScopedQuery::new(&client, move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        let mut config = sp42_wiki::WikiRegistry::embedded_default()
+            .unwrap()
+            .default_config();
+        for (path, status) in [("expired", 401), ("refused", 403)] {
+            config.api_url = format!("{base}/{path}").parse().unwrap();
+            let error = query
+                .query_bytes("fixture", &config, &[], "lookup")
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error,
+                format!("lookup failed with HTTP {status} on attempt 1/3")
+            );
+            assert_eq!(calls.swap(0, Ordering::SeqCst), 1);
+        }
+        for (path, body, expected) in [("denied", denied, 1), ("retry", transient, 0)] {
+            config.api_url = format!("{base}/{path}").parse().unwrap();
+            let bytes = query
+                .query_bytes("fixture", &config, &[], "lookup")
+                .await
+                .unwrap();
+            assert_eq!(bytes, body.as_bytes());
+            assert_eq!(calls.swap(0, Ordering::SeqCst), expected);
+        }
+    }
 
     #[tokio::test]
     async fn query_failures_hide_response_bodies_and_request_urls() {
@@ -285,7 +377,7 @@ mod tests {
             .expect("registry")
             .default_config();
         config.api_url = format!("{base}/api").parse().expect("local URL");
-        let body = client
+        let body = ScopedQuery::new(&client, || panic!("503 should only retry"))
             .query_bytes("fixture", &config, &[("action", "query")], "test")
             .await;
         let object = Citoid::mock(&client, &base)

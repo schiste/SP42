@@ -31,7 +31,7 @@ use super::{
     concurrency::{MutationSlot, ReadSlot, ReadTicket},
 };
 use crate::components::style::wiki_base_url;
-use crate::components::{on_text_input, ui_children};
+use crate::components::{on_text_input, paged_rows, ui_children};
 use crate::platform::auth::{
     bootstrap_local_session, execute_dev_auth_action, fetch_dev_auth_session_status,
 };
@@ -242,29 +242,7 @@ fn page_report_view(loaded: &LoadedReport, state: RwSignal<LoadState<LoadedRepor
         .iter()
         .filter(|finding| finding_is_problem(finding))
         .count();
-    let grouped: Vec<_> = loaded
-        .groups()
-        .map(|(group, items)| {
-            let cards = items
-                .into_iter()
-                .map(|finding| {
-                    let article_url = article_anchor_url(&wiki, &title, rev, &finding.ref_id);
-                    let card = finding_card(finding, article_url);
-                    let actions = finding_has_action_row(finding).then(|| {
-                        finding_action_row(
-                            finding,
-                            &wiki,
-                            &title,
-                            loaded.action_revision(finding),
-                            reverify_apply,
-                        )
-                    });
-                    view! { {card} {actions} }.into_any()
-                })
-                .collect::<Vec<_>>();
-            (group, cards)
-        })
-        .collect();
+    let grouped: Vec<_> = loaded.groups().collect();
 
     let document = page_verification_report_to_document(report);
     let report_text = render_report_document_text(&document);
@@ -305,6 +283,8 @@ fn page_report_view(loaded: &LoadedReport, state: RwSignal<LoadState<LoadedRepor
                         <FindingGroupSection
                             group=group
                             findings=items
+                            state=state
+                            reverify_apply=reverify_apply
                         />
                     })
                     .collect_view()}
@@ -327,7 +307,12 @@ fn page_report_view(loaded: &LoadedReport, state: RwSignal<LoadState<LoadedRepor
 /// count, color-coded by a left border. Problem groups open by default; the
 /// confirmed-`Supported` group starts collapsed.
 #[component]
-fn FindingGroupSection(group: FindingGroup, findings: Vec<AnyView>) -> impl IntoView {
+fn FindingGroupSection(
+    group: FindingGroup,
+    findings: Vec<usize>,
+    state: RwSignal<LoadState<LoadedReport>>,
+    reverify_apply: Callback<ReverifyTarget>,
+) -> impl IntoView {
     let count = findings.len();
     let open = !group.collapsed_by_default();
     let tone = group_tone(group);
@@ -350,15 +335,29 @@ fn FindingGroupSection(group: FindingGroup, findings: Vec<AnyView>) -> impl Into
             }),
             ui_children(move || {
                 view! {
-                    {ResultList(ResultListProps::new(ui_children(move || view! {
-                        {findings}
-                    }.into_any())))}
+                    {ResultList(ResultListProps::new(ui_children(move || paged_rows(findings, move |index| {
+                        // The enclosing report owns invalidation and replaces these indices
+                        // on every load or re-verification. Expanding pages is a local read.
+                        state.with_untracked(|current| {
+                            let LoadState::Ready(loaded) = current else { return ().into_any(); };
+                            let report = &loaded.report;
+                            let finding = &report.findings[index];
+                            let article_url = article_anchor_url(&report.wiki_id, &report.title, report.rev_id, &finding.ref_id);
+                            let card = finding_card(finding, article_url);
+                            let actions = finding_has_action_row(finding).then(|| {
+                                finding_action_row(finding, &report.wiki_id, &report.title,
+                                    loaded.action_revision(finding), reverify_apply)
+                            });
+                            view! { {card} {actions} }.into_any()
+                        })
+                    }))))}
                 }
                 .into_any()
             }),
         )
         .with_tone(tone)
-        .with_state(open),
+        .with_state(open)
+        .defer_body(),
     )
 }
 
@@ -1219,7 +1218,7 @@ mod action_row_tests {
     }
 
     #[wasm_bindgen_test]
-    fn grouping_borrows_original_evidence_and_preserves_document_order_within_groups() {
+    fn grouping_indexes_original_evidence_and_preserves_document_order_within_groups() {
         let mut last = finding(CitationVerdict::Judged(SupportLevel::Partial));
         last.use_site_ordinal = 9;
         last.source_excerpt = Some("evidence".repeat(80));
@@ -1241,9 +1240,8 @@ mod action_row_tests {
         assert_eq!(groups[0].0, super::FindingGroup::NotSupported);
         assert_eq!(groups[1].0, super::FindingGroup::Partial);
         assert_eq!(original[0].use_site_ordinal, 9);
-        assert!(std::ptr::eq(groups[0].1[0], &original[2]));
-        assert!(std::ptr::eq(groups[1].1[0], &original[1]));
-        assert!(std::ptr::eq(groups[1].1[1], &original[0]));
+        assert_eq!(groups[0].1, [2]);
+        assert_eq!(groups[1].1, [1, 0]);
     }
 
     #[wasm_bindgen_test]

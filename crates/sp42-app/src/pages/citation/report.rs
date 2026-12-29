@@ -22,16 +22,16 @@ impl LoadedReport {
         }
     }
 
-    /// Bucket references to the original findings. The page report is the only
-    /// owner of the full evidence and stays in wire order for re-verification.
-    pub(super) fn groups(&self) -> impl Iterator<Item = (FindingGroup, Vec<&CitationFinding>)> {
+    /// Bucket stable indices into this report. Keep evidence in wire order and
+    /// borrow it only when the corresponding row scrolls into a rendered page.
+    pub(super) fn groups(&self) -> impl Iterator<Item = (FindingGroup, Vec<usize>)> {
         let mut groups = FindingGroup::ALL.map(|group| (group, Vec::new()));
-        for finding in &self.report.findings {
+        for (index, finding) in self.report.findings.iter().enumerate() {
             let group = FindingGroup::of(finding);
-            groups[usize::from(group.order())].1.push(finding);
+            groups[usize::from(group.order())].1.push(index);
         }
         groups.into_iter().filter_map(|(group, mut items)| {
-            items.sort_by_key(|finding| finding.use_site_ordinal);
+            items.sort_by_key(|index| self.report.findings[*index].use_site_ordinal);
             (!items.is_empty()).then_some((group, items))
         })
     }

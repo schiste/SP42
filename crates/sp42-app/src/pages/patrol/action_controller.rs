@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use crate::pages::concurrency::MutationSlot;
 use crate::pages::{accepted_notice, refusal_detail};
 use leptos::prelude::*;
-use sp42_core::{EditorIdentity, QueuedEdit, SessionActionExecutionRequest, SessionActionKind};
+use sp42_core::{QueuedEdit, SessionActionExecutionRequest, SessionActionKind};
 use sp42_patrol::LiveOperatorView;
 
 use super::load_controller::LoadMode;
@@ -150,7 +150,7 @@ fn build_action_request(
         kind,
         rev_id: edit.event.rev_id,
         title: Some(edit.event.title.clone()),
-        target_user: target_user(&edit.event.performer),
+        target_user: Some(edit.event.performer.stable_label().to_owned()),
         undo_after_rev_id: edit.event.old_rev_id,
         summary: Some(action_summary(review_note)),
         selected_text: None,
@@ -162,14 +162,6 @@ fn build_action_request(
         node_locator: None,
         concern_kind: None,
         reason: None,
-    }
-}
-
-fn target_user(performer: &EditorIdentity) -> Option<String> {
-    match performer {
-        EditorIdentity::Anonymous { label } => Some(label.clone()),
-        EditorIdentity::Registered { username } => Some(username.clone()),
-        EditorIdentity::Temporary { label } => Some(label.clone()),
     }
 }
 

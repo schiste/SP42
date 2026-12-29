@@ -88,7 +88,7 @@ async fn load_live_operator_assembly(
     let phase_started = Instant::now();
     let selected_review = load_selected_review_state(
         state,
-        headers,
+        bootstrap.session_count,
         wiki_id,
         &bootstrap.config,
         &access_token,

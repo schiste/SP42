@@ -106,31 +106,20 @@ pub(crate) async fn get_rendered_hunk_preview(
     Ok(Json(preview))
 }
 
-pub(crate) async fn fetch_revision_diff(
+/// A missing revision is a single result for both text and media.
+pub(crate) async fn selected_artifacts(
     state: &AppState,
     access_token: &str,
     config: &WikiConfig,
-    item: &QueuedEdit,
-) -> Result<Option<sp42_core::StructuredDiff>, String> {
-    let Some(old_rev_id) = item.event.old_rev_id else {
+    selected: Option<&QueuedEdit>,
+) -> Result<Option<RevisionArtifacts>, String> {
+    let Some(event) = selected.map(|item| &item.event) else {
         return Ok(None);
     };
-
-    fetch_revision_diff_by_ids(state, access_token, config, item.event.rev_id, old_rev_id).await
-}
-
-pub(crate) async fn fetch_revision_media_diff(
-    state: &AppState,
-    access_token: &str,
-    config: &WikiConfig,
-    item: &QueuedEdit,
-) -> Result<Option<sp42_core::MediaDiffReport>, String> {
-    let Some(old_rev_id) = item.event.old_rev_id else {
+    let Some(old_rev_id) = event.old_rev_id else {
         return Ok(None);
     };
-
-    fetch_revision_media_diff_by_ids(state, access_token, config, item.event.rev_id, old_rev_id)
-        .await
+    revision_artifacts_for_pair(state, access_token, config, event.rev_id, old_rev_id).await
 }
 
 pub(crate) async fn fetch_revision_diff_by_ids(
@@ -203,22 +192,23 @@ pub(crate) async fn fetch_rendered_hunk_preview_by_ids(
         return Ok(None);
     };
 
-    let before = render_revision_section_side(
-        &state.http_client,
-        access_token,
-        config,
-        old_rev_id,
-        hunk.section.before.as_deref(),
-    )
-    .await?;
-    let after = render_revision_section_side(
-        &state.http_client,
-        access_token,
-        config,
-        rev_id,
-        hunk.section.after.as_deref(),
-    )
-    .await?;
+    let (before, after) = tokio::join!(
+        render_revision_section_side(
+            &state.http_client,
+            access_token,
+            config,
+            old_rev_id,
+            hunk.section.before.as_deref()
+        ),
+        render_revision_section_side(
+            &state.http_client,
+            access_token,
+            config,
+            rev_id,
+            hunk.section.after.as_deref()
+        ),
+    );
+    let (before, after) = (before?, after?);
 
     let mut warnings = Vec::new();
     if before.missing {

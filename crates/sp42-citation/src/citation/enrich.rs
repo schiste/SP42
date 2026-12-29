@@ -57,7 +57,13 @@ pub fn isbn13_from_isbn10(isbn10: &str) -> Option<String> {
     let mut digits = String::with_capacity(13);
     digits.push_str("978");
     digits.push_str(&valid[..9]);
-    let check = ean13_check_digit(digits.as_bytes())?;
+    // The prefix and nine validated data digits have EAN-13 sum at most 216.
+    let sum: u8 = digits
+        .bytes()
+        .zip([1, 3].into_iter().cycle())
+        .map(|(byte, weight)| (byte - b'0') * weight)
+        .sum();
+    let check = (10 - sum % 10) % 10;
     digits.push(char::from(b'0' + check));
     Some(digits)
 }
@@ -74,40 +80,18 @@ pub fn isbn10_from_isbn13(isbn13: &str) -> Option<String> {
         return None;
     }
     let mut digits: String = valid[3..12].to_string();
-    let check = isbn10_check_digit(digits.as_bytes())?;
-    digits.push(check);
-    Some(digits)
-}
-
-/// EAN-13 check digit over the first 12 digits.
-fn ean13_check_digit(first_twelve: &[u8]) -> Option<u8> {
-    if first_twelve.len() != 12 || !first_twelve.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    let sum: u32 = first_twelve
-        .iter()
-        .enumerate()
-        .map(|(i, b)| u32::from(b - b'0') * if i % 2 == 0 { 1 } else { 3 })
-        .sum();
-    Some(u8::try_from((10 - (sum % 10)) % 10).expect("mod 10 fits u8"))
-}
-
-/// ISBN-10 check digit (mod 11, `X` for 10) over the first nine digits.
-fn isbn10_check_digit(first_nine: &[u8]) -> Option<char> {
-    if first_nine.len() != 9 || !first_nine.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    let sum: u32 = first_nine
-        .iter()
-        .enumerate()
-        .map(|(i, b)| (10 - u32::try_from(i).unwrap_or(0)) * u32::from(b - b'0'))
+    let sum: u32 = digits
+        .bytes()
+        .zip((2..=10_u32).rev())
+        .map(|(byte, weight)| weight * u32::from(byte - b'0'))
         .sum();
     let check = (11 - (sum % 11)) % 11;
-    Some(if check == 10 {
+    digits.push(if check == 10 {
         'X'
     } else {
-        char::from(b'0' + u8::try_from(check).expect("mod 11 fits u8"))
-    })
+        char::from_digit(check, 10)?
+    });
+    Some(digits)
 }
 
 /// Compute the enrichment candidates for a resolved edition (PRD-0009
@@ -291,6 +275,20 @@ mod tests {
     use crate::citation::openlibrary::OpenLibraryEdition;
     use crate::wikitext_editor::BookIdentifier;
     use serde_json::json;
+
+    #[test]
+    fn isbn_conversion_requires_the_correct_input_length() {
+        assert_eq!(isbn10_from_isbn13("0306406152"), None);
+        assert_eq!(isbn13_from_isbn10("9780306406157"), None);
+        assert_eq!(
+            isbn13_from_isbn10("0 306 40615 2").as_deref(),
+            Some("9780306406157")
+        );
+        assert_eq!(
+            isbn10_from_isbn13("9780306406157").as_deref(),
+            Some("0306406152")
+        );
+    }
 
     #[test]
     fn isbn_conversion_round_trips_with_correct_check_digits() {

@@ -246,7 +246,7 @@ fn apply_warning_history_signal(
         return;
     }
 
-    let scaled_weight = scale_weight(weights.warning_history, severity, 4);
+    let scaled_weight = scale_weight::<4>(weights.warning_history, severity);
     let note = Some(format!(
         "warning level {:?}, {} warning templates",
         profile.warning_level, profile.warning_count
@@ -278,8 +278,8 @@ fn apply_liftwing_signal(
 
     let percentage = format!("{:.0}", f64::from(bounded_risk) * 100.0)
         .parse::<i32>()
-        .unwrap_or(0);
-    let scaled_weight = scale_weight(weights.liftwing_risk, percentage, 100);
+        .expect("normalized probability formats as an integer percentage in 0..=100");
+    let scaled_weight = scale_weight::<100>(weights.liftwing_risk, percentage);
     push_signal(
         ScoringSignal::LiftWingRisk,
         scaled_weight,
@@ -381,8 +381,8 @@ fn apply_duplicate_pattern_signal(
         return;
     }
 
-    let numerator = i32::try_from(cluster_size.saturating_sub(1)).unwrap_or(i32::MAX);
-    let scaled_weight = scale_weight(weights.duplicate_pattern, numerator.min(4), 4);
+    let numerator = i32::try_from((cluster_size - 1).min(4)).expect("at most four quarters");
+    let scaled_weight = scale_weight::<4>(weights.duplicate_pattern, numerator);
     push_signal(
         ScoringSignal::DuplicatePattern,
         scaled_weight,
@@ -392,21 +392,17 @@ fn apply_duplicate_pattern_signal(
     );
 }
 
-fn scale_weight(weight: i32, numerator: i32, denominator: i32) -> i32 {
-    if denominator <= 0 {
-        return 0;
-    }
-
-    let numerator = i64::from(weight).saturating_mul(i64::from(numerator));
-    let adjustment = i64::from(denominator / 2);
-    let rounded = if numerator.is_negative() {
-        numerator.saturating_sub(adjustment)
+fn scale_weight<const DENOMINATOR: i32>(weight: i32, numerator: i32) -> i32 {
+    const { assert!(DENOMINATOR > 0) };
+    // Two i32 factors plus half an i32 divisor always fit in i64.
+    let product = i64::from(weight) * i64::from(numerator);
+    let adjustment = i64::from(DENOMINATOR / 2);
+    let rounded = if product.is_negative() {
+        product - adjustment
     } else {
-        numerator.saturating_add(adjustment)
+        product + adjustment
     };
-    let scaled = rounded
-        .saturating_div(i64::from(denominator))
-        .clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+    let scaled = rounded / i64::from(DENOMINATOR);
     i32::try_from(scaled).unwrap_or(if scaled.is_negative() {
         i32::MIN
     } else {
@@ -626,6 +622,16 @@ mod tests {
         WarningLevel,
     };
     use proptest::prelude::*;
+
+    #[test]
+    fn weight_scaling_rounds_halves_away_from_zero_and_saturates() {
+        assert_eq!(super::scale_weight::<4>(2, 1), 1);
+        assert_eq!(super::scale_weight::<4>(-2, 1), -1);
+        assert_eq!(super::scale_weight::<100>(i32::MIN, 100), i32::MIN);
+        assert_eq!(super::scale_weight::<100>(i32::MAX, 100), i32::MAX);
+        assert_eq!(super::scale_weight::<4>(i32::MIN, 5), i32::MIN);
+        assert_eq!(super::scale_weight::<4>(i32::MAX, 5), i32::MAX);
+    }
 
     #[test]
     fn entity_content_scores_uniform_base_with_no_signals() {

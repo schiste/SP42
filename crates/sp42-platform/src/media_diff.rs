@@ -450,24 +450,15 @@ fn normalize_template_media_value(raw_value: &str) -> Option<String> {
     let stripped_comments = strip_html_comments(raw_value);
     let first_line = stripped_comments
         .lines()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or("")
-        .trim();
-    if first_line.is_empty()
-        || first_line.contains("://")
-        || first_line.contains("[[")
-        || first_line.contains("{{")
-    {
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    if first_line.contains("://") || first_line.contains("[[") || first_line.contains("{{") {
         return None;
     }
 
     let candidate = first_line
-        .split('|')
-        .next()
-        .unwrap_or("")
-        .split('<')
-        .next()
-        .unwrap_or("")
+        .split(['|', '<'])
+        .next()?
         .trim()
         .trim_start_matches(':')
         .trim();
@@ -574,6 +565,21 @@ fn display_title_from_file_name(file_name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{MediaDiffKind, build_media_diff, extract_media_references};
+
+    #[test]
+    fn template_media_uses_first_nonempty_line_after_comments() {
+        assert_eq!(
+            super::normalize_template_media_value("  \n <!--example.jpg--> "),
+            None
+        );
+        for suffix in ["|caption<ref>", "<ref>|caption"] {
+            let value = format!("<!--old--> \n :First_name.jpg {suffix}\nsecond.jpg");
+            assert_eq!(
+                super::normalize_template_media_value(&value).as_deref(),
+                Some("File:First name.jpg")
+            );
+        }
+    }
 
     #[test]
     fn splits_only_ascii_delimiters_outside_nested_markup() {

@@ -1,12 +1,12 @@
 use leptos::prelude::*;
 use sp42_ui::{
-    Button, ButtonProps, ButtonSurface, ButtonType, Density, Field, FieldProps, Gap, GateCard,
-    GateCardProps, GateShell, GateShellProps, Heading, HeadingLevel, HeadingProps, Link, LinkProps,
-    Stack, StackProps, Text, TextElement, TextInput, TextInputProps, TextInputType, TextProps,
-    Tone, Width, WorkspaceBody, WorkspaceBodyProps, WorkspaceBrand, WorkspaceBrandProps,
-    WorkspaceInlineForm, WorkspaceInlineFormProps, WorkspaceNav, WorkspaceNavProps,
-    WorkspaceSession, WorkspaceSessionProps, WorkspaceShell, WorkspaceShellProps, WorkspaceTab,
-    WorkspaceTabProps, WorkspaceTabs, WorkspaceTabsProps,
+    Button, ButtonProps, ButtonSurface, ButtonType, Density, ErrorState, ErrorStateProps, Field,
+    FieldProps, Gap, GateCard, GateCardProps, GateShell, GateShellProps, Heading, HeadingLevel,
+    HeadingProps, Link, LinkProps, Stack, StackProps, Text, TextElement, TextInput, TextInputProps,
+    TextInputType, TextProps, Tone, Width, WorkspaceBody, WorkspaceBodyProps, WorkspaceBrand,
+    WorkspaceBrandProps, WorkspaceInlineForm, WorkspaceInlineFormProps, WorkspaceNav,
+    WorkspaceNavProps, WorkspaceSession, WorkspaceSessionProps, WorkspaceShell,
+    WorkspaceShellProps, WorkspaceTab, WorkspaceTabProps, WorkspaceTabs, WorkspaceTabsProps,
 };
 
 use crate::components::ui_children;
@@ -28,6 +28,7 @@ enum WorkspaceView {
 #[derive(Clone)]
 enum AuthState {
     Loading,
+    Unavailable,
     Ready(AuthSession),
 }
 
@@ -58,7 +59,7 @@ pub fn App() -> impl IntoView {
             // `authenticated:false` for an expired session, handled above.
             Err(_) => {
                 if matches!(auth.get_untracked(), AuthState::Loading) {
-                    set_auth.set(AuthState::Ready(AuthSession::default()));
+                    set_auth.set(AuthState::Unavailable);
                 }
             }
         }
@@ -102,6 +103,23 @@ pub fn App() -> impl IntoView {
                         .with_element(TextElement::Paragraph)
                     )}
                 }
+                .into_any()
+            })))
+            .into_any(),
+            AuthState::Unavailable => GateShell(GateShellProps::new(ui_children(move || {
+                ErrorState(
+                    ErrorStateProps::new(
+                        "Session unavailable",
+                        "SP42 could not check your Wikimedia session.",
+                    )
+                    .with_actions(ui_children(move || {
+                        Button(ButtonProps::new("Try again").on_click(move |_| {
+                            set_auth.set(AuthState::Loading);
+                            refresh.run(());
+                        }))
+                        .into_any()
+                    })),
+                )
                 .into_any()
             })))
             .into_any(),
@@ -521,19 +539,15 @@ async fn fetch_known_wikis() -> Vec<String> {
     let Ok(bytes) = crate::platform::http::get_bytes(&url, "fetch wiki list").await else {
         return Vec::new();
     };
-    serde_json::from_slice::<serde_json::Value>(&bytes)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("wiki_ids")
-                .and_then(|ids| ids.as_array())
-                .map(|ids| {
-                    ids.iter()
-                        .filter_map(|id| id.as_str().map(str::to_string))
-                        .collect()
-                })
-        })
-        .unwrap_or_default()
+    parse_known_wikis(&bytes).unwrap_or_default()
+}
+
+fn parse_known_wikis(bytes: &[u8]) -> Result<Vec<String>, serde_json::Error> {
+    #[derive(serde::Deserialize)]
+    struct WikiList {
+        wiki_ids: Vec<String>,
+    }
+    serde_json::from_slice::<WikiList>(bytes).map(|response| response.wiki_ids)
 }
 
 fn current_login_next() -> String {
@@ -592,6 +606,16 @@ fn set_workspace_hash(view: WorkspaceView) {
 mod tests {
     use super::clear_saved_credential;
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn wiki_picker_rejects_partially_invalid_lists() {
+        assert_eq!(
+            super::parse_known_wikis(br#"{"wiki_ids":["frwiki","enwiki"]}"#).unwrap(),
+            ["frwiki", "enwiki"]
+        );
+        assert!(super::parse_known_wikis(br#"{"wiki_ids":["frwiki",42]}"#).is_err());
+        assert!(super::parse_known_wikis(b"{}").is_err());
+    }
 
     #[wasm_bindgen_test]
     fn clear_only_the_credential_that_was_saved() {

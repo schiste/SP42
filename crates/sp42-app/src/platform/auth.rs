@@ -113,7 +113,6 @@ fn build_notes() -> Vec<String> {
 /// server's `OAuthSessionView`). `FlagState` fields serialize as plain bools.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
 pub struct AuthSession {
-    #[serde(default)]
     pub authenticated: bool,
     #[serde(default)]
     pub username: Option<String>,
@@ -121,9 +120,7 @@ pub struct AuthSession {
     pub scopes: Vec<String>,
     #[serde(default)]
     pub csrf_token: Option<String>,
-    #[serde(default)]
     pub oauth_client_ready: bool,
-    #[serde(default)]
     pub local_token_available: bool,
     #[serde(default = "default_login_path")]
     pub login_path: String,
@@ -181,12 +178,22 @@ pub async fn save_local_credentials(
         "save local Wikimedia credentials",
     )
     .await?;
-    let value: Value = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-    Ok(value
-        .get("file_name")
-        .and_then(Value::as_str)
-        .unwrap_or(".env.wikimedia.local")
-        .to_string())
+    parse_credential_save(&bytes)
+}
+
+fn parse_credential_save(bytes: &[u8]) -> Result<String, String> {
+    #[derive(Deserialize)]
+    struct CredentialSave {
+        saved: bool,
+        file_name: String,
+    }
+
+    let unconfirmed = "The server did not confirm that the credentials were saved.";
+    let result: CredentialSave = serde_json::from_slice(bytes).map_err(|_| unconfirmed)?;
+    if !result.saved || result.file_name.trim().is_empty() {
+        return Err(unconfirmed.to_string());
+    }
+    Ok(result.file_name)
 }
 
 /// Log out of the Wikimedia OAuth session (CSRF-guarded) and drop the token.
@@ -411,6 +418,43 @@ mod tests {
     };
     use sp42_core::{DevAuthSessionStatus, LocalOAuthConfigStatus};
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn session_requires_boolean_flags_but_accepts_guests() {
+        let guest = serde_json::json!({
+            "authenticated":false, "oauth_client_ready":true, "local_token_available":false
+        });
+        let session: super::AuthSession = serde_json::from_value(guest.clone()).unwrap();
+        assert!(!session.authenticated);
+        assert!(session.username.is_none());
+        for key in [
+            "authenticated",
+            "oauth_client_ready",
+            "local_token_available",
+        ] {
+            let mut invalid = guest.clone();
+            invalid.as_object_mut().unwrap().remove(key);
+            assert!(serde_json::from_value::<super::AuthSession>(invalid.clone()).is_err());
+            invalid[key] = "false".into();
+            assert!(serde_json::from_value::<super::AuthSession>(invalid).is_err());
+        }
+    }
+
+    #[wasm_bindgen_test]
+    fn credential_save_requires_an_explicit_confirmation_and_file_name() {
+        for invalid in [
+            "{}",
+            r#"{"saved":false,"file_name":"local"}"#,
+            r#"{"saved":true,"file_name":" "}"#,
+            r#"{"saved":true}"#,
+            r#"{"saved":"true","file_name":"local"}"#,
+        ] {
+            assert!(super::parse_credential_save(invalid.as_bytes()).is_err());
+        }
+        let response =
+            br#"{"saved":true,"file_name":"local","restart_required":true,"saved_keys":[]}"#;
+        assert_eq!(super::parse_credential_save(response).unwrap(), "local");
+    }
 
     #[wasm_bindgen_test]
     fn preview_contains_redirect_uri() {

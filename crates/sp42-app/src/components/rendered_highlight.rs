@@ -8,6 +8,12 @@ pub(crate) struct RenderedHighlightPhrase {
     whole_word_only: bool,
 }
 
+impl RenderedHighlightPhrase {
+    pub(super) fn weight(&self) -> usize {
+        size_of::<Self>() + self.text.capacity()
+    }
+}
+
 pub(crate) struct RenderedHighlightSource<'a> {
     pub(crate) kind: DiffSegmentKind,
     pub(crate) text: &'a str,

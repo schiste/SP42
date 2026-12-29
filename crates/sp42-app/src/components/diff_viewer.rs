@@ -16,7 +16,7 @@ use sp42_ui::{
     SectionHeaderProps, Size, Spacer, Stack, StackProps, StatusRegion, StatusRegionProps, Surface,
     Text, TextProps, Tone,
 };
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 #[cfg(target_arch = "wasm32")]
 use crate::components::rendered_highlight::find_rendered_highlight_matches;
@@ -24,7 +24,7 @@ use crate::components::rendered_highlight::{
     RenderedHighlightPhrase, RenderedHighlightSource, collect_rendered_highlight_phrases,
 };
 use crate::components::rendered_hunk_preview::{
-    Preview, RenderedHunkContext, RenderedHunkPreviewController,
+    Phrases, Preview, ReadyPreview, RenderedHunkContext, RenderedHunkPreviewController,
     create_rendered_hunk_preview_controller,
 };
 
@@ -101,7 +101,6 @@ fn compute_visibility(segments: &[DiffSegment], context_lines: usize) -> Vec<Seg
 }
 
 type SegmentData = DiffSegment;
-type Phrases = Arc<[RenderedHighlightPhrase]>;
 
 struct HunkData {
     kind: DiffHunkKind,
@@ -114,12 +113,11 @@ struct HunkData {
     move_group: Option<usize>,
     move_role: Option<DiffMoveRole>,
     segments: Vec<SegmentData>,
-    highlights: OnceLock<(Phrases, Phrases)>,
 }
 
 impl HunkData {
-    fn highlights(&self) -> &(Phrases, Phrases) {
-        self.highlights.get_or_init(|| {
+    fn highlights<'a>(&self, preview: &'a ReadyPreview) -> &'a (Phrases, Phrases) {
+        preview.highlights.get_or_init(|| {
             let phrases = |kind| {
                 collect_rendered_highlight_phrases(rendered_highlight_sources(self), kind).into()
             };
@@ -162,7 +160,6 @@ pub fn DiffViewer(
 ) -> impl IntoView {
     let (menu_pos, set_menu_pos) = signal(None::<(i32, i32, String)>);
     let (editing_line, set_editing_line) = signal(None::<usize>);
-    let rendered_hunks = create_rendered_hunk_preview_controller();
 
     let Some(diff) = diff else {
         return DiffState(DiffStateProps::new(
@@ -191,13 +188,12 @@ pub fn DiffViewer(
 
     let (show_full, set_show_full) = signal(false);
     let (display_mode, set_display_mode) = signal(DiffDisplayMode::SideBySide);
-    let rendered_context = old_rev_id.and_then(|old_rev_id| {
-        Some(RenderedHunkContext::new(
-            wiki_id.clone()?,
-            rev_id?,
-            old_rev_id,
-        ))
-    });
+    let rendered_hunks = wiki_id
+        .zip(rev_id)
+        .zip(old_rev_id)
+        .map(|((wiki, rev), old)| {
+            create_rendered_hunk_preview_controller(RenderedHunkContext::new(wiki, rev, old))
+        });
 
     let seg_data = Arc::new(diff.segments);
     let hunk_data = diff
@@ -215,7 +211,6 @@ pub fn DiffViewer(
                 move_group: hunk.move_group,
                 move_role: hunk.move_role,
                 segments: hunk.segments,
-                highlights: OnceLock::new(),
             })
         })
         .collect::<Vec<_>>();
@@ -242,11 +237,10 @@ pub fn DiffViewer(
                     let split = diff_mode == DiffMode::Lines && display_mode.get() == DiffDisplayMode::SideBySide;
                     let full = show_full.get();
                     if !full && !hunk_data.is_empty() {
-                        let context = rendered_context.clone();
                         return paged_rows(hunk_data.iter().cloned().enumerate().collect(), move |(index, hunk)| {
                             render_hunk(
                                 hunk, index, split, diff_mode, has_menu, set_menu_pos,
-                                editing_line, set_editing_line, on_edit, context.clone(), rendered_hunks,
+                                editing_line, set_editing_line, on_edit, rendered_hunks,
                             )
                         });
                     }
@@ -424,18 +418,11 @@ fn render_hunk(
     editing_line: ReadSignal<Option<usize>>,
     set_editing_line: WriteSignal<Option<usize>>,
     on_edit: Option<Callback<EditAction, bool>>,
-    rendered_context: Option<RenderedHunkContext>,
-    rendered_hunks: RenderedHunkPreviewController,
+    rendered_hunks: Option<RenderedHunkPreviewController>,
 ) -> AnyView {
     let ordinal = hunk_index + 1;
-    let rendered_toggle =
-        render_rendered_hunk_toggle(hunk_index, rendered_context.clone(), rendered_hunks);
-    let preview = render_rendered_hunk_preview(
-        Arc::clone(&hunk),
-        hunk_index,
-        rendered_context,
-        rendered_hunks,
-    );
+    let rendered_toggle = render_rendered_hunk_toggle(hunk_index, rendered_hunks);
+    let preview = render_rendered_hunk_preview(Arc::clone(&hunk), hunk_index, rendered_hunks);
     DiffHunk(DiffHunkProps::new(ui_children(move || {
         let header = render_hunk_header(&hunk, ordinal, rendered_toggle);
         let rows = if split {
@@ -473,14 +460,12 @@ fn render_hunk(
 
 fn render_rendered_hunk_toggle(
     hunk_index: usize,
-    rendered_context: Option<RenderedHunkContext>,
-    rendered_hunks: RenderedHunkPreviewController,
+    rendered_hunks: Option<RenderedHunkPreviewController>,
 ) -> leptos::tachys::view::any_view::AnyView {
-    let Some(context) = rendered_context else {
+    let Some(rendered_hunks) = rendered_hunks else {
         return ().into_any();
     };
 
-    let toggle_context = context;
     let expanded = rendered_hunks.expanded(hunk_index);
 
     view! {
@@ -495,10 +480,7 @@ fn render_rendered_hunk_toggle(
                     .with_surface(ButtonSurface::Ghost)
                     .with_density(Density::Compact)
                     .with_size(Size::Small)
-                    .on_click({
-                        let toggle_context = toggle_context.clone();
-                        move |_| rendered_hunks.toggle(toggle_context.clone(), hunk_index)
-                    }),
+                    .on_click(move |_| rendered_hunks.toggle(hunk_index)),
             )
             .into_any()
         }}
@@ -509,19 +491,18 @@ fn render_rendered_hunk_toggle(
 fn render_rendered_hunk_preview(
     hunk: Arc<HunkData>,
     hunk_index: usize,
-    rendered_context: Option<RenderedHunkContext>,
-    rendered_hunks: RenderedHunkPreviewController,
+    rendered_hunks: Option<RenderedHunkPreviewController>,
 ) -> leptos::tachys::view::any_view::AnyView {
-    if rendered_context.is_none() {
+    let Some(rendered_hunks) = rendered_hunks else {
         return ().into_any();
-    }
+    };
 
     let visible = rendered_hunks.visible_preview(hunk_index);
     view! {
         {move || {
             match visible.get() {
                 None => ().into_any(),
-                Some(Preview::Loading) => {
+                Some(Preview::Loading(_)) => {
                     Card(
                         CardProps::new(ui_children(|| view! {
                             {Text(
@@ -553,13 +534,14 @@ fn render_rendered_hunk_preview(
                     )
                     .into_any()
                 }
-                Some(Preview::Ready(preview)) => {
+                Some(Preview::Ready(data)) => {
+                    let preview = &data.report;
                     let warnings = preview.warnings.clone();
                     let before_title = format!("Before · {}", preview.before.section_label);
                     let after_title = format!("After · {}", preview.after.section_label);
                     let before_html = preview.before.html().to_owned();
                     let after_html = preview.after.html().to_owned();
-                    let (before_highlights, after_highlights) = hunk.highlights().clone();
+                    let (before_highlights, after_highlights) = hunk.highlights(&data).clone();
                     Card(
                         CardProps::new(ui_children(move || view! {
                             {Grid(
@@ -1350,13 +1332,13 @@ mod tests {
             move_group: None,
             move_role: None,
             segments: vec![segment(DiffSegmentKind::Insert)],
-            highlights: Default::default(),
         };
-        assert!(hunk.highlights.get().is_none());
-        let (before, after) = hunk.highlights();
+        let preview = super::ReadyPreview::default();
+        assert!(preview.highlights.get().is_none());
+        let (before, after) = hunk.highlights(&preview);
         assert!(before.is_empty());
         assert_eq!(after.len(), 1);
-        assert!(std::sync::Arc::ptr_eq(after, &hunk.highlights().1));
+        assert!(std::sync::Arc::ptr_eq(after, &hunk.highlights(&preview).1));
     }
 
     #[wasm_bindgen_test]

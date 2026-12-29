@@ -10,11 +10,13 @@ use sp42_core::{
 use sp42_types::Rng;
 
 use super::config::{api_url, oauth_preview_config};
+mod session_order;
+use session_order::{Probe, SessionChange};
 
 #[cfg(target_arch = "wasm32")]
 use super::{
     globals,
-    http::{delete_bytes, forget_csrf_token, get_bytes, post_json_bytes, remember_csrf_token},
+    http::{delete_bytes, get_bytes, post_json_bytes, session_bytes},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,9 +141,10 @@ fn default_logout_path() -> String {
 /// Fetch the current Wikimedia OAuth session and capture its CSRF token.
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_auth_session() -> Result<AuthSession, String> {
-    let bytes = get_bytes(&api_url(routes::AUTH_SESSION_PATH), "fetch auth session").await?;
+    let probe = Probe::start()?;
+    let bytes = session_bytes(&api_url(routes::AUTH_SESSION_PATH)).await?;
     let session: AuthSession = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-    remember_csrf_token(session.csrf_token.as_deref());
+    probe.publish(session.csrf_token.as_deref())?;
     Ok(session)
 }
 
@@ -208,37 +211,40 @@ fn parse_credential_save(bytes: &[u8]) -> Result<String, String> {
 /// Log out of the Wikimedia OAuth session (CSRF-guarded) and drop the token.
 #[cfg(target_arch = "wasm32")]
 pub async fn logout() -> Result<(), String> {
+    let change = SessionChange::begin()?;
     post_json_bytes(
         &api_url(routes::AUTH_LOGOUT_PATH),
         "{}".to_string(),
         "log out of the Wikimedia session",
     )
     .await?;
-    forget_csrf_token();
+    change.commit(None);
     Ok(())
 }
 
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_dev_auth_session_status() -> Result<DevAuthSessionStatus, String> {
+    let probe = Probe::start()?;
     let bytes = get_bytes(
         &api_url(DEV_AUTH_SESSION_PATH),
         "fetch dev auth session status",
     )
     .await?;
     let status = parse_dev_auth_status(&bytes).map_err(|error| error.to_string())?;
-    remember_csrf_token(status.csrf_token.as_deref());
+    probe.supplement(status.csrf_token.as_deref())?;
     Ok(status)
 }
 
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_dev_auth_bootstrap_status() -> Result<DevAuthBootstrapStatus, String> {
+    let probe = Probe::start()?;
     let bytes = get_bytes(
         &api_url(routes::DEV_AUTH_BOOTSTRAP_STATUS_PATH),
         "fetch dev auth bootstrap status",
     )
     .await?;
     let status = parse_bootstrap_status(&bytes)?;
-    remember_csrf_token(status.session.csrf_token.as_deref());
+    probe.supplement(status.session.csrf_token.as_deref())?;
     Ok(status)
 }
 
@@ -257,6 +263,7 @@ pub(crate) async fn bootstrap_local_session() -> Result<DevAuthSessionStatus, St
 pub async fn bootstrap_dev_auth_session(
     request: &DevAuthBootstrapRequest,
 ) -> Result<DevAuthSessionStatus, String> {
+    let change = SessionChange::begin()?;
     let body = serde_json::to_string(request).map_err(|error| error.to_string())?;
     let bytes = post_json_bytes(
         &api_url(DEV_AUTH_BOOTSTRAP_SESSION_PATH),
@@ -265,7 +272,7 @@ pub async fn bootstrap_dev_auth_session(
     )
     .await?;
     let status = parse_dev_auth_status(&bytes).map_err(|error| error.to_string())?;
-    remember_csrf_token(status.csrf_token.as_deref());
+    change.commit(status.csrf_token.as_deref());
     Ok(status)
 }
 
@@ -310,9 +317,10 @@ pub async fn fetch_dev_auth_action_history(
 
 #[cfg(target_arch = "wasm32")]
 pub async fn clear_dev_auth_session() -> Result<DevAuthSessionStatus, String> {
+    let change = SessionChange::begin()?;
     let bytes = delete_bytes(&api_url(DEV_AUTH_SESSION_PATH), "clear dev auth session").await?;
     let status = parse_dev_auth_status(&bytes).map_err(|error| error.to_string())?;
-    forget_csrf_token();
+    change.commit(None);
     Ok(status)
 }
 

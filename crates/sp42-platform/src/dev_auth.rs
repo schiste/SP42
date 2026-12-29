@@ -1,6 +1,7 @@
 //! Development-only browser auth bridge contracts.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -31,7 +32,7 @@ pub struct DevAuthBootstrapRequest {
     pub expires_at_ms: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DevAuthSessionStatus {
     pub authenticated: bool,
     pub username: Option<String>,
@@ -44,6 +45,17 @@ pub struct DevAuthSessionStatus {
     pub csrf_token: Option<String>,
     #[serde(default)]
     pub local_token_available: bool,
+}
+
+impl fmt::Debug for DevAuthSessionStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DevAuthSessionStatus")
+            .field("authenticated", &self.authenticated)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("token_present", &self.token_present)
+            .field("local_token_available", &self.local_token_available)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -137,7 +149,7 @@ pub struct ActionExecutionLogEntry {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionExecutionStatusReport {
     pub authenticated: bool,
     pub session_id: Option<String>,
@@ -154,13 +166,34 @@ pub struct ActionExecutionStatusReport {
     pub shell_feedback: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl fmt::Debug for ActionExecutionStatusReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActionExecutionStatusReport")
+            .field("authenticated", &self.authenticated)
+            .field("total_actions", &self.total_actions)
+            .field("successful_actions", &self.successful_actions)
+            .field("failed_actions", &self.failed_actions)
+            .field("retryable_failures", &self.retryable_failures)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionExecutionHistoryReport {
     pub authenticated: bool,
     pub session_id: Option<String>,
     pub username: Option<String>,
     #[serde(default)]
     pub entries: Vec<ActionExecutionLogEntry>,
+}
+
+impl fmt::Debug for ActionExecutionHistoryReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActionExecutionHistoryReport")
+            .field("authenticated", &self.authenticated)
+            .field("entry_count", &self.entries.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Build a localhost-only request that clears the development auth session.
@@ -272,6 +305,38 @@ mod tests {
     };
     use crate::action_contracts::SessionActionKind;
     use crate::types::HttpMethod;
+
+    #[test]
+    fn debug_omits_session_credentials_without_changing_bridge_json() {
+        let status = parse_dev_auth_status(
+            br#"{
+                "authenticated": true, "username": "user-sentinel", "token_present": true,
+                "bridge_mode": "oauth", "csrf_token": "csrf-sentinel"
+            }"#,
+        )
+        .expect("session");
+        let actions = parse_action_execution_status(
+            br#"{
+                "authenticated": true, "username": "user-sentinel", "total_actions": 0,
+                "session_id": "session-sentinel"
+            }"#,
+        )
+        .expect("action status");
+        let history = parse_action_execution_history(
+            br#"{
+                "authenticated": true, "username": "user-sentinel", "session_id": "session-sentinel"
+            }"#,
+        )
+        .expect("action history");
+
+        let reports = (&status, &actions, &history);
+        assert!(!format!("{reports:?}").contains("sentinel"));
+        assert!(!format!("{reports:#?}").contains("sentinel"));
+        let wire = serde_json::to_value(reports).expect("bridge payloads");
+        assert_eq!(wire[0]["csrf_token"], "csrf-sentinel");
+        assert_eq!(wire[1]["session_id"], "session-sentinel");
+        assert_eq!(wire[2]["session_id"], "session-sentinel");
+    }
 
     #[test]
     fn builds_clear_request() {

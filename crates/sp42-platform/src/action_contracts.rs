@@ -3,12 +3,14 @@
 //! This module owns the pure request, response, and retry contracts for actions.
 //! Server-side session validation and token handling live outside this boundary.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use crate::types::FlagState;
 use crate::wikitext_editor::WikitextNodeLocator;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RollbackRequest {
     pub title: String,
     pub user: String,
@@ -16,13 +18,29 @@ pub struct RollbackRequest {
     pub summary: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl fmt::Debug for RollbackRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RollbackRequest")
+            .field("has_summary", &self.summary.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct PatrolRequest {
     pub rev_id: u64,
     pub token: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl fmt::Debug for PatrolRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PatrolRequest")
+            .field("rev_id", &self.rev_id)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct UndoRequest {
     pub title: String,
     pub undo_rev_id: u64,
@@ -31,7 +49,16 @@ pub struct UndoRequest {
     pub summary: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl fmt::Debug for UndoRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UndoRequest")
+            .field("undo_rev_id", &self.undo_rev_id)
+            .field("undo_after_rev_id", &self.undo_after_rev_id)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct WikiPageSaveRequest {
     pub title: String,
     pub text: String,
@@ -42,6 +69,16 @@ pub struct WikiPageSaveRequest {
     pub watchlist: Option<String>,
     pub create_only: FlagState,
     pub minor: FlagState,
+}
+
+impl fmt::Debug for WikiPageSaveRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WikiPageSaveRequest")
+            .field("baserevid", &self.baserevid)
+            .field("create_only", &self.create_only)
+            .field("minor", &self.minor)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,6 +232,46 @@ mod tests {
         SessionActionExecutionRequest, SessionActionExecutionResponse, SessionActionKind,
         is_retryable_action_api_error,
     };
+
+    #[test]
+    fn debug_omits_wiki_action_credentials_and_user_content() {
+        use super::{FlagState, PatrolRequest, RollbackRequest, UndoRequest, WikiPageSaveRequest};
+
+        let token = "token-sentinel".to_string();
+        let rollback = RollbackRequest {
+            title: "title-sentinel".to_string(),
+            user: "actor-sentinel".to_string(),
+            token: token.clone(),
+            summary: None,
+        };
+        let patrol = PatrolRequest {
+            rev_id: 17,
+            token: token.clone(),
+        };
+        let undo = UndoRequest {
+            title: "title-sentinel".to_string(),
+            undo_rev_id: 17,
+            undo_after_rev_id: 16,
+            token: token.clone(),
+            summary: None,
+        };
+        let save = WikiPageSaveRequest {
+            title: "title-sentinel".to_string(),
+            text: "page-sentinel".to_string(),
+            token,
+            summary: None,
+            baserevid: Some(17),
+            tags: vec![],
+            watchlist: None,
+            create_only: FlagState::Disabled,
+            minor: FlagState::Disabled,
+        };
+
+        let actions = (&rollback, &patrol, &undo, &save);
+        assert!(!format!("{actions:?}").contains("sentinel"));
+        assert!(!format!("{actions:#?}").contains("sentinel"));
+        assert!(format!("{patrol:?}").contains("rev_id: 17"));
+    }
 
     #[test]
     fn session_action_contract_serializes_without_token_material() {

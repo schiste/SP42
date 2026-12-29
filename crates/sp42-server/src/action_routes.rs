@@ -29,10 +29,10 @@ use crate::session_runtime::{
     current_session_snapshot, prune_expired_sessions, validate_csrf_header,
 };
 use crate::state::{AppState, SessionSnapshot};
+use crate::wiki_reads::truncate_response_body;
 use crate::{capability_report_for_session, config_for_state_wiki, storage_routes};
 
 const ACTION_HISTORY_LIMIT: usize = 50;
-const RESPONSE_BODY_PREVIEW_LIMIT: usize = 1_000;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct ActionHistoryQuery {
@@ -896,19 +896,6 @@ pub(crate) fn action_error_response(error: &ActionError) -> (StatusCode, Json<se
             "retryable": retryable,
         })),
     )
-}
-
-pub(crate) fn truncate_response_body(body: &[u8]) -> String {
-    let text = String::from_utf8_lossy(body);
-    if text.chars().count() > RESPONSE_BODY_PREVIEW_LIMIT {
-        let truncated = text
-            .chars()
-            .take(RESPONSE_BODY_PREVIEW_LIMIT)
-            .collect::<String>();
-        format!("{truncated}...")
-    } else {
-        text.into_owned()
-    }
 }
 
 fn action_error_message(body: &Json<serde_json::Value>) -> String {

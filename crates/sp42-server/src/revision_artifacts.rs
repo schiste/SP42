@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use axum::{
     Json,
@@ -13,17 +12,15 @@ use sp42_core::{
 };
 use tracing::warn;
 
-use crate::action_routes::truncate_response_body;
 use crate::http_errors::{gateway_error, unauthorized_error};
 use crate::state::{
     AppState, CachedRenderedHunkPreview, CachedRevisionArtifacts, RevisionArtifacts,
 };
+use crate::wiki_reads::WikiQuery;
 use crate::{access_token_for_request, config_for_state_wiki};
 
 const REVISION_ARTIFACT_CACHE_TTL_MS: i64 = 5 * 60 * 1000;
 const RENDERED_HUNK_CACHE_TTL_MS: i64 = 5 * 60 * 1000;
-const WIKIMEDIA_API_RETRY_ATTEMPTS: usize = 3;
-const WIKIMEDIA_API_RETRY_DELAY_MS: u64 = 150;
 
 pub(crate) async fn get_revision_diff(
     Path((wiki_id, rev_id, old_rev_id)): Path<(String, u64, u64)>,
@@ -347,7 +344,7 @@ async fn revision_artifacts_for_pair(
 /// (deleted/suppressed) also stays `None` overall rather than being passed
 /// off as a first revision.
 async fn fetch_revision_content_pair(
-    client: &reqwest::Client,
+    client: &impl WikiQuery,
     access_token: &str,
     config: &WikiConfig,
     rev_id: u64,
@@ -381,7 +378,7 @@ async fn fetch_revision_content_pair(
 /// Resolve labels for the ids an entity diff renders, best-effort: a failed
 /// lookup renders raw `P…`/`Q…` ids rather than failing the diff.
 async fn resolve_entity_labels(
-    client: &reqwest::Client,
+    client: &impl WikiQuery,
     access_token: &str,
     config: &WikiConfig,
     diff: &sp42_core::EntityDiff,
@@ -394,20 +391,20 @@ async fn resolve_entity_labels(
         return BTreeMap::new();
     }
     let joined = ids.join("|");
-    let body = fetch_wikimedia_api_bytes(
-        client,
-        access_token,
-        config,
-        &[
-            ("action", "wbgetentities"),
-            ("ids", joined.as_str()),
-            ("props", "labels"),
-            ("languages", "en"),
-            ("format", "json"),
-        ],
-        "entity label lookup",
-    )
-    .await;
+    let body = client
+        .query_bytes(
+            access_token,
+            config,
+            &[
+                ("action", "wbgetentities"),
+                ("ids", joined.as_str()),
+                ("props", "labels"),
+                ("languages", "en"),
+                ("format", "json"),
+            ],
+            "entity label lookup",
+        )
+        .await;
     match body {
         Ok(body) => parse_labels(&body, "en")
             .map(sp42_core::WikibaseLabels::into_map)
@@ -433,7 +430,7 @@ fn rendered_hunk_cache_key(
 }
 
 async fn render_revision_section_side(
-    client: &reqwest::Client,
+    client: &impl WikiQuery,
     access_token: &str,
     config: &WikiConfig,
     rev_id: u64,
@@ -459,26 +456,26 @@ async fn render_revision_section_side(
 }
 
 async fn fetch_revision_sections(
-    client: &reqwest::Client,
+    client: &impl WikiQuery,
     access_token: &str,
     config: &WikiConfig,
     rev_id: u64,
 ) -> Result<Vec<(String, u32)>, String> {
     let oldid = rev_id.to_string();
-    let body = fetch_wikimedia_api_bytes(
-        client,
-        access_token,
-        config,
-        &[
-            ("action", "parse"),
-            ("oldid", oldid.as_str()),
-            ("prop", "sections"),
-            ("format", "json"),
-            ("formatversion", "2"),
-        ],
-        "section lookup",
-    )
-    .await?;
+    let body = client
+        .query_bytes(
+            access_token,
+            config,
+            &[
+                ("action", "parse"),
+                ("oldid", oldid.as_str()),
+                ("prop", "sections"),
+                ("format", "json"),
+                ("formatversion", "2"),
+            ],
+            "section lookup",
+        )
+        .await?;
 
     crate::wiki_response::sections(&body)
 }
@@ -493,7 +490,7 @@ async fn fetch_revision_sections(
 /// so the browser, the CLI and the MCP surface all receive the same clean value
 /// and no future caller can hand them untrusted markup.
 async fn fetch_rendered_section_html(
-    client: &reqwest::Client,
+    client: &impl WikiQuery,
     access_token: &str,
     config: &WikiConfig,
     rev_id: u64,
@@ -501,21 +498,21 @@ async fn fetch_rendered_section_html(
 ) -> Result<String, String> {
     let oldid = rev_id.to_string();
     let section = section_index.to_string();
-    let body = fetch_wikimedia_api_bytes(
-        client,
-        access_token,
-        config,
-        &[
-            ("action", "parse"),
-            ("oldid", oldid.as_str()),
-            ("prop", "text"),
-            ("section", section.as_str()),
-            ("format", "json"),
-            ("formatversion", "2"),
-        ],
-        "rendered section",
-    )
-    .await?;
+    let body = client
+        .query_bytes(
+            access_token,
+            config,
+            &[
+                ("action", "parse"),
+                ("oldid", oldid.as_str()),
+                ("prop", "text"),
+                ("section", section.as_str()),
+                ("format", "json"),
+                ("formatversion", "2"),
+            ],
+            "rendered section",
+        )
+        .await?;
 
     crate::wiki_response::sanitized_html(&body)
 }
@@ -559,7 +556,7 @@ fn wiki_origin_url(config: &WikiConfig) -> url::Url {
 }
 
 async fn fetch_revision_contents(
-    client: &reqwest::Client,
+    client: &impl WikiQuery,
     access_token: &str,
     config: &WikiConfig,
     revision_ids: &[u64],
@@ -573,96 +570,22 @@ async fn fetch_revision_contents(
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join("|");
-    let body = fetch_wikimedia_api_bytes(
-        client,
-        access_token,
-        config,
-        &[
-            ("action", "query"),
-            ("prop", "revisions"),
-            ("revids", revids.as_str()),
-            ("rvprop", "ids|content|contentmodel"),
-            ("rvslots", "main"),
-            ("format", "json"),
-            ("formatversion", "2"),
-        ],
-        "revision lookup",
-    )
-    .await?;
+    let body = client
+        .query_bytes(
+            access_token,
+            config,
+            &[
+                ("action", "query"),
+                ("prop", "revisions"),
+                ("revids", revids.as_str()),
+                ("rvprop", "ids|content|contentmodel"),
+                ("rvslots", "main"),
+                ("format", "json"),
+                ("formatversion", "2"),
+            ],
+            "revision lookup",
+        )
+        .await?;
 
     parse_revision_contents(&body).map_err(|error| format!("revision lookup failed: {error}"))
-}
-
-async fn fetch_wikimedia_api_bytes(
-    client: &reqwest::Client,
-    access_token: &str,
-    config: &WikiConfig,
-    query: &[(&str, &str)],
-    label: &str,
-) -> Result<Vec<u8>, String> {
-    let mut last_error = None;
-
-    for attempt in 1..=WIKIMEDIA_API_RETRY_ATTEMPTS {
-        let response = client
-            .get(config.api_url.clone())
-            .bearer_auth(access_token)
-            .query(query)
-            .send()
-            .await;
-
-        match response {
-            Ok(response) => {
-                let status = response.status();
-                let body = response
-                    .bytes()
-                    .await
-                    .map_err(|error| format!("{label} body failed: {error}"))?
-                    .to_vec();
-
-                if status.is_success() {
-                    return Ok(body);
-                }
-
-                let retryable = matches!(
-                    status,
-                    StatusCode::TOO_MANY_REQUESTS
-                        | StatusCode::BAD_GATEWAY
-                        | StatusCode::SERVICE_UNAVAILABLE
-                        | StatusCode::GATEWAY_TIMEOUT
-                );
-                let message = format!(
-                    "{label} failed with HTTP {} on attempt {attempt}/{}: {}",
-                    status.as_u16(),
-                    WIKIMEDIA_API_RETRY_ATTEMPTS,
-                    truncate_response_body(&body)
-                );
-                if retryable && attempt < WIKIMEDIA_API_RETRY_ATTEMPTS {
-                    warn!(
-                        label,
-                        attempt,
-                        status = status.as_u16(),
-                        "retrying wikimedia api request"
-                    );
-                    tokio::time::sleep(Duration::from_millis(WIKIMEDIA_API_RETRY_DELAY_MS)).await;
-                    last_error = Some(message);
-                    continue;
-                }
-                return Err(message);
-            }
-            Err(error) => {
-                let message = format!(
-                    "{label} transport failed on attempt {attempt}/{WIKIMEDIA_API_RETRY_ATTEMPTS}: {error}"
-                );
-                if attempt < WIKIMEDIA_API_RETRY_ATTEMPTS {
-                    warn!(label, attempt, error = %error, "retrying wikimedia api transport failure");
-                    tokio::time::sleep(Duration::from_millis(WIKIMEDIA_API_RETRY_DELAY_MS)).await;
-                    last_error = Some(message);
-                    continue;
-                }
-                return Err(message);
-            }
-        }
-    }
-
-    Err(last_error.unwrap_or_else(|| format!("{label} failed without a response")))
 }

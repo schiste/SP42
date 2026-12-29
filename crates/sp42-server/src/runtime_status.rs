@@ -384,7 +384,7 @@ pub(crate) async fn capability_cache_status(
     state: &AppState,
     wiki_id: &str,
 ) -> CapabilityCacheStatus {
-    let guard = state.capability_cache.read().await;
+    let guard = state.capability_cache.report.read().await;
     let Some(cache) = guard.as_ref() else {
         return CapabilityCacheStatus {
             present: false,
@@ -394,13 +394,15 @@ pub(crate) async fn capability_cache_status(
         };
     };
     let now = state.clock.now_ms();
-    let age_ms = now.saturating_sub(cache.fetched_at_ms);
+    let age_ms = now
+        .checked_sub(cache.fetched_at_ms)
+        .and_then(|age| u64::try_from(age).ok());
     let valid =
         cache.report.wiki_id == wiki_id && cache.report.checked && cache.report.error.is_none();
     CapabilityCacheStatus {
         present: valid,
         fresh: valid && cache_is_fresh(cache, now),
-        age_ms: Some(u64::try_from(age_ms).unwrap_or(u64::MAX)),
+        age_ms,
         wiki_id: Some(cache.report.wiki_id.clone()),
     }
 }

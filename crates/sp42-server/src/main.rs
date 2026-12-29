@@ -8,6 +8,7 @@ mod coordination;
 mod cpu;
 mod deployment;
 mod endpoint_manifest;
+mod flights;
 mod http_errors;
 mod ingestion_supervisor;
 mod live_queue;
@@ -348,7 +349,7 @@ async fn start() -> io::Result<()> {
     let state = AppState {
         verification: settings.verification,
         operations: Arc::default(),
-        capability_cache: Arc::new(RwLock::new(None)),
+        capability_cache: Arc::default(),
         sessions: Arc::default(),
         pending_oauth_logins: Arc::default(),
         revision_artifacts: Arc::new(RwLock::new(HashMap::new())),
@@ -846,57 +847,6 @@ async fn capability_report_for_snapshot(
     capability_report_for_subject(state, subject, wiki_id, force_refresh).await
 }
 
-async fn cached_capability_report_for_subject(
-    state: &AppState,
-    subject: &CapabilityProbeSubject<'_>,
-    wiki_id: &str,
-    force_refresh: bool,
-) -> Option<DevAuthCapabilityReport> {
-    if force_refresh {
-        return None;
-    }
-
-    match subject {
-        // Never serve the shared local-token capability cache outside local mode,
-        // so a present env token can't grant capabilities to an unauthenticated
-        // request. Codex review #90.
-        CapabilityProbeSubject::LocalToken
-            if state.deployment.mode.permits_dev_token_bootstrap() =>
-        {
-            let guard = state.capability_cache.read().await;
-            if let Some(cache) = guard.as_ref()
-                && cache.report.wiki_id == wiki_id
-                && cache_is_fresh(cache, state.clock.now_ms())
-            {
-                return Some(cache.report.clone());
-            }
-        }
-        CapabilityProbeSubject::LocalToken => {}
-        CapabilityProbeSubject::Session(session) => {
-            if let Some(report) =
-                cached_capabilities_for_session(state, &session.session_id, wiki_id).await
-            {
-                return Some(report);
-            }
-        }
-    }
-
-    None
-}
-
-fn capability_probe_token<'a>(
-    state: &'a AppState,
-    subject: &'a CapabilityProbeSubject<'a>,
-) -> Option<&'a str> {
-    match subject {
-        // The shared env token is a local-dev convenience; outside local mode the
-        // probe runs token-less (unauthenticated). Gated centrally by
-        // `shared_local_access_token`. Codex review #90.
-        CapabilityProbeSubject::LocalToken => state.shared_local_access_token(),
-        CapabilityProbeSubject::Session(session) => Some(session.access_token.as_str()),
-    }
-}
-
 fn log_capability_probe_result(
     subject: &CapabilityProbeSubject<'_>,
     wiki_id: &str,
@@ -913,22 +863,12 @@ fn log_capability_probe_result(
     }
 }
 
-async fn store_capability_report_for_subject(
-    state: &AppState,
-    subject: &CapabilityProbeSubject<'_>,
-    report: &DevAuthCapabilityReport,
-) {
-    match subject {
-        CapabilityProbeSubject::LocalToken => {
-            let mut guard = state.capability_cache.write().await;
-            *guard = (report.checked && report.error.is_none()).then(|| CachedCapabilityReport {
-                fetched_at_ms: state.clock.now_ms(),
-                report: report.clone(),
-            });
-        }
-        CapabilityProbeSubject::Session(session) => {
-            store_capabilities_for_session(state, session, report).await;
-        }
+fn unavailable_probe(wiki_id: &str, error: String) -> DevAuthCapabilityReport {
+    DevAuthCapabilityReport {
+        checked: true,
+        wiki_id: wiki_id.to_owned(),
+        error: Some(error),
+        ..DevAuthCapabilityReport::default()
     }
 }
 
@@ -938,37 +878,92 @@ async fn capability_report_for_subject(
     wiki_id: &str,
     force_refresh: bool,
 ) -> DevAuthCapabilityReport {
-    if let Some(report) =
-        cached_capability_report_for_subject(state, &subject, wiki_id, force_refresh).await
-    {
-        return report;
-    }
-
-    debug_assert!(!wiki_id.is_empty());
+    let (owner, token) = match &subject {
+        CapabilityProbeSubject::Session(session) => (
+            Some(&session.capability_cache),
+            Some(session.access_token.as_str()),
+        ),
+        CapabilityProbeSubject::LocalToken => (None, state.shared_local_access_token()),
+    };
     let config = match resolved_wiki_config(state, wiki_id) {
         Ok(config) => config,
         Err(error) => {
-            return DevAuthCapabilityReport {
-                checked: true,
-                wiki_id: wiki_id.to_string(),
-                error: Some(error),
-                ..DevAuthCapabilityReport::default()
-            };
+            if let Some(owner) = owner {
+                owner.invalidate(wiki_id);
+            }
+            return unavailable_probe(wiki_id, error);
         }
     };
     let oauth = state.local_oauth.status();
-    let report = probe_with_targets(
-        &state.http_client,
-        capability_probe_token(state, &subject),
-        &oauth,
-        &config,
-        &state.capability_targets,
-        None,
-    )
-    .await;
-    log_capability_probe_result(&subject, wiki_id, &report);
-    store_capability_report_for_subject(state, &subject, &report).await;
-    report
+    // Never consult or seed local-token state outside the local deployment.
+    let probe = || {
+        probe_with_targets(
+            &state.http_client,
+            token,
+            &oauth,
+            &config,
+            &state.capability_targets,
+            None,
+        )
+    };
+    if token.is_none() {
+        return probe().await;
+    }
+    let flights = owner.map_or(&state.capability_cache.probes, |owner| &owner.probes);
+    let ticket = flights.enter(wiki_id.to_owned(), force_refresh);
+    let superseded = || unavailable_probe(wiki_id, "capability probe is no longer current".into());
+    ticket
+        .result(async {
+            if let Some(owner) = owner {
+                if !owner.active() {
+                    return superseded();
+                }
+                if ticket.forced() {
+                    ticket.commit(|| owner.evict(wiki_id));
+                } else if let Some(report) = owner.get(wiki_id, state.clock.now_ms()) {
+                    return report;
+                }
+            } else {
+                let mut slot = state.capability_cache.report.write().await;
+                if let Some(cache) = slot.as_ref()
+                    && cache.report.wiki_id == wiki_id
+                {
+                    if !ticket.forced() && cache_is_fresh(cache, state.clock.now_ms()) {
+                        return cache.report.clone();
+                    }
+                    ticket.commit(|| *slot = None);
+                }
+            }
+
+            let report = probe().await;
+            log_capability_probe_result(&subject, wiki_id, &report);
+            let entry = CachedCapabilityReport {
+                fetched_at_ms: state.clock.now_ms(),
+                report: report.clone(),
+            };
+            let current = if let Some(owner) = owner {
+                state.sessions.write().await.expire(state.clock.now_ms());
+                ticket.commit(|| owner.insert(wiki_id.to_owned(), entry)) && owner.active()
+            } else {
+                let mut slot = state.capability_cache.report.write().await;
+                ticket.commit(|| {
+                    if report.checked && report.error.is_none() {
+                        *slot = Some(entry);
+                    } else if slot
+                        .as_ref()
+                        .is_some_and(|old| old.report.wiki_id == wiki_id)
+                    {
+                        *slot = None;
+                    }
+                })
+            };
+            if current || report.error.is_some() {
+                report
+            } else {
+                superseded()
+            }
+        })
+        .await
 }
 
 async fn capability_report_for_local_token(
@@ -1029,37 +1024,6 @@ fn live_operator_backend_status(
 #[cfg(test)]
 fn now_ms() -> i64 {
     SystemClock.now_ms()
-}
-
-async fn cached_capabilities_for_session(
-    state: &AppState,
-    session_id: &str,
-    wiki_id: &str,
-) -> Option<DevAuthCapabilityReport> {
-    let mut sessions = state.sessions.write().await;
-    let current_time_ms = state.clock.now_ms();
-    sessions.inspect(Some(session_id), current_time_ms, |current| {
-        let (_, session) = current?;
-        let report = session.capability_cache.get(wiki_id, current_time_ms)?;
-        session.last_seen_at_ms = current_time_ms;
-        Some(report)
-    })
-}
-
-async fn store_capabilities_for_session(
-    state: &AppState,
-    session: &SessionSnapshot,
-    report: &DevAuthCapabilityReport,
-) {
-    let now = state.clock.now_ms();
-    state.sessions.write().await.expire(now);
-    session.capability_cache.insert(
-        report.wiki_id.clone(),
-        CachedCapabilityReport {
-            fetched_at_ms: now,
-            report: report.clone(),
-        },
-    );
 }
 
 fn cache_is_fresh(cache: &CachedCapabilityReport, current_time_ms: i64) -> bool {

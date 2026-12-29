@@ -36,6 +36,19 @@ fn notify_unauthorized() {
     });
 }
 
+/// Dropping an unfinished read also cancels the underlying fetch and body
+/// consumption. A write may already have reached the server and is never
+/// automatically aborted or retried here.
+struct ReadGuard(Option<web_sys::AbortController>);
+
+impl Drop for ReadGuard {
+    fn drop(&mut self) {
+        if let Some(controller) = self.0.take() {
+            controller.abort();
+        }
+    }
+}
+
 /// Turn a completed response into bytes-or-error. A `401` means the server
 /// session is gone, so it re-gates to login through the single registered
 /// handler rather than each call site sniffing the error string. Codex review #90.
@@ -181,11 +194,6 @@ pub(crate) fn remember_csrf_token(token: Option<&str>) {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn forget_csrf_token() {
-    remember_csrf_token(None);
-}
-
-#[cfg(target_arch = "wasm32")]
 pub(crate) fn include_csrf_token(request: RequestBuilder) -> RequestBuilder {
     match csrf_token_header_value() {
         Some(token) => request.header(CSRF_HEADER_NAME, &token),
@@ -200,7 +208,40 @@ pub(crate) fn csrf_token_header_value() -> Option<String> {
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) async fn get_bytes(url: &str, context: &str) -> Result<Vec<u8>, String> {
-    request_bytes(Request::get(url), context).await
+    read_bytes(Request::get(url), None, context).await
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn forget_csrf_token() {
+    remember_csrf_token(None);
+}
+
+pub(super) async fn post_query_bytes(
+    url: &str,
+    body: String,
+    context: &str,
+) -> Result<Vec<u8>, String> {
+    let builder = include_csrf_token(Request::post(url)).header("content-type", "application/json");
+    read_bytes(builder, Some(body), context).await
+}
+
+async fn read_bytes(
+    builder: RequestBuilder,
+    body: Option<String>,
+    context: &str,
+) -> Result<Vec<u8>, String> {
+    let controller = web_sys::AbortController::new()
+        .map_err(|_| format!("{context}: cannot create abort controller"))?;
+    let builder = include_credentials(builder).abort_signal(Some(&controller.signal()));
+    let mut guard = ReadGuard(Some(controller));
+    let request = match body {
+        Some(data) => builder.body(data),
+        None => builder.build(),
+    }
+    .map_err(|_| format!("{context}: could not build request"))?;
+    let result = send_request(request, context).await;
+    guard.0 = None;
+    result
 }
 
 #[cfg(target_arch = "wasm32")]

@@ -63,7 +63,7 @@ tower-http = { version = "0.6.6", features = ["cors"] }
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt"] }
 url = { version = "2.5.7", features = ["serde"] }
-web-sys = { version = "0.3.82", features = ["BinaryType", "CloseEvent", "Crypto", "Document", "Element", "Event", "EventSource", "HtmlHeadElement", "Location", "MessageEvent", "Navigator", "Node", "RequestCredentials", "ServiceWorker", "ServiceWorkerContainer", "ServiceWorkerRegistration", "Storage", "Text", "WebSocket", "Window"] }
+web-sys = { version = "0.3.82", features = ["AbortController", "AbortSignal", "BinaryType", "CloseEvent", "Crypto", "Document", "Element", "Event", "EventSource", "HtmlHeadElement", "Location", "MessageEvent", "Navigator", "Node", "RequestCredentials", "ServiceWorker", "ServiceWorkerContainer", "ServiceWorkerRegistration", "Storage", "Text", "WebSocket", "Window"] }
 
 [workspace.lints.rust]
 warnings = "deny"

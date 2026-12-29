@@ -111,12 +111,21 @@ fn test_state() -> AppState {
     }
 }
 
-fn temp_local_env_file(contents: &str) -> std::path::PathBuf {
-    let temp_dir = unique_test_temp_path("sp42-server-test");
-    std::fs::create_dir_all(&temp_dir).expect("temp dir should create");
-    let path = temp_dir.join(".env.wikimedia.local");
+fn temp_local_env_file(contents: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().expect("create isolated credential directory");
+    let path = dir.path().join(".env.wikimedia.local");
     std::fs::write(&path, contents).expect("temp env file should write");
-    path
+    (dir, path)
+}
+
+#[test]
+fn credential_fixture_owns_its_whole_directory() {
+    let path = {
+        let (_directory, path) = temp_local_env_file("fixture");
+        assert!(path.exists());
+        path
+    };
+    assert!(!path.parent().unwrap().exists());
 }
 
 fn mock_recentchanges_response(continued: bool) -> serde_json::Value {
@@ -1146,7 +1155,7 @@ fn shared_local_access_token_is_gated_to_local_mode() {
     // The single gate: the shared env token may act as an identity only in local
     // mode. In vps/desktop it is invisible to every consumer (request fallback,
     // capability probe, and the availability/bootstrap flags). Codex review #90.
-    let env = temp_local_env_file("WIKIMEDIA_ACCESS_TOKEN=secret-local-token\n");
+    let (_directory, env) = temp_local_env_file("WIKIMEDIA_ACCESS_TOKEN=secret-local-token\n");
 
     let mut local = test_state();
     local.deployment = test_deployment_for_mode(DeploymentMode::Local);
@@ -1208,7 +1217,7 @@ async fn healthz_route_is_available() {
 
 #[tokio::test]
 async fn healthz_reports_ready_when_local_token_is_loaded() {
-    let local_env_path = temp_local_env_file(
+    let (_directory, local_env_path) = temp_local_env_file(
         "WIKIMEDIA_CLIENT_APPLICATION_KEY=client-key\nWIKIMEDIA_CLIENT_APPLICATION_SECRET=client-secret\nWIKIMEDIA_ACCESS_TOKEN=token-value\n",
     );
     let (profile_base, server) = mock_capability_server().await;
@@ -1585,11 +1594,9 @@ async fn public_documents_share_logical_names_only_for_the_allowed_subset() {
 
 #[test]
 fn oauth_grants_match_and_callback_keeps_the_pending_redirect() {
-    let path = temp_local_env_file("WIKIMEDIA_CLIENT_APPLICATION_KEY=fixture\n");
+    let (_directory, path) = temp_local_env_file("WIKIMEDIA_CLIENT_APPLICATION_KEY=fixture\n");
     let mut state = test_state();
-    state.local_oauth = LocalOAuthConfig::load_from_candidates([path.clone()]).expect("fixture");
-    std::fs::remove_file(&path).expect("remove fixture");
-    std::fs::remove_dir(path.parent().expect("directory")).expect("remove directory");
+    state.local_oauth = LocalOAuthConfig::load_from_candidates([path]).expect("fixture");
     let login = crate::oauth_runtime::oauth_client_config_for_request(
         &state,
         "https://login.example.org",
@@ -1993,7 +2000,7 @@ async fn action_status_route_returns_shell_feedback() {
 
 #[tokio::test]
 async fn capability_route_uses_injected_targets() {
-    let local_env_path = temp_local_env_file(
+    let (_directory, local_env_path) = temp_local_env_file(
         "WIKIMEDIA_CLIENT_APPLICATION_KEY=client-key\nWIKIMEDIA_CLIENT_APPLICATION_SECRET=client-secret\nWIKIMEDIA_ACCESS_TOKEN=token-value\n",
     );
     let (profile_base, server) = mock_capability_server().await;
@@ -2064,7 +2071,7 @@ async fn capability_route_uses_injected_targets() {
 
 #[tokio::test]
 async fn live_operator_route_returns_canonical_operator_contract() {
-    let local_env_path = temp_local_env_file(
+    let (_directory, local_env_path) = temp_local_env_file(
         "WIKIMEDIA_CLIENT_APPLICATION_KEY=client-key\nWIKIMEDIA_CLIENT_APPLICATION_SECRET=client-secret\nWIKIMEDIA_ACCESS_TOKEN=token-value\n",
     );
     let (profile_base, server) = mock_capability_server().await;
@@ -2159,7 +2166,7 @@ async fn live_operator_route_returns_canonical_operator_contract() {
 
 #[tokio::test]
 async fn live_operator_route_surfaces_cached_backlog_state() {
-    let local_env_path = temp_local_env_file(
+    let (_directory, local_env_path) = temp_local_env_file(
         "WIKIMEDIA_CLIENT_APPLICATION_KEY=client-key\nWIKIMEDIA_CLIENT_APPLICATION_SECRET=client-secret\nWIKIMEDIA_ACCESS_TOKEN=token-value\n",
     );
     let (profile_base, server) = mock_capability_server().await;
@@ -2558,7 +2565,7 @@ async fn public_storage_document_route_returns_typed_preferences() {
 
 #[tokio::test]
 async fn bootstrap_derives_username_and_scopes_from_validated_token() {
-    let local_env_path = temp_local_env_file(
+    let (_directory, local_env_path) = temp_local_env_file(
         "WIKIMEDIA_CLIENT_APPLICATION_KEY=client-key\nWIKIMEDIA_CLIENT_APPLICATION_SECRET=client-secret\nWIKIMEDIA_ACCESS_TOKEN=token-value\n",
     );
     let (profile_base, server) = mock_capability_server().await;

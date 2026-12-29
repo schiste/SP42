@@ -27,12 +27,13 @@ sp42-patrol = { path = "../sp42-patrol" }
 sp42-reporting = { path = "../sp42-reporting" }
 sp42-types = { path = "../sp42-types" }
 sp42-wiki = { path = "../sp42-wiki" }
-tokio.workspace = true
+tokio = { workspace = true, features = ["signal"] }
 tower-http = { workspace = true, features = ["cors", "fs", "set-header"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+tempfile = "3"
 tokio-tungstenite = "0.28.0"
 tower.workspace = true

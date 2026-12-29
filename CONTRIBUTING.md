@@ -39,6 +39,11 @@ constraints.
 Run the fast source checks from the repository root with Python 3.11 or newer.
 Stage new Rust source files so the tracked-file scans can see them.
 
+When changing permission or revision caching, run the server suite with
+local loopback sockets available (`cargo test --profile ci --locked -p sp42-server`).
+Cover an already warm entry, a delayed waiter and another wiki or session.
+Use the local Wikimedia fixtures for permission denials and transport errors.
+
 ```sh
 for check in rust-modules unused-bindings unused-css dependency-usage config boundaries normalization architecture lifecycle errors concurrency policies resources fetching payloads hotpaths caches; do
   python3 "scripts/check-$check.py" --self-test || exit 1

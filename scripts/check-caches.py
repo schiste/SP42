@@ -21,6 +21,14 @@ def rules(path):
     yield r'(?im)^\s*(?:pub(?:\([^)]*\))?\s+)?static\s+\w*cache\w*\s*:[^\n]*(?:HashMap|BTreeMap)', 'bound global caches'
     yield r'(?i)\b(?:\w+_cache|Shared\w*Cache)\s*[:=]\s*(?:Arc<|RwLock<|RwSignal<|\s)*(?:HashMap|BTreeMap)<', 'bound cache entry count and retained weight'
     if 'sp42-server' in path.parts:
+        if path.name == 'flights.rs':
+            yield r'Arc::strong_count\(', 'track live waiters under the registry lock'
+        if path.name == 'state.rs':
+            yield r'permission_epoch\s*:\s*AtomicU64', 'scope revocation to one wiki'
+        if path.name == 'main.rs':
+            yield r'\bprobe_with_targets\(', 'observe denials on cached probes'
+        if path.name == 'revision_artifacts.rs':
+            yield r'&state\.http_client,\s*&access\.token', 'observe denials on cached reads'
         yield r'\b(?:revision_artifact|rendered_hunk)_cache_key\(&config\.wiki_id,', 'include authorization scope'
         yield r'\b(?:rendered_hunks|revision_artifacts): Arc::new\(RwLock::new\(HashMap::new', 'use bounded revision storage'
         yield r'now_ms\.saturating_sub\(cached?\.fetched_at_ms\) <', 'reject clock rollback'
@@ -38,6 +46,10 @@ def findings(path, source):
 def main():
     if '--self-test' in sys.argv:
         for path, source in [('server/main.rs', 'static CACHE: LazyLock<HashMap<u32, Arc<A>>>'),
+                             ('server/main.rs', 'let p = probe_with_targets(client);'),
+                             ('server/state.rs', 'permission_epoch: AtomicU64,'),
+                             ('server/flights.rs', 'Arc::strong_count(&self.slot) == 2'),
+                             ('server/revision_artifacts.rs', 'lookup(&state.http_client,\n &access.token, config)'),
                              ('server/state.rs', 'type SharedCache = Arc<RwLock<HashMap<K,V>>>;'),
                              ('app/data.rs', 'diff_cache: RwSignal<HashMap<Pair, Diff>>'),
                              ('app/app.js', 'localStorage.setItem("key", value)'),

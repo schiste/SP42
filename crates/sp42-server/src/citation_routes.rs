@@ -13,7 +13,7 @@ use sp42_core::{
     CitoidMetadata, PageVerificationRequest, TokenKind, VerifyOptions, WikitextEditor,
     WikitextNodeKind, WikitextNodeLocator, WikitextPageRef, bare_url_references,
     build_citoid_header, citoid_language, execute_fetch_token, extract_use_sites,
-    parse_action_response_summary, render_bare_url_citation, verify_one_use_site, verify_page,
+    render_bare_url_citation, verify_one_use_site, verify_page,
 };
 
 use axum::{
@@ -27,7 +27,8 @@ use crate::wiki_reads::{Citoid, CitoidLookup, fetch_latest_revid};
 use sp42_types::HttpResponse;
 
 use crate::action_routes::{
-    action_error_from_editor, action_error_response, replace_node_or_refuse, save_page_edit,
+    ExecutedAction, action_error_from_editor, action_error_response, replace_node_or_refuse,
+    save_page_edit,
 };
 use crate::config_for_state_wiki;
 use crate::http_errors::{forbidden_error, unauthorized_error};
@@ -428,7 +429,7 @@ pub(crate) async fn execute_bare_url_apply(
     config: &sp42_core::WikiConfig,
     payload: &BareUrlApplyRequest,
     editor: &dyn WikitextEditor,
-) -> Result<HttpResponse, ActionError> {
+) -> Result<ExecutedAction, ActionError> {
     bare_url_template(config)?;
     let token = execute_fetch_token(client, config, TokenKind::Csrf).await?;
     let updated_text = replace_node_or_refuse(
@@ -492,14 +493,15 @@ pub(crate) async fn post_bare_url_apply(
         execute_bare_url_apply(&client, &config, &payload, state.wikitext_editor.as_ref())
             .await
             .map_err(|error| action_error_response(&error))?;
-    let summary = parse_action_response_summary(&response, "bare-url-repair")
+    let summary = response
+        .summary("bare-url-repair")
         .map_err(|error| action_error_response(&error))?;
     Ok((
         StatusCode::OK,
         Json(bare_url_apply_response(
             &payload,
             session.username.clone(),
-            &response,
+            &response.http,
             &summary,
         )),
     ))

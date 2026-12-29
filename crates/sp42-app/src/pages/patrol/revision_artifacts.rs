@@ -11,7 +11,7 @@ use sp42_patrol::LiveOperatorView;
 
 use crate::components::diff_viewer::{EditAction, TagAction};
 use crate::pages::InvalidStateTransitionError;
-use crate::pages::concurrency::MutationSlot;
+use crate::pages::concurrency::{MutationSlot, ReadSlot};
 use crate::platform::auth::execute_dev_auth_action;
 use crate::platform::console;
 use crate::platform::live::{fetch_content_diff, fetch_media_diff};
@@ -62,6 +62,10 @@ impl From<&QueuedEdit> for RevisionPair {
 
 #[derive(Clone, Copy)]
 pub(super) struct RevisionArtifactController {
+    pub(super) load_reads: ReadSlot,
+    prefetch_reads: ReadSlot,
+    content_reads: ReadSlot,
+    media_reads: ReadSlot,
     pub(super) content: RwSignal<Artifact<ContentDiffReport>>,
     pub(super) media: RwSignal<Artifact<MediaDiffReport>>,
     diff_cache: RwSignal<HashMap<RevisionPair, ContentDiffReport>>,
@@ -87,6 +91,10 @@ pub(super) struct RevisionArtifactEffectsInput {
 
 pub(super) fn create_revision_artifact_controller() -> RevisionArtifactController {
     RevisionArtifactController {
+        load_reads: ReadSlot::new(),
+        prefetch_reads: ReadSlot::new(),
+        content_reads: ReadSlot::new(),
+        media_reads: ReadSlot::new(),
         content: RwSignal::new(Artifact::Empty),
         media: RwSignal::new(Artifact::Empty),
         diff_cache: RwSignal::new(HashMap::new()),
@@ -120,6 +128,7 @@ pub(in crate::pages::patrol) fn cache_initial_artifacts(
 }
 
 pub(super) fn prefetch_queue_diffs(view: &LiveOperatorView, artifacts: RevisionArtifactController) {
+    let read = artifacts.prefetch_reads.begin();
     let queue: Vec<_> = view.queue.iter().map(RevisionPair::from).collect();
     wasm_bindgen_futures::spawn_local(async move {
         for key in queue {
@@ -131,7 +140,13 @@ pub(super) fn prefetch_queue_diffs(view: &LiveOperatorView, artifacts: RevisionA
             {
                 continue;
             }
-            match fetch_content_diff(&key.wiki, key.rev, key.old).await {
+            let Some(result) = read
+                .run(fetch_content_diff(&key.wiki, key.rev, key.old))
+                .await
+            else {
+                return;
+            };
+            match result {
                 Ok(Some(report)) => {
                     artifacts.diff_cache.try_update(|cache| {
                         cache.entry(key).or_insert(report);
@@ -195,6 +210,8 @@ fn install_selected_diff_effect(
             return key;
         }
         let Some(key) = key else {
+            artifacts.content_reads.cancel();
+            artifacts.media_reads.cancel();
             artifacts.content.set(Artifact::Empty);
             artifacts.media.set(Artifact::Empty);
             return None;
@@ -207,6 +224,7 @@ fn install_selected_diff_effect(
 }
 
 fn select_content(artifacts: RevisionArtifactController, key: &RevisionPair) {
+    let read = artifacts.content_reads.begin();
     if let Some(diff) = artifacts
         .diff_cache
         .with_untracked(|cache| cache.get(key).cloned())
@@ -218,7 +236,12 @@ fn select_content(artifacts: RevisionArtifactController, key: &RevisionPair) {
     let ticket = Arc::new(());
     artifacts.content.set(Artifact::Loading(ticket.clone()));
     wasm_bindgen_futures::spawn_local(async move {
-        let result = fetch_content_diff(&key.wiki, key.rev, key.old).await;
+        let Some(result) = read
+            .run(fetch_content_diff(&key.wiki, key.rev, key.old))
+            .await
+        else {
+            return;
+        };
         finish_selected(
             artifacts.content,
             artifacts.diff_cache,
@@ -230,6 +253,7 @@ fn select_content(artifacts: RevisionArtifactController, key: &RevisionPair) {
 }
 
 fn select_media(artifacts: RevisionArtifactController, key: &RevisionPair) {
+    let read = artifacts.media_reads.begin();
     if let Some(media) = artifacts
         .media_cache
         .with_untracked(|cache| cache.get(key).cloned())
@@ -245,7 +269,12 @@ fn select_media(artifacts: RevisionArtifactController, key: &RevisionPair) {
     let ticket = Arc::new(());
     artifacts.media.set(Artifact::Loading(ticket.clone()));
     wasm_bindgen_futures::spawn_local(async move {
-        let result = fetch_media_diff(&key.wiki, key.rev, key.old).await;
+        let Some(result) = read
+            .run(fetch_media_diff(&key.wiki, key.rev, key.old))
+            .await
+        else {
+            return;
+        };
         finish_selected(artifacts.media, artifacts.media_cache, key, &ticket, result);
     });
 }
@@ -359,6 +388,10 @@ fn invalidate_current_diff(
     artifacts: RevisionArtifactController,
     rev_id: u64,
 ) {
+    // A prior queue load may include a stale initial diff as well as a
+    // separate prefetch. Retire both producers before evicting their data.
+    artifacts.load_reads.cancel();
+    artifacts.prefetch_reads.cancel();
     artifacts
         .diff_cache
         .try_update(|cache| cache.retain(|key, _| key.rev != rev_id));
@@ -389,8 +422,24 @@ fn set_hash_rev(rev_id: u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, Artifact};
+    use super::{Arc, Artifact, create_revision_artifact_controller, invalidate_current_diff};
+    use leptos::prelude::*;
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn invalidation_retires_both_paths_that_can_repopulate_a_diff() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let artifacts = create_revision_artifact_controller();
+            let load = artifacts.load_reads.begin();
+            let prefetch = artifacts.prefetch_reads.begin();
+            let (selected, _) = signal(None);
+            invalidate_current_diff(selected, artifacts, 10);
+            assert!(!load.is_current());
+            assert!(!prefetch.is_current());
+            assert!(artifacts.prefetch_reads.begin().is_current());
+        });
+    }
 
     #[wasm_bindgen_test]
     fn only_the_current_pending_request_can_complete_once() {

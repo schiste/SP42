@@ -1,5 +1,4 @@
 use super::eventstream_controller::MAX_QUEUE_EDITS;
-use crate::pages::concurrency::ReadSlot;
 use leptos::prelude::*;
 use sp42_core::QueuedEdit;
 use sp42_patrol::LiveOperatorView;
@@ -73,7 +72,7 @@ pub(super) fn create_patrol_load_controller(
     };
 
     let load_wiki_id = input.active_wiki_id.clone();
-    let reads = ReadSlot::new();
+    let reads = input.artifacts.load_reads;
     let load_action = Action::new_local(move |mode: &LoadMode| {
         let ticket = reads.begin();
         let mode = *mode;

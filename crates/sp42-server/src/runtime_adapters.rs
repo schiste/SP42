@@ -53,15 +53,16 @@ pub(crate) async fn auth_json<T: serde::de::DeserializeOwned>(
     serde_json::from_str(&body).map_err(|_| format!("{stage}: invalid response (HTTP {status})"))
 }
 
-pub(crate) fn init_tracing() {
+pub(crate) fn init_tracing() -> io::Result<()> {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("sp42_server=info,sp42_core=warn"));
 
-    let _ = tracing_subscriber::fmt()
+    tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(true)
         .with_ansi(false)
-        .try_init();
+        .try_init()
+        .map_err(io::Error::other)
 }
 
 #[derive(Clone)]
@@ -101,7 +102,14 @@ impl HttpClient for BearerHttpClient {
             builder.body(request.body).send().await
         }
         .map_err(|error| HttpClientError::Transport {
-            message: error.without_url().to_string(),
+            message: if error.is_timeout() {
+                "wiki request timed out"
+            } else if error.is_connect() {
+                "wiki connection failed"
+            } else {
+                "wiki request failed"
+            }
+            .into(),
         })?;
 
         let status = response.status().as_u16();
@@ -114,8 +122,8 @@ impl HttpClient for BearerHttpClient {
         let body = response
             .bytes()
             .await
-            .map_err(|error| HttpClientError::InvalidResponse {
-                message: error.without_url().to_string(),
+            .map_err(|_| HttpClientError::InvalidResponse {
+                message: format!("unreadable wiki response (HTTP {status})"),
             })?;
 
         Ok(HttpResponse {

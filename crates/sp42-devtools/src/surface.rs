@@ -428,7 +428,7 @@ pub fn render_dev_transport_lines(surface: &DevOperatorSurface) -> Vec<String> {
         transport_lines.push(format!(
             "action_workbench requests={} training_rows={}",
             workbench.requests.len(),
-            workbench.training_csv.lines().skip(1).count()
+            workbench.training_jsonl.lines().count()
         ));
     }
     if let Some(context) = &surface.context {

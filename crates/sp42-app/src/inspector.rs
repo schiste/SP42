@@ -75,7 +75,7 @@ pub fn render_review_workbench_lines(workbench: &ReviewWorkbench) -> Vec<String>
         ),
         format!(
             "training_csv_rows={}",
-            workbench.training_csv.lines().skip(1).count()
+            workbench.training_jsonl.lines().count()
         ),
     ];
 
@@ -319,7 +319,7 @@ mod tests {
             title: "Example".to_string(),
             requests: Vec::new(),
             training_jsonl: r#"{"rev_id":123}"#.to_string(),
-            training_csv: "rev_id,label\n123,rollback\n".to_string(),
+            training_csv: "rev_id,label\n123,\"rollback\nwith note\"\n".to_string(),
         };
 
         let lines = render_review_workbench_lines(&workbench);

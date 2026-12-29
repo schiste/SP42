@@ -85,16 +85,23 @@ pub(crate) fn validate_csrf_header(
     }
 }
 
+/// A storage write must retain the identity whose CSRF token was checked.
+/// No lock is held during upstream I/O and a later logout cannot switch bearers.
 pub(crate) async fn require_session_csrf(
     state: &AppState,
     headers: &HeaderMap,
-) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
-    let Some(session) = current_session_snapshot(state, headers, false).await else {
-        return Err(unauthorized_error(
-            "No authenticated bridge session is active.",
-        ));
-    };
-    validate_csrf_header(headers, &session)
+) -> Result<SessionSnapshot, (StatusCode, Json<serde_json::Value>)> {
+    let absent = || unauthorized_error("No authenticated bridge session is active.");
+    let session_id = session_cookie_value(headers).ok_or_else(absent)?;
+    let mut sessions = state.sessions.write().await;
+    let now = state.clock.now_ms();
+    prune_expired_sessions(&mut sessions, now);
+    let session = sessions.get_mut(&session_id).ok_or_else(absent)?;
+    let mut checked = snapshot(session_id, session);
+    validate_csrf_header(headers, &checked)?;
+    session.last_seen_at_ms = now;
+    checked.expires_at_ms = session.expires_at_ms();
+    Ok(checked)
 }
 
 pub(crate) fn auth_session_view_without_session(state: &AppState) -> OAuthSessionView {
@@ -304,7 +311,11 @@ pub(crate) async fn current_session_snapshot(
         session.last_seen_at_ms = current_time_ms;
     }
 
-    Some(SessionSnapshot {
+    Some(snapshot(session_id, session))
+}
+
+fn snapshot(session_id: String, session: &StoredSession) -> SessionSnapshot {
+    SessionSnapshot {
         session_id,
         username: session.username.clone(),
         scopes: session.scopes.clone(),
@@ -312,7 +323,7 @@ pub(crate) async fn current_session_snapshot(
         access_token: session.access_token.clone(),
         bridge_mode: session.bridge_mode.clone(),
         csrf_token: session.csrf_token.clone(),
-    })
+    }
 }
 
 pub(crate) async fn sessions_upstream_access_expiry(

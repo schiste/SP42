@@ -9,6 +9,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 #[derive(Eq, Hash, PartialEq)]
 enum Key {
     Open(String),
+    Audit { wiki_id: String, title: String },
     Mutation(Vec<u8>),
 }
 
@@ -79,6 +80,14 @@ impl OperationLocks {
             retryable: false,
         })?);
         Ok(permit)
+    }
+
+    pub(crate) async fn lock_audit(&self, wiki_id: &str, title: &str) -> Permit<'_> {
+        self.acquire(Key::Audit {
+            wiki_id: wiki_id.into(),
+            title: title.into(),
+        })
+        .await
     }
 
     pub(crate) async fn lock_open(&self, canonical_key: String) -> Permit<'_> {

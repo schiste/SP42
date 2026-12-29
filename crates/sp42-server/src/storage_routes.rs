@@ -27,7 +27,7 @@ use crate::{
     StorageDocumentRealmInput, StorageDocumentSavePayload, StoragePlanRequest,
     authenticated_wiki_context, load_storage_document_with_context, require_logical_storage_slug,
     required_csrf_token, resolve_logical_storage_document, resolved_wiki_config,
-    save_storage_document_with_context, storage_plan_input,
+    save_storage_document_with_context, storage_plan_input, wiki_context_for_token,
 };
 
 pub(crate) async fn get_storage_document(
@@ -53,7 +53,7 @@ pub(crate) async fn put_storage_document(
     headers: HeaderMap,
     Json(payload): Json<StorageDocumentSavePayload>,
 ) -> Result<Json<WikiStorageWriteOutcome>, (StatusCode, Json<serde_json::Value>)> {
-    require_session_csrf(&state, &headers).await?;
+    let session = require_session_csrf(&state, &headers).await?;
 
     let StorageDocumentSavePayload {
         document,
@@ -71,7 +71,7 @@ pub(crate) async fn put_storage_document(
         return Err(invalid_payload("document.title is required"));
     }
 
-    let context = authenticated_wiki_context(&state, &headers, &wiki_id).await?;
+    let context = wiki_context_for_token(&state, &wiki_id, session.access_token)?;
     let csrf_token = required_csrf_token(&context).await?;
     let request = WikiStorageWriteRequest {
         document: document.clone(),
@@ -117,18 +117,19 @@ pub(crate) async fn put_logical_storage_document(
         StorageDocumentRealmInput,
         StorageDocumentKindInput,
     )>,
-    Query(query): Query<LogicalStorageDocumentQuery>,
+    Query(mut query): Query<LogicalStorageDocumentQuery>,
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(payload): Json<LogicalStorageDocumentSavePayload>,
 ) -> Result<Json<LogicalStorageDocumentWriteView>, (StatusCode, Json<serde_json::Value>)> {
-    require_session_csrf(&state, &headers).await?;
+    let session = require_session_csrf(&state, &headers).await?;
+    query.username.get_or_insert(session.username);
 
     let document =
         resolve_logical_storage_document(&state, &headers, &wiki_id, &realm, &kind, &query)
             .await
             .map_err(|message| invalid_payload(&message))?;
-    let context = authenticated_wiki_context(&state, &headers, &wiki_id).await?;
+    let context = wiki_context_for_token(&state, &wiki_id, session.access_token)?;
     let csrf_token = required_csrf_token(&context).await?;
     let request = WikiStorageWriteRequest {
         document: document.clone(),
@@ -736,17 +737,7 @@ pub(crate) async fn append_public_audit_entry(
         },
     )
     .await?;
-    let resolved = load_or_bootstrap_public_storage_document(
-        &client,
-        &config,
-        document.clone(),
-        Some(session.username.as_str()),
-    )
-    .await?;
-    let PublicStorageDocumentData::AuditLedger(mut ledger) = resolved.payload else {
-        return Err("resolved public audit document did not decode as an audit ledger".to_string());
-    };
-    ledger.entries.push(PublicAuditLedgerEntry {
+    let candidate = PublicAuditLedgerEntry {
         timestamp_ms: entry.executed_at_ms,
         actor: session.username.clone(),
         action: payload.kind.label().to_string(),
@@ -762,37 +753,79 @@ pub(crate) async fn append_public_audit_entry(
         result: entry.result.clone(),
         error: entry.error.clone(),
         heuristic_reasoning: audit_heuristic_reasoning_from_summary(entry.summary.as_deref()),
-    });
-    let csrf_token = execute_fetch_token(&client, &config, TokenKind::Csrf)
-        .await
-        .map_err(|error| format!("csrf token fetch failed: {error}"))?;
-    save_wiki_storage_document(
+    };
+    let _turn = state
+        .operations
+        .lock_audit(&payload.wiki_id, &document.title)
+        .await;
+    let resolved = load_or_bootstrap_public_storage_document(
         &client,
         &config,
-        &WikiStorageWriteRequest {
-            document,
-            human_summary: public_document_human_summary(&PublicStorageDocumentData::AuditLedger(
-                ledger.clone(),
-            )),
-            data: PublicStorageDocumentData::AuditLedger(ledger)
-                .into_json_value()
-                .map_err(|error| error.to_string())?,
-            token: csrf_token,
-            baserevid: resolved.loaded.revision_id,
+        document,
+        Some(session.username.as_str()),
+    )
+    .await?;
+    let summary = format!(
+        "Record SP42 {} on rev {}",
+        payload.kind.label(),
+        payload.rev_id
+    );
+    commit_audit_entry(&client, &config, resolved, &candidate, &summary).await
+}
+
+async fn commit_audit_entry(
+    client: &BearerHttpClient,
+    config: &WikiConfig,
+    mut resolved: ResolvedPublicStorageDocument,
+    candidate: &PublicAuditLedgerEntry,
+    summary: &str,
+) -> Result<(), String> {
+    // The local queue cannot exclude edits made by other servers. Only a
+    // definite conflict is safe to retry. Never replay a transport failure.
+    let mut retries = 2;
+    loop {
+        let base = resolved
+            .loaded
+            .revision_id
+            .filter(|revision| *revision > 0)
+            .ok_or_else(|| "audit document has no base revision".to_owned())?;
+        if !resolved.loaded.exists || resolved.loaded.envelope.is_none() {
+            return Err("audit document has no readable content".into());
+        }
+        let PublicStorageDocumentData::AuditLedger(mut ledger) = resolved.payload else {
+            return Err("resolved public audit document did not decode as an audit ledger".into());
+        };
+        ledger.entries.push(candidate.clone());
+        let next = PublicStorageDocumentData::AuditLedger(ledger);
+        let token = execute_fetch_token(client, config, TokenKind::Csrf)
+            .await
+            .map_err(|error| format!("csrf token fetch failed: {error}"))?;
+        let request = WikiStorageWriteRequest {
+            document: resolved.document.clone(),
+            human_summary: public_document_human_summary(&next),
+            data: next.into_json_value().map_err(|error| error.to_string())?,
+            token,
+            baserevid: Some(base),
             tags: Vec::new(),
             watchlist: None,
             create_only: FlagState::Disabled,
             minor: FlagState::Disabled,
-            summary: Some(format!(
-                "Record SP42 {} on rev {}",
-                payload.kind.label(),
-                payload.rev_id
-            )),
-        },
-    )
-    .await
-    .map(|_| ())
-    .map_err(|error| error.to_string())
+            summary: Some(summary.to_owned()),
+        };
+        match save_wiki_storage_document(client, config, &request).await {
+            Ok(_) => return Ok(()),
+            Err(sp42_core::WikiStorageError::Conflict { .. }) if retries > 0 => {
+                retries -= 1;
+                resolved.loaded =
+                    load_wiki_storage_document(client, config, &resolved.document.title)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                (resolved.payload, resolved.defaulted) =
+                    public_payload_for_loaded_document(&resolved.document, &resolved.loaded)?;
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
 }
 
 fn audit_heuristic_reasoning_from_summary(
@@ -908,12 +941,13 @@ pub(crate) async fn get_public_storage_document(
 
 pub(crate) async fn put_public_storage_document(
     Path((wiki_id, kind)): Path<(String, PublicStorageDocumentRouteKind)>,
-    Query(query): Query<PublicStorageDocumentQuery>,
+    Query(mut query): Query<PublicStorageDocumentQuery>,
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(payload): Json<PublicStorageDocumentSavePayload>,
 ) -> Result<Json<PublicStorageDocumentWriteView>, (StatusCode, Json<serde_json::Value>)> {
-    require_session_csrf(&state, &headers).await?;
+    let session = require_session_csrf(&state, &headers).await?;
+    query.username.get_or_insert(session.username);
 
     let document = resolve_public_storage_document(&state, &headers, &wiki_id, &kind, &query)
         .await
@@ -923,7 +957,7 @@ pub(crate) async fn put_public_storage_document(
         .ensure_matches_document_kind(&document.kind)
         .map_err(|error| invalid_payload(&error.to_string()))?;
 
-    let context = authenticated_wiki_context(&state, &headers, &wiki_id).await?;
+    let context = wiki_context_for_token(&state, &wiki_id, session.access_token)?;
     let csrf_token = required_csrf_token(&context).await?;
 
     let json_data = payload

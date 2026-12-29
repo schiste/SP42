@@ -1505,6 +1505,184 @@ fn public_base_url_rejects_non_local_host_without_override() {
     assert!(error.contains("SP42_PUBLIC_BASE_URL"));
 }
 
+#[derive(Default)]
+struct VersionedLedger {
+    content: Option<String>,
+    revision: u64,
+    appends: usize,
+    rejection: Option<&'static str>,
+}
+
+impl VersionedLedger {
+    fn read(&self) -> serde_json::Value {
+        let page = if let Some(content) = &self.content {
+            serde_json::json!({"title":"Ledger","revisions":[{
+                "revid":self.revision,"slots":{"main":{"content":content}}
+            }]})
+        } else {
+            serde_json::json!({"title":"Ledger","missing":true})
+        };
+        serde_json::json!({"query":{"pages":[page]}})
+    }
+
+    fn write(&mut self, form: &str) -> serde_json::Value {
+        let text = decoded_form_field(form, "text").expect("ledger body");
+        if self.content.is_none() {
+            assert_eq!(decoded_form_field(form, "createonly").as_deref(), Some("1"));
+        } else {
+            self.appends += 1;
+            let base = decoded_form_field(form, "baserevid").expect("CAS base");
+            assert_eq!(base, self.revision.to_string());
+            if let Some(code) = self.rejection {
+                return serde_json::json!({"error":{"code":code}});
+            }
+            if self.appends == 1 {
+                // A competing server committed an independent entry after this reader loaded.
+                let mut envelope =
+                    sp42_core::parse_wiki_storage_payload_envelope(&text).expect("ledger");
+                envelope.data["document"]["entries"][0]["rev_id"] = serde_json::json!(11);
+                let body = serde_json::to_string(&envelope).expect("external ledger");
+                self.content = Some(format!("<!-- SP42:BEGIN -->\n{body}\n<!-- SP42:END -->"));
+                self.revision += 1;
+                return serde_json::json!({"error":{"code":"editconflict"}});
+            }
+        }
+        self.revision += 1;
+        self.content = Some(text);
+        serde_json::json!({"edit":{"result":"Success","newrevid":self.revision}})
+    }
+}
+
+async fn append_test_audit(
+    state: &AppState,
+    session: &crate::state::SessionSnapshot,
+    rev_id: u64,
+) -> Result<(), String> {
+    let mut payload = inline_edit_request(None, Some("word".into()), Some("updated".into()));
+    payload.rev_id = rev_id;
+    let entry = ActionExecutionLogEntry {
+        executed_at_ms: 10,
+        wiki_id: payload.wiki_id.clone(),
+        kind: payload.kind,
+        rev_id,
+        title: payload.title.clone(),
+        target_user: None,
+        summary: None,
+        accepted: true,
+        http_status: Some(200),
+        api_code: None,
+        retryable: false,
+        warnings: vec![],
+        result: Some("saved".into()),
+        response_preview: None,
+        error: None,
+    };
+    crate::storage_routes::append_public_audit_entry(
+        state,
+        &HeaderMap::new(),
+        session,
+        &payload,
+        &entry,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn ten_audit_appends_merge_an_external_conflict_and_reject_a_missing_base() {
+    let ledger = Arc::new(std::sync::Mutex::new(VersionedLedger::default()));
+    let shared = ledger.clone();
+    let mock = Router::new().fallback(
+        move |headers: HeaderMap, uri: axum::http::Uri, form: String| {
+            let shared = shared.clone();
+            async move {
+                assert_eq!(
+                    headers[axum::http::header::AUTHORIZATION],
+                    "Bearer test-token"
+                );
+                let mut ledger = shared.lock().expect("ledger");
+                Json(
+                    if uri
+                        .query()
+                        .is_some_and(|query| query.contains("meta=tokens"))
+                    {
+                        serde_json::json!({"query":{"tokens":{"csrftoken":"fixture"}}})
+                    } else if form.is_empty() {
+                        ledger.read()
+                    } else {
+                        ledger.write(&form)
+                    },
+                )
+            }
+        },
+    );
+    let (base, server) = spawn_test_server(mock).await;
+    let mut state = test_state();
+    state.capability_targets.api_url = Some(format!("{base}/w/api.php"));
+    let id = install_edit_session(&state).await;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        axum::http::header::COOKIE,
+        session_cookie_header(&id).parse().expect("cookie"),
+    );
+    headers.insert(CSRF_HEADER_NAME, "csrf-token".parse().expect("csrf"));
+    let session = crate::session_runtime::require_session_csrf(&state, &headers)
+        .await
+        .expect("verified");
+    state.sessions.write().await.clear();
+    let context = crate::wiki_context_for_token(&state, "frwiki", session.access_token.clone())
+        .expect("pinned");
+    assert_eq!(
+        crate::required_csrf_token(&context)
+            .await
+            .expect("authenticated"),
+        "fixture"
+    );
+    let results =
+        futures::future::join_all((1..=10).map(|rev| append_test_audit(&state, &session, rev)))
+            .await;
+    for result in results {
+        result.expect("committed");
+    }
+    {
+        let mut ledger = ledger.lock().expect("ledger");
+        assert_eq!(ledger.appends, 11);
+        let envelope =
+            sp42_core::parse_wiki_storage_payload_envelope(ledger.content.as_ref().expect("saved"))
+                .expect("ledger");
+        let mut ids = envelope.data["document"]["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .map(|entry| entry["rev_id"].as_u64().expect("revision"))
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, (1..=11).collect::<Vec<_>>());
+        ledger.revision = 0;
+    }
+    let error = append_test_audit(&state, &session, 12)
+        .await
+        .expect_err("missing base");
+    assert!(error.contains("base revision"));
+    assert_eq!(ledger.lock().expect("ledger").appends, 11);
+    // Retry an explicit revision conflict twice. Any other rejection stops immediately.
+    for (code, expected_writes) in [("editconflict", 3), ("maxlag", 1)] {
+        let start = {
+            let mut ledger = ledger.lock().expect("ledger");
+            ledger.revision = 12;
+            ledger.rejection = Some(code);
+            ledger.appends
+        };
+        append_test_audit(&state, &session, 12)
+            .await
+            .expect_err("rejected");
+        assert_eq!(
+            ledger.lock().expect("ledger").appends - start,
+            expected_writes
+        );
+    }
+    server.abort();
+}
+
 #[tokio::test]
 async fn action_history_route_returns_recorded_entries() {
     let state = test_state();

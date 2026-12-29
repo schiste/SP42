@@ -362,6 +362,14 @@ async fn authenticated_wiki_context(
     let access_token = access_token_for_request(state, headers)
         .await
         .ok_or_else(|| unauthorized_error("No authenticated Wikimedia session is active."))?;
+    wiki_context_for_token(state, wiki_id, access_token)
+}
+
+fn wiki_context_for_token(
+    state: &AppState,
+    wiki_id: &str,
+    access_token: String,
+) -> Result<AuthenticatedWikiContext, (StatusCode, Json<serde_json::Value>)> {
     let config =
         resolved_wiki_config(state, wiki_id).map_err(|message| invalid_payload(&message))?;
     Ok(AuthenticatedWikiContext {
@@ -619,13 +627,15 @@ async fn storage_plan_input(
     wiki_id: &str,
     request: StoragePlanRequest,
 ) -> Result<WikiStoragePlanInput, String> {
-    let session = current_session_snapshot(state, headers, false).await;
-    let username = request
-        .username_override
-        .or_else(|| session.as_ref().map(|session| session.username.clone()))
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "username is required via query or authenticated session".to_string())?;
+    let username = match request.username_override {
+        Some(username) => Some(username),
+        None => current_session_snapshot(state, headers, false)
+            .await
+            .map(|session| session.username),
+    }
+    .map(|value| value.trim().to_string())
+    .filter(|value| !value.is_empty())
+    .ok_or_else(|| "username is required via query or authenticated session".to_string())?;
     let shared_owner_username = request
         .shared_owner_username_override
         .unwrap_or_else(|| username.clone());

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use crate::pages::concurrency::MutationSlot;
 use crate::pages::{accepted_notice, refusal_detail};
 use leptos::prelude::*;
 use sp42_core::{EditorIdentity, QueuedEdit, SessionActionExecutionRequest, SessionActionKind};
@@ -10,21 +11,23 @@ use crate::platform::auth::execute_dev_auth_action;
 use crate::platform::console;
 
 pub(super) struct PatrolActionController {
-    pub(super) set_action_trigger: WriteSignal<Option<SessionActionKind>>,
+    pub(super) submit_action: Callback<SessionActionKind>,
     pub(super) set_skip_trigger: WriteSignal<bool>,
     pub(super) action_pending: Memo<bool>,
     pub(super) action_status: ReadSignal<String>,
     pub(super) set_action_status: WriteSignal<String>,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct PatrolActionControllerInput {
+    pub(super) writes: MutationSlot,
     pub(super) view_data: ReadSignal<Option<LiveOperatorView>>,
     pub(super) selected_edit: ReadSignal<Option<QueuedEdit>>,
     pub(super) review_note: ReadSignal<String>,
     pub(super) set_review_note: WriteSignal<String>,
     pub(super) group_rev_ids: ReadSignal<HashMap<u64, Vec<u64>>>,
     pub(super) queue: Memo<Vec<QueuedEdit>>,
-    pub(super) all_edits: ReadSignal<Vec<QueuedEdit>>,
+    pub(super) selected_rev_id: ReadSignal<Option<u64>>,
     pub(super) set_all_edits: WriteSignal<Vec<QueuedEdit>>,
     pub(super) selected_index: Memo<usize>,
     pub(super) set_selected_rev_id: WriteSignal<Option<u64>>,
@@ -34,25 +37,11 @@ pub(super) struct PatrolActionControllerInput {
 pub(super) fn create_patrol_action_controller(
     input: PatrolActionControllerInput,
 ) -> PatrolActionController {
-    let (action_trigger, set_action_trigger) = signal(None::<SessionActionKind>);
     let (skip_trigger, set_skip_trigger) = signal(false);
     let (action_status, set_action_status) = signal(String::new());
 
-    let action_pending = install_action_effect(
-        input.view_data,
-        input.selected_edit,
-        input.review_note,
-        input.set_review_note,
-        input.group_rev_ids,
-        input.queue,
-        input.all_edits,
-        input.set_all_edits,
-        input.set_selected_rev_id,
-        input.reload_after_action,
-        action_trigger,
-        set_action_trigger,
-        set_action_status,
-    );
+    let action_pending = Memo::new(move |_| input.writes.pending());
+    let submit_action = Callback::new(move |kind| submit(input, kind, set_action_status));
     install_skip_effect(
         skip_trigger,
         set_skip_trigger,
@@ -62,7 +51,7 @@ pub(super) fn create_patrol_action_controller(
     );
 
     PatrolActionController {
-        set_action_trigger,
+        submit_action,
         set_skip_trigger,
         action_pending,
         action_status,
@@ -70,84 +59,64 @@ pub(super) fn create_patrol_action_controller(
     }
 }
 
-#[allow(clippy::too_many_arguments)] // https://github.com/schiste/SP42/issues/182
-fn install_action_effect(
-    view_data: ReadSignal<Option<LiveOperatorView>>,
-    selected_edit: ReadSignal<Option<QueuedEdit>>,
-    review_note: ReadSignal<String>,
-    set_review_note: WriteSignal<String>,
-    group_rev_ids: ReadSignal<HashMap<u64, Vec<u64>>>,
-    queue: Memo<Vec<QueuedEdit>>,
-    all_edits: ReadSignal<Vec<QueuedEdit>>,
-    set_all_edits: WriteSignal<Vec<QueuedEdit>>,
-    set_selected_rev_id: WriteSignal<Option<u64>>,
-    reload_after_action: Action<LoadMode, ()>,
-    action_trigger: ReadSignal<Option<SessionActionKind>>,
-    set_action_trigger: WriteSignal<Option<SessionActionKind>>,
+fn submit(
+    input: PatrolActionControllerInput,
+    kind: SessionActionKind,
     set_action_status: WriteSignal<String>,
-) -> Memo<bool> {
-    let execute_action = Action::new_local(move |kind: &SessionActionKind| {
-        let kind = *kind;
-        async move {
-            let Some(view) = view_data.get() else {
-                set_action_status.set("Wait for the queue to load before taking an action.".into());
-                return;
-            };
-            let Some(edit) = selected_edit.get_untracked() else {
-                set_action_status.set("Select an edit before taking an action.".into());
-                return;
-            };
+) {
+    // Capture the displayed revision, group and draft in the input event itself.
+    let Some(permit) = input.writes.claim() else {
+        return;
+    };
+    let Some(view) = input.view_data.get_untracked() else {
+        set_action_status.set("Wait for the queue to load before taking an action.".into());
+        return;
+    };
+    let Some(edit) = input
+        .selected_edit
+        .get_untracked()
+        .filter(|edit| Some(edit.event.rev_id) == input.selected_rev_id.get_untracked())
+    else {
+        set_action_status.set("Select an edit before taking an action.".into());
+        return;
+    };
+    let note = input.review_note.get_untracked();
+    let request = build_action_request(&view, &edit, kind, &note, &input.group_rev_ids);
+    log_action_request(&request, &edit);
 
-            let request = build_action_request(&view, &edit, kind, &review_note, &group_rev_ids);
-            log_action_request(&request, &edit);
-
-            match execute_dev_auth_action(&request).await {
-                Ok(response) if response.accepted => {
-                    set_action_status.set(accepted_notice(
-                        format!("{} accepted for rev {}", kind.label(), edit.event.rev_id),
-                        &response.warnings,
-                    ));
-                    remove_accepted_edit(
-                        &edit,
-                        &queue,
-                        &group_rev_ids,
-                        &all_edits,
-                        set_all_edits,
-                        set_selected_rev_id,
-                    );
-                    set_review_note.set(String::new());
-                    reload_after_action.dispatch_local(LoadMode::Refresh);
-                }
-                Ok(response) => {
-                    set_action_status.set(format!(
-                        "{} rejected: {}",
-                        kind.label(),
-                        refusal_detail(
-                            response.message.as_deref(),
-                            response.api_code.as_deref(),
-                            &response.warnings
-                        )
-                    ));
-                }
-                Err(error) => {
-                    // A 401 here re-gates to login via the global unauthorized
-                    // handler (platform/http.rs); no per-page session retry. Codex #90.
-                    set_action_status.set(format!("Action error: {error}"));
-                }
+    wasm_bindgen_futures::spawn_local(async move {
+        let _permit = permit;
+        let result = execute_dev_auth_action(&request).await;
+        if set_action_status.is_disposed() {
+            return;
+        }
+        match result {
+            Ok(response) if response.accepted => {
+                set_action_status.set(accepted_notice(
+                    format!("{} accepted for rev {}", kind.label(), request.rev_id),
+                    &response.warnings,
+                ));
+                remove_accepted_edit(input, &request, &note);
+                input.reload_after_action.dispatch_local(LoadMode::Refresh);
+            }
+            Ok(response) => {
+                set_action_status.set(format!(
+                    "{} rejected: {}",
+                    kind.label(),
+                    refusal_detail(
+                        response.message.as_deref(),
+                        response.api_code.as_deref(),
+                        &response.warnings
+                    )
+                ));
+            }
+            Err(error) => {
+                // A 401 here re-gates to login via the global unauthorized
+                // handler (platform/http.rs); no per-page session retry. Codex #90.
+                set_action_status.set(format!("Action error: {error}"));
             }
         }
     });
-
-    let pending = execute_action.pending();
-    Effect::new(move |_| {
-        if let Some(kind) = action_trigger.get() {
-            set_action_trigger.set(None);
-            if !pending.get_untracked() {
-                execute_action.dispatch_local(kind);
-            }
-        }
-    });
-    pending
 }
 
 fn install_skip_effect(
@@ -173,7 +142,7 @@ fn build_action_request(
     view: &LiveOperatorView,
     edit: &QueuedEdit,
     kind: SessionActionKind,
-    review_note: &ReadSignal<String>,
+    review_note: &str,
     group_rev_ids: &ReadSignal<HashMap<u64, Vec<u64>>>,
 ) -> SessionActionExecutionRequest {
     SessionActionExecutionRequest {
@@ -204,8 +173,7 @@ fn target_user(performer: &EditorIdentity) -> Option<String> {
     }
 }
 
-fn action_summary(review_note: &ReadSignal<String>) -> String {
-    let note = review_note.get();
+fn action_summary(note: &str) -> String {
     if note.is_empty() {
         "SP42".to_string()
     } else {
@@ -224,15 +192,12 @@ fn log_action_request(request: &SessionActionExecutionRequest, edit: &QueuedEdit
 }
 
 fn remove_accepted_edit(
-    edit: &QueuedEdit,
-    queue: &Memo<Vec<QueuedEdit>>,
-    group_rev_ids: &ReadSignal<HashMap<u64, Vec<u64>>>,
-    all_edits: &ReadSignal<Vec<QueuedEdit>>,
-    set_all_edits: WriteSignal<Vec<QueuedEdit>>,
-    set_selected_rev_id: WriteSignal<Option<u64>>,
+    input: PatrolActionControllerInput,
+    request: &SessionActionExecutionRequest,
+    submitted_note: &str,
 ) {
-    let current_queue = queue.get_untracked();
-    let acted_rev = edit.event.rev_id;
+    let acted_rev = request.rev_id;
+    let current_queue = input.queue.get_untracked();
     let next_rev = current_queue
         .iter()
         .skip_while(|candidate| candidate.event.rev_id != acted_rev)
@@ -246,16 +211,38 @@ fn remove_accepted_edit(
         })
         .map(|candidate| candidate.event.rev_id);
 
-    let revs_to_remove = group_rev_ids
-        .get_untracked()
-        .get(&acted_rev)
-        .cloned()
-        .unwrap_or_else(|| vec![acted_rev]);
-    let mut edits = all_edits.get_untracked();
-    edits.retain(|candidate| !revs_to_remove.contains(&candidate.event.rev_id));
-    set_all_edits.set(edits);
-    set_selected_rev_id.set(next_rev);
-    console::debug(&format!(
-        "[SP42] removed rev {acted_rev}, next → {next_rev:?}"
-    ));
+    let submitted = request
+        .batch_rev_ids
+        .as_deref()
+        .unwrap_or(std::slice::from_ref(&acted_rev));
+    input.set_all_edits.update(|edits| {
+        edits.retain(|candidate| !submitted.contains(&candidate.event.rev_id));
+    });
+    if input.selected_rev_id.get_untracked() == Some(acted_rev) {
+        input.set_selected_rev_id.set(next_rev);
+        input
+            .set_review_note
+            .update(|note| clear_submitted_note(note, submitted_note));
+    }
+}
+
+fn clear_submitted_note(note: &mut String, submitted: &str) {
+    if note == submitted {
+        note.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn only_a_matching_submitted_draft_is_cleared() {
+        let mut note = String::from("new draft");
+        clear_submitted_note(&mut note, "old draft");
+        assert_eq!(note, "new draft");
+        clear_submitted_note(&mut note, "new draft");
+        assert!(note.is_empty());
+    }
 }

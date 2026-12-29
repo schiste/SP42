@@ -534,7 +534,7 @@ pub(super) fn ActionFooter(
     set_review_note: WriteSignal<String>,
     has_selection: Memo<bool>,
     action_pending: Memo<bool>,
-    set_action_trigger: WriteSignal<Option<SessionActionKind>>,
+    submit_action: Callback<SessionActionKind>,
     set_skip_trigger: WriteSignal<bool>,
 ) -> impl IntoView {
     view! {
@@ -573,7 +573,7 @@ pub(super) fn ActionFooter(
                             capabilities=capabilities
                             has_selection=Signal::derive(move || has_selection.get())
                             action_pending=Signal::derive(move || action_pending.get())
-                            on_action=set_action_trigger
+                            on_action=submit_action
                             on_skip=set_skip_trigger
                         />
                     }

@@ -24,7 +24,11 @@ pub(crate) async fn read_page(
 ) -> Result<(WikitextPageRef, Vec<ParsoidBlock>), ActionError> {
     if page.rev_id == 0 {
         // Only the configured wiki API receives the session's bearer.
-        let client = BearerHttpClient::new(state.http_client.clone(), session.access_token.clone());
+        let client = BearerHttpClient::new(state.http_client.clone(), session.access_token.clone())
+            .on_denial(crate::session_runtime::revoke_grant(
+                &session.capability_cache,
+                &config.wiki_id,
+            ));
         page.rev_id = fetch_latest_revid(&client, config, &page.title).await?;
     }
     let blocks = state

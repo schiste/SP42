@@ -34,6 +34,14 @@ pub(crate) async fn auth_json<T: serde::de::DeserializeOwned>(
     request: reqwest::RequestBuilder,
     stage: &'static str,
 ) -> Result<T, String> {
+    auth_json_scoped(request, stage, &|| {}).await
+}
+
+pub(crate) async fn auth_json_scoped<T: serde::de::DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+    stage: &'static str,
+    on_denial: &(dyn Fn() + Send + Sync),
+) -> Result<T, String> {
     let response = request.send().await.map_err(|error| {
         let reason = if error.is_timeout() {
             "timed out"
@@ -46,11 +54,17 @@ pub(crate) async fn auth_json<T: serde::de::DeserializeOwned>(
     })?;
     let status = response.status();
     if !status.is_success() {
+        if denied_status(status) {
+            on_denial();
+        }
         return Err(format!("{stage} returned HTTP {status}"));
     }
     let body = read_bounded(response, AUTH_BODY_BYTES)
         .await
         .map_err(|_| format!("{stage}: unreadable response (HTTP {status})"))?;
+    if revoked_grant(&body) {
+        on_denial();
+    }
     serde_json::from_slice(&body).map_err(|_| format!("{stage}: invalid response (HTTP {status})"))
 }
 
@@ -88,12 +102,13 @@ impl BearerHttpClient {
         self.on_denial = Some(Arc::new(callback));
         self
     }
+}
 
-    fn invalidate_grant(&self) {
-        if let Some(callback) = &self.on_denial {
-            callback();
-        }
-    }
+pub(crate) fn denied_status(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+    )
 }
 
 fn revoked_grant(body: &[u8]) -> bool {
@@ -104,6 +119,15 @@ fn revoked_grant(body: &[u8]) -> bool {
     #[derive(serde::Deserialize)]
     struct ApiError {
         code: String,
+    }
+
+    // Skip a second JSON parse for ordinary documents. An ASCII error key
+    // could also contain Unicode escapes, so let serde check those as well.
+    if let Ok(text) = std::str::from_utf8(body)
+        && !text.contains(r#""error""#)
+        && !text.contains(r"\u00")
+    {
+        return false;
     }
 
     // Only the API error code is authoritative. A page may mention these
@@ -131,6 +155,28 @@ fn revoked_grant(body: &[u8]) -> bool {
                 | "noedit"
         )
     })
+}
+
+/// Return the original bytes so each consumer retains its own error contract.
+/// Inspect large revision bodies on the same bounded pool as their decoders.
+pub(crate) async fn observe_wiki_body(
+    body: Vec<u8>,
+    on_denial: &(dyn Fn() + Send + Sync),
+) -> Result<Vec<u8>, &'static str> {
+    let large = body.len() > 64 * 1024;
+    let inspect = move || {
+        let denied = revoked_grant(&body);
+        (body, denied)
+    };
+    let (body, denied) = if large {
+        crate::cpu::run(inspect).await?
+    } else {
+        inspect()
+    };
+    if denied {
+        on_denial();
+    }
+    Ok(body)
 }
 
 #[async_trait]
@@ -166,10 +212,10 @@ impl HttpClient for BearerHttpClient {
         })?;
 
         let status = response.status().as_u16();
-        let denied = matches!(status, 401 | 403);
-        if denied {
+        let denied = denied_status(response.status());
+        if denied && let Some(callback) = &self.on_denial {
             // Even an unreadable denial retires the grant.
-            self.invalidate_grant();
+            callback();
         }
         let mut headers = BTreeMap::new();
         for (key, value) in response.headers() {
@@ -177,14 +223,17 @@ impl HttpClient for BearerHttpClient {
                 headers.insert(key.to_string(), value.to_string());
             }
         }
-        let body = read_bounded(response, DOCUMENT_BODY_BYTES)
+        let unreadable = || HttpClientError::InvalidResponse {
+            message: format!("unreadable wiki response (HTTP {status})"),
+        };
+        let mut body = read_bounded(response, DOCUMENT_BODY_BYTES)
             .await
-            .map_err(|_| HttpClientError::InvalidResponse {
-                message: format!("unreadable wiki response (HTTP {status})"),
-            })?;
+            .map_err(|_| unreadable())?;
 
-        if !denied && self.on_denial.is_some() && revoked_grant(&body) {
-            self.invalidate_grant();
+        if !denied && let Some(callback) = &self.on_denial {
+            body = observe_wiki_body(body, callback.as_ref())
+                .await
+                .map_err(|_| unreadable())?;
         }
         Ok(HttpResponse {
             status,
@@ -219,11 +268,26 @@ mod tests {
             r#"{"edit":{"result":"Success"}}"#,
             r#"{"error":{"code":"editconflict"}}"#,
             r#"{"warnings":{"code":"blocked"}}"#,
+            r#"{"query":{"error":{"code":"blocked"}}}"#,
             "permissiondenied",
             r#"{"error":{"code":"maxlag"}}"#,
         ] {
             assert!(!revoked_grant(body.as_bytes()));
         }
+        assert!(revoked_grant(br#"{"\u0065rror":{"code":"readapidenied"}}"#));
+    }
+
+    #[tokio::test]
+    async fn large_body_observation_preserves_bytes_and_checks_the_whole_envelope() {
+        let calls = AtomicUsize::new(0);
+        let observe = || {
+            calls.fetch_add(1, Ordering::SeqCst);
+        };
+        let mut bytes = vec![b' '; 96 * 1024];
+        bytes.extend_from_slice(br#"{"error":{"code":"readapidenied"}}"#);
+        let returned = observe_wiki_body(bytes.clone(), &observe).await.unwrap();
+        assert_eq!(returned, bytes);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

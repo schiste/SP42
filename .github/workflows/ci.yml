@@ -87,6 +87,17 @@ jobs:
           python3 scripts/check-dependency-usage.py --self-test
           python3 scripts/check-dependency-usage.py
           ./scripts/check-wasm-size.sh --self-test
+      - name: Check configuration and secret isolation
+        run: |
+          python3 scripts/check-config.py --self-test
+          python3 scripts/check-config.py
+          file=gitleaks_8.28.0_linux_x64.tar.gz
+          curl --retry 3 -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v8.28.0/$file" -o "$RUNNER_TEMP/$file"
+          echo "a65b5253807a68ac0cafa4414031fd740aeb55f54fb7e55f386acb52e6a840eb  $RUNNER_TEMP/$file" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/$file" -C "$RUNNER_TEMP" gitleaks
+          export PATH="$RUNNER_TEMP:$PATH"
+          scripts/check-secrets.sh --self-test
+          scripts/check-secrets.sh
       - name: Install pinned toolchain (rust-toolchain.toml)
         run: rustup show
       - name: Cache cargo + target
@@ -147,7 +158,14 @@ jobs:
         with:
           tool: trunk
       - name: Build optimized web bundle
-        run: ./scripts/build-web-release.sh
+        run: |
+          canary=SP42_PRIVATE_INGRESS_CANARY
+          export SP42_INFERENCE_TOKEN="$canary"
+          export WIKIMEDIA_CLIENT_APPLICATION_SECRET="$canary"
+          export WIKIMEDIA_ACCESS_TOKEN="$canary"
+          ./scripts/build-web-release.sh
+      - name: Check release for private settings
+        run: python3 scripts/check-config.py --dist target/dist/sp42-app
       - name: Browser dependency check
         run: python3 scripts/check-dependency-usage.py --browser-tree
       - name: Wasm size ceiling

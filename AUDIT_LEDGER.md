@@ -13,7 +13,7 @@ Green topics go directly to a worker. For Yellow topics, scope each turn to one 
 
 ## Wave 2 · Trust and architectural boundaries
 
-- [ ] #11 Configuration hygiene and secret isolation — Green · A recorded
+- [ ] #11 Configuration hygiene and secret isolation — Green · A–D verified locally for host and browser, Tauri CI and merge pending
 - [ ] #5 Type safety and boundary validation — Green
 - [ ] #12 Redundant defensive checks — Green
 - [ ] #14 Architectural layer violations — Red
@@ -212,3 +212,15 @@ Exclude build metadata, smoke tests, public Wikimedia client IDs, deliberate pro
 
 - The initial source check identified 30 environment reads and sensitive trace fields in 0.19 s. A scan of the packaged release flagged private setting names in two setup messages in 0.14 s. They were instructions, with no evidence of an embedded value. Synthetic tests include an unauthorized browser build variable, a credential trace, and a binary file containing a private prefix.
 - Gitleaks checks a temporary copy of tracked files including working tree edits. The negative control uses a synthetic pattern and a distinct failure code. This check covers the current snapshot, not Git history.
+
+### #11 C · Changes
+
+- Moved public OAuth build inputs to browser config, changed setup guidance to omit private variable names, removed raw callback parameters and restricted window diagnostics. On successful save, clear submitted credentials only when the operator has not since edited them. Validate desktop endpoint URLs before injection.
+- Moved inference and source-fetch settings to native config modules. The CLI and MCP share their respective parsers. Only the exact value `1` opts into private-address fetching. Errors omit remote bodies, query strings and provider data. Redacted credential-bearing Debug output while retaining the public field types and Serde representation.
+- Server startup now validates supervisor settings, endpoint overrides and optional citation clients before binding. Absence of both required inference variables keeps verification disabled with the existing 503 path. Partial inference configuration now fails fast. Paths are read once. The configured callback base takes priority over loopback fallback and forwarded schemes are constrained. Removed session identifiers and free-form coordination data from logs.
+- Tests use explicit disabled verification in fixtures rather than changing the process environment. The isolated MCP child inherits the coverage output path only. CI checks the Gitleaks archive digest and sends synthetic private settings into the browser build for detection in the release scan.
+
+### #11 D · Verification and review
+
+- Passed the workspace build, Clippy, formatting, 1,262 host tests and 92 Wasm tests. One live inference test still requires credentials. Seven invalid startup scenarios failed before bind without echoing the sentinel. Reviewed authentication ordering, public route and Serde contracts, success-only credential clearing and absence of raw upstream errors. Checked 18 credential-bearing Debug implementations. Individual configuration errors now use safe descriptions.
+- The source and built artifact checks now report zero in 0.23 s and 0.10 s. Gitleaks detected its synthetic token and passed the tracked snapshot in 1.68 s on a warm run. Under concurrent compilation the full snapshot scan took 4.54 s. The separate syntax checks remain below two seconds. Trunk produced 1,790,164 raw and 677,009 gzip bytes. Six Chromium paths passed with local fixtures. Native Tauri needs the GitHub Linux build environment.

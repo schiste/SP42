@@ -154,6 +154,7 @@ pub(crate) async fn complete_auth_callback(
         &state.local_oauth.status(),
         &config,
         &state.capability_targets,
+        Some(profile.clone()),
     )
     .await;
     let current_ms = state.clock.now_ms();

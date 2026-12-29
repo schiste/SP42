@@ -960,6 +960,7 @@ async fn capability_report_for_subject(
         &oauth,
         &config,
         &state.capability_targets,
+        None,
     )
     .await;
     log_capability_probe_result(&subject, wiki_id, &report);

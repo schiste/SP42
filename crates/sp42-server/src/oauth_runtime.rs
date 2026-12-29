@@ -9,13 +9,6 @@ use crate::local_env::LocalOAuthConfig;
 use crate::runtime_adapters::auth_json;
 use crate::state::{AppState, PendingOAuthLogin};
 
-#[derive(serde::Deserialize)]
-pub(crate) struct OAuthProfileResponse {
-    pub(crate) username: String,
-    #[serde(default)]
-    pub(crate) grants: Vec<String>,
-}
-
 pub(crate) fn internal_error(message: &str) -> (StatusCode, Json<serde_json::Value>) {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -186,7 +179,7 @@ pub(crate) async fn fetch_oauth_profile(
     client: &reqwest::Client,
     access_token: &str,
     profile_url: &str,
-) -> Result<OAuthProfileResponse, String> {
+) -> Result<crate::wikimedia_capabilities::OAuthProfile, String> {
     auth_json(
         client.get(profile_url).bearer_auth(access_token),
         "oauth profile fetch",

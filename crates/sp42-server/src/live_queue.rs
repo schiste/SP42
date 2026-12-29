@@ -912,6 +912,33 @@ mod tests {
     use super::{LiveOperatorPublicContextState, LiveOperatorQuery, queue_state_from_supervisor};
 
     #[test]
+    fn live_filters_round_trip_through_the_http_extractor() {
+        for registered in [true, false] {
+            for unpatrolled in [true, false] {
+                let query = LiveOperatorQuery {
+                    include_registered: registered.into(),
+                    unpatrolled_only: unpatrolled.into(),
+                    namespaces: vec![0, 2],
+                    tag_filter: Some("édition + &min_score=99#%2C".into()),
+                    rccontinue: Some("123|a+%7C&selected_index=8".into()),
+                    ..LiveOperatorQuery::default()
+                };
+                let uri = format!(
+                    "/operator/live/frwiki?{}&selected_index=3",
+                    query.to_query_string()
+                )
+                .parse()
+                .expect("URI");
+                let params =
+                    axum::extract::Query::<super::LiveViewFilterParams>::try_from_uri(&uri)
+                        .expect("filter query");
+                assert_eq!(params.selected_index, Some(3));
+                assert_eq!(params.query(), query);
+            }
+        }
+    }
+
+    #[test]
     fn inconsistent_scoring_does_not_appear_as_an_empty_supervisor_queue() {
         let config = sp42_wiki::WikiRegistry::embedded_default()
             .expect("wiki registry")

@@ -80,15 +80,17 @@ impl LiveOperatorQuery {
         if query.include_bots.is_enabled() {
             pairs.push(("include_bots".to_string(), "true".to_string()));
         }
-        if query.unpatrolled_only.is_enabled() {
-            pairs.push(("unpatrolled_only".to_string(), "true".to_string()));
-        }
+        pairs.push((
+            "unpatrolled_only".to_string(),
+            query.unpatrolled_only.is_enabled().to_string(),
+        ));
         if !query.include_minor.is_enabled() {
             pairs.push(("include_minor".to_string(), "false".to_string()));
         }
-        if !query.include_registered.is_enabled() {
-            pairs.push(("include_registered".to_string(), "false".to_string()));
-        }
+        pairs.push((
+            "include_registered".to_string(),
+            query.include_registered.is_enabled().to_string(),
+        ));
         if !query.include_anonymous.is_enabled() {
             pairs.push(("include_anonymous".to_string(), "false".to_string()));
         }
@@ -123,11 +125,13 @@ impl LiveOperatorQuery {
 
     #[must_use]
     pub fn to_query_string(&self) -> String {
-        self.to_query_pairs()
-            .into_iter()
-            .map(|(key, value)| format!("{key}={value}"))
-            .collect::<Vec<_>>()
-            .join("&")
+        // Retain SP42's literal namespace and continuation separators. Encode
+        // query delimiters in user text and opaque upstream continuations.
+        url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(self.to_query_pairs())
+            .finish()
+            .replace("%2C", ",")
+            .replace("%7C", "|")
     }
 
     #[must_use]

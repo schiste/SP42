@@ -18,10 +18,13 @@
       // Mirrors sp42_ui::theme (localStorage key "sp42-theme"). Dark is default.
       (function () {
         try {
-          if (localStorage.getItem("sp42-theme") === "light") {
+          const value = localStorage.getItem("sp42-theme");
+          if (value === "light" || value === "v1:light") {
             document.documentElement.setAttribute("data-theme", "light");
           }
-        } catch (_) {}
+        } catch (_) {
+          console.warn("Theme storage unavailable, using dark mode");
+        }
       })();
     </script>
     <title>SP42</title>
@@ -43,11 +46,14 @@
         const cacheResetKey = "sp42-localhost-cache-reset";
 
         try {
-          const registrations = await navigator.serviceWorker.getRegistrations();
+          const registrations = (await navigator.serviceWorker.getRegistrations()).filter(
+            registration => [registration.active, registration.installing, registration.waiting]
+              .some(worker => worker && new URL(worker.scriptURL).pathname === "/sw.js")
+          );
           const hadRegistrations = registrations.length > 0;
           await Promise.all(registrations.map((registration) => registration.unregister()));
 
-          const cacheNames = await caches.keys();
+          const cacheNames = (await caches.keys()).filter(name => name.startsWith("sp42-shell-"));
           const hadCaches = cacheNames.length > 0;
           await Promise.all(cacheNames.map((cacheName) => caches.delete(cacheName)));
 
@@ -57,10 +63,15 @@
             return;
           }
         } catch (_) {
-          // Local dev should keep booting even if cache cleanup fails.
+          console.warn("Local shell cleanup unavailable");
+          return;
         }
 
-        sessionStorage.removeItem(cacheResetKey);
+        try {
+          sessionStorage.removeItem(cacheResetKey);
+        } catch (_) {
+          console.warn("Local shell reset state unavailable");
+        }
       })();
 
       window.addEventListener("TrunkApplicationStarted", () => {

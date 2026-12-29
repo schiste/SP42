@@ -1,7 +1,7 @@
 // SP42 Service Worker
 // App-shell caching only. No auth, coordination, debug, or API responses are cached.
 
-const SW_VERSION = "2026-03-24.2";
+const SW_VERSION = "2026-12-29.1";
 const CACHE_NAME = `sp42-shell-${SW_VERSION}`;
 const OFFLINE_FALLBACK = "/offline.html";
 const SHELL_ASSETS = [
@@ -13,26 +13,44 @@ const SHELL_ASSETS = [
   "/icons/sp42-icon-maskable.svg",
 ];
 
-const NETWORK_ONLY_PATTERNS = [
-  /\/dev\//,
-  /\/dev-auth\//,
-  /\/auth\//,
-  /\/oauth\//,
-  /\/coordination\//,
-  /\/ws\//,
-  /\/debug\//,
-  /\/healthz/,
-  /\/api\//,
-  /stream\.wikimedia\.org/,
-  /api\.wikimedia\.org/,
-  /meta\.wikimedia\.org/,
-];
+// Trunk emits one script, one Wasm and one stylesheet per build. Keep enough
+// releases for older tabs, including clients controlled during an upgrade.
+const BUNDLE = /^\/(?:sp42-app-[a-f0-9]{16}(?:\.js|_bg\.wasm)|style-[a-f0-9]{16}\.css)$/;
+const MAX_BUNDLES = 12;
+
+function shellPath(request) {
+  if (request.method !== "GET" || request.headers?.has("authorization") ||
+      request.headers?.has("range")) return null;
+  const url = new URL(request.url);
+  if (url.origin !== self.location.origin || url.search || url.hash) return null;
+  return SHELL_ASSETS.includes(url.pathname) || BUNDLE.test(url.pathname) ? url.pathname : null;
+}
+
+function cacheable(response, path) {
+  if (response.status !== 200 || response.redirected) return false;
+  const policy = response.headers.get("cache-control") || "";
+  const vary = response.headers.get("vary") || "";
+  if (/\b(private|no-store)\b/i.test(policy) || /\*|\b(cookie|authorization)\b/i.test(vary)) return false;
+  // A missing file can resolve to the SPA HTML fallback. Do not retain it
+  // under the immutable asset's name.
+  const mime = (response.headers.get("content-type") || "").split(";")[0].trim();
+  if (path.endsWith(".wasm")) return mime === "application/wasm";
+  if (path.endsWith(".js")) return ["application/javascript", "text/javascript"].includes(mime);
+  if (path.endsWith(".css")) return mime === "text/css";
+  if (path.endsWith(".svg")) return mime === "image/svg+xml";
+  if (path === "/manifest.json") return ["application/manifest+json", "application/json"].includes(mime);
+  return mime === "text/html";
+}
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
     (async () => {
       const cache = await caches.open(CACHE_NAME);
-      await cache.addAll(SHELL_ASSETS);
+      await Promise.all(SHELL_ASSETS.map(async (path) => {
+        const response = await fetch(path, { credentials: "omit", redirect: "error" });
+        if (!response.ok) throw new Error("Shell asset unavailable");
+        if (cacheable(response, path)) await cache.put(path, response);
+      }));
       await self.skipWaiting();
     })(),
   );
@@ -43,7 +61,9 @@ self.addEventListener("activate", (event) => {
     (async () => {
       const cacheNames = await caches.keys();
       await Promise.all(
-        cacheNames.filter((name) => name !== CACHE_NAME).map((name) => caches.delete(name)),
+        cacheNames
+          .filter((name) => name.startsWith("sp42-shell-") && name !== CACHE_NAME)
+          .map((name) => caches.delete(name)),
       );
 
       if (self.registration.navigationPreload) {
@@ -92,52 +112,21 @@ self.addEventListener("message", (event) => {
 });
 
 self.addEventListener("fetch", (event) => {
-  // Defense-in-depth: never cache non-idempotent requests. MediaWiki actions
-  // use POST with CSRF tokens in the body, which must never touch the cache.
-  if (event.request.method !== "GET" && event.request.method !== "HEAD") {
+  const path = shellPath(event.request);
+  if (!path) return;
+  if (path === "/") {
+    if (event.request.mode === "navigate") event.respondWith(navigation(event));
     return;
   }
-
-  const url = new URL(event.request.url);
-
-  if (NETWORK_ONLY_PATTERNS.some((pattern) => pattern.test(event.request.url))) {
-    return;
-  }
-
-  if (event.request.mode === "navigate") {
-    event.respondWith(networkFirst(event, true));
-    return;
-  }
-
-  if (
-    url.origin === self.location.origin &&
-    (url.pathname.endsWith(".wasm") || url.pathname.endsWith(".js"))
-  ) {
-    event.respondWith(staleWhileRevalidate(event));
-    return;
-  }
-
-  if (
-    url.pathname === "/manifest.json" ||
-    url.pathname === OFFLINE_FALLBACK ||
-    url.pathname.endsWith(".png") ||
-    url.pathname.endsWith(".svg") ||
-    url.pathname.endsWith(".ico")
-  ) {
-    event.respondWith(cacheFirst(event));
-    return;
-  }
-
-  if (url.origin === self.location.origin) {
-    event.respondWith(networkFirst(event, false));
-  }
+  event.respondWith(BUNDLE.test(path) ? staleWhileRevalidate(event) : cacheFirst(event));
 });
 
 // Storage failures must not replace a successful response with an offline page.
 // Keep URLs, request data and browser exception messages out of diagnostics.
 async function cachedResponse(request) {
   try {
-    return await caches.match(request);
+    const cache = await caches.open(CACHE_NAME);
+    return await cache.match(request);
   } catch (_) {
     console.warn("Shell cache read failed");
     return undefined;
@@ -145,11 +134,17 @@ async function cachedResponse(request) {
 }
 
 async function storeResponse(request, response) {
-  if (request.method !== "GET" || !response.ok || response.status === 206) return;
+  const path = shellPath(request);
+  if (!path || !cacheable(response, path)) return;
   try {
     const copy = response.clone();
     const cache = await caches.open(CACHE_NAME);
-    await cache.put(request, copy);
+    // Never persist request headers. Keys are canonical public shell paths.
+    await cache.put(path, copy);
+    if (BUNDLE.test(path)) {
+      const bundles = (await cache.keys()).filter(key => BUNDLE.test(new URL(key.url).pathname));
+      await Promise.all(bundles.slice(0, -MAX_BUNDLES).map(key => cache.delete(key)));
+    }
   } catch (_) {
     console.warn("Shell cache update failed");
   }
@@ -157,35 +152,30 @@ async function storeResponse(request, response) {
 
 async function networkResponse(request) {
   try {
-    return await fetch(request);
+    return await fetch(request, { credentials: "omit" });
   } catch (error) {
     if (error?.name !== "AbortError") console.warn("Shell network request failed");
     return undefined;
   }
 }
 
-async function networkFirst(event, navigate) {
-  if (navigate) {
-    try {
-      const preload = await event.preloadResponse;
-      if (preload) return preload;
-    } catch (_) {
-      console.warn("Navigation preload failed, retrying via fetch");
-    }
+async function navigation(event) {
+  try {
+    const preload = await event.preloadResponse;
+    // Preload may have included cookies. Never persist that response.
+    if (preload) return preload;
+  } catch (_) {
+    console.warn("Navigation preload failed, retrying via fetch");
   }
-
   const response = await networkResponse(event.request);
-  if (response?.ok) {
+  if (response) {
     event.waitUntil(storeResponse(event.request, response));
     return response;
   }
-  if (response && !navigate) return response;
-  const cached = await cachedResponse(event.request);
-  if (cached || response) return cached || response;
-  if (navigate) {
-    const offline = await cachedResponse(OFFLINE_FALLBACK);
-    if (offline) return offline;
-  }
+  const cached = await cachedResponse("/");
+  if (cached) return cached;
+  const offline = await cachedResponse(OFFLINE_FALLBACK);
+  if (offline) return offline;
   return new Response("SP42 is offline.", {
     status: 503,
     headers: { "Content-Type": "text/plain; charset=utf-8" },
@@ -193,7 +183,7 @@ async function networkFirst(event, navigate) {
 }
 
 async function staleWhileRevalidate(event) {
-  const cached = cachedResponse(event.request);
+  const cached = cachedResponse(shellPath(event.request));
   const refresh = networkResponse(event.request);
   // A cache hit resolves respondWith early. Keep the refresh alive independently.
   event.waitUntil(refresh.then((response) =>
@@ -203,7 +193,7 @@ async function staleWhileRevalidate(event) {
 }
 
 async function cacheFirst(event) {
-  const cached = await cachedResponse(event.request);
+  const cached = await cachedResponse(shellPath(event.request));
   if (cached) return cached;
 
   const response = await networkResponse(event.request);

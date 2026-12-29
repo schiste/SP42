@@ -1,6 +1,7 @@
 mod action_feedback;
 mod action_routes;
 mod auth_routes;
+mod calendar;
 mod citation_routes;
 mod config;
 mod coordination;

@@ -3620,9 +3620,10 @@ async fn whitespace_only_selection_remains_a_logged_execution_error() {
         payload.kind = kind;
         let action =
             crate::action_routes::validate_action_request(&payload).expect("nonempty selection");
-        let error = crate::action_routes::execute_session_action(&client, &config, action, &editor)
-            .await
-            .expect_err("whitespace is rejected during execution");
+        let error =
+            crate::action_routes::execute_session_action(&client, &config, action, &editor, 0)
+                .await
+                .expect_err("whitespace is rejected during execution");
         let (status, body) = crate::action_routes::action_error_response(&error);
         assert_eq!(status, StatusCode::BAD_GATEWAY);
         assert_eq!(
@@ -3640,7 +3641,7 @@ async fn whitespace_only_selection_remains_a_logged_execution_error() {
     payload.concern_kind = Some(sp42_core::CitationConcernKind::FailedVerification);
     let action =
         crate::action_routes::validate_action_request(&payload).expect("nonempty selection");
-    let error = crate::action_routes::execute_session_action(&client, &config, action, &editor)
+    let error = crate::action_routes::execute_session_action(&client, &config, action, &editor, 0)
         .await
         .expect_err("the unsupported anchor takes precedence");
     let (status, body) = crate::action_routes::action_error_response(&error);
@@ -4149,7 +4150,7 @@ async fn literal_inline_edit_preserves_target_spaces_and_omitted_replacement_del
     );
     let payload = inline_edit_request(None, Some(" word ".to_string()), None);
     let action = crate::action_routes::validate_action_request(&payload).expect("literal deletion");
-    crate::action_routes::execute_session_action(&client, &config, action, &editor)
+    crate::action_routes::execute_session_action(&client, &config, action, &editor, 0)
         .await
         .expect("delete the exact span including its spaces");
     let edits = backend
@@ -4182,7 +4183,7 @@ async fn node_inline_edit_takes_precedence_and_allows_explicit_empty_replacement
         Some(String::new()),
     );
     let action = crate::action_routes::validate_action_request(&payload).expect("node deletion");
-    crate::action_routes::execute_session_action(&client, &config, action, &editor)
+    crate::action_routes::execute_session_action(&client, &config, action, &editor, 0)
         .await
         .expect("delete the specified node");
     assert_eq!(editor.invocations()[0].payload, "");
@@ -4220,9 +4221,10 @@ async fn inline_edit_with_locator_saves_editor_output() {
 
     let action =
         crate::action_routes::validate_action_request(&payload).expect("valid inline edit");
-    let response = crate::action_routes::execute_session_action(&client, &config, action, &editor)
-        .await
-        .expect("node-anchored inline edit should succeed");
+    let response =
+        crate::action_routes::execute_session_action(&client, &config, action, &editor, 0)
+            .await
+            .expect("node-anchored inline edit should succeed");
 
     assert_eq!(response.http.status, 200);
     let invocations = editor.invocations();
@@ -4268,7 +4270,7 @@ async fn inline_edit_with_drifted_locator_refuses_without_saving() {
 
     let action =
         crate::action_routes::validate_action_request(&payload).expect("valid inline edit");
-    let error = crate::action_routes::execute_session_action(&client, &config, action, &editor)
+    let error = crate::action_routes::execute_session_action(&client, &config, action, &editor, 0)
         .await
         .expect_err("drifted locator must refuse");
 
@@ -4308,7 +4310,7 @@ async fn inline_edit_without_locator_refuses_ambiguous_literal_target() {
 
     let action =
         crate::action_routes::validate_action_request(&payload).expect("valid inline edit");
-    let error = crate::action_routes::execute_session_action(&client, &config, action, &editor)
+    let error = crate::action_routes::execute_session_action(&client, &config, action, &editor, 0)
         .await
         .expect_err("ambiguous literal target must refuse");
 
@@ -4428,6 +4430,19 @@ fn decoded_form_field(body: &str, key: &str) -> Option<String> {
         .map(|(_, v)| v.into_owned())
 }
 
+#[test]
+fn template_and_audit_months_agree_at_utc_boundaries() {
+    for (timestamp, expected_key, expected_label) in [
+        (-1, "1969-12", "décembre 1969"),
+        (0, "1970-01", "janvier 1970"),
+        (951_868_799_999, "2000-02", "février 2000"),
+        (951_868_800_000, "2000-03", "mars 2000"),
+    ] {
+        assert_eq!(crate::calendar::month_key(timestamp), expected_key);
+        assert_eq!(crate::calendar::french_month(timestamp), expected_label);
+    }
+}
+
 #[tokio::test]
 async fn flag_citation_partial_support_saves_wrapped_template_with_baserevid() {
     let backend = spawn_mock_wiki_backend("The article claims 6% growth in Q1.").await;
@@ -4449,9 +4464,15 @@ async fn flag_citation_partial_support_saves_wrapped_template_with_baserevid() {
     let action =
         crate::action_routes::validate_action_request(&payload).expect("valid citation flag");
     let editor = sp42_core::ScriptedWikitextEditor::new(Vec::new(), String::new());
-    let response = crate::action_routes::execute_session_action(&client, &config, action, &editor)
-        .await
-        .expect("configured partial-support flag should succeed");
+    let response = crate::action_routes::execute_session_action(
+        &client,
+        &config,
+        action,
+        &editor,
+        951_782_400_000,
+    )
+    .await
+    .expect("configured partial-support flag should succeed");
 
     assert_eq!(response.http.status, 200);
     let edits = backend
@@ -4465,15 +4486,9 @@ async fn flag_citation_partial_support_saves_wrapped_template_with_baserevid() {
         edits[0]
     );
     let text = decoded_form_field(&edits[0], "text").expect("edit body should carry page text");
-    // `date=` is the live current-month French label (`current_french_date`) —
-    // assert the structure around it rather than pinning an exact value.
-    assert!(
-        text.starts_with("The article claims {{Failed verification span|6% growth in Q1|date="),
-        "unexpected prefix: {text}"
-    );
-    assert!(
-        text.ends_with("|reason=source says 7%}}."),
-        "unexpected suffix: {text}"
+    assert_eq!(
+        text,
+        "The article claims {{Failed verification span|6% growth in Q1|date=février 2000|reason=source says 7%}}."
     );
 }
 
@@ -4494,7 +4509,7 @@ async fn flag_citation_refuses_when_wiki_has_no_configured_template() {
     let action =
         crate::action_routes::validate_action_request(&payload).expect("valid citation flag");
     let editor = sp42_core::ScriptedWikitextEditor::new(Vec::new(), String::new());
-    let error = crate::action_routes::execute_session_action(&client, &config, action, &editor)
+    let error = crate::action_routes::execute_session_action(&client, &config, action, &editor, 0)
         .await
         .expect_err("unconfigured wiki must refuse rather than insert a wrong-language template");
 
@@ -4533,7 +4548,7 @@ async fn flag_citation_failed_verification_refuses_as_not_yet_implemented() {
     let action =
         crate::action_routes::validate_action_request(&payload).expect("valid citation flag");
     let editor = sp42_core::ScriptedWikitextEditor::new(Vec::new(), String::new());
-    let error = crate::action_routes::execute_session_action(&client, &config, action, &editor)
+    let error = crate::action_routes::execute_session_action(&client, &config, action, &editor, 0)
         .await
         .expect_err("not-supported flag anchor is not implemented yet");
 
@@ -4576,7 +4591,7 @@ async fn flag_citation_refuses_ambiguous_claim_text() {
     let action =
         crate::action_routes::validate_action_request(&payload).expect("valid citation flag");
     let editor = sp42_core::ScriptedWikitextEditor::new(Vec::new(), String::new());
-    let error = crate::action_routes::execute_session_action(&client, &config, action, &editor)
+    let error = crate::action_routes::execute_session_action(&client, &config, action, &editor, 0)
         .await
         .expect_err("ambiguous claim text must refuse rather than guess");
 

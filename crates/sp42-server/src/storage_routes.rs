@@ -642,7 +642,7 @@ pub(crate) async fn load_live_operator_public_context(
         registry,
         active_team,
         active_rule_set,
-        audit_period_slug: Some(audit_period_slug_from_clock(state.clock.now_ms())),
+        audit_period_slug: Some(crate::calendar::month_key(state.clock.now_ms())),
         notes,
     }
 }
@@ -699,21 +699,6 @@ pub(crate) fn live_operator_public_documents_model(
     }
 }
 
-pub(crate) fn audit_period_slug_from_clock(current_ms: i64) -> String {
-    let seconds = current_ms.div_euclid(1_000);
-    let days = seconds.div_euclid(86_400);
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let month = mp + if mp < 10 { 3 } else { -9 };
-    let year = y + i64::from(month <= 2);
-    format!("{year:04}-{month:02}")
-}
-
 pub(crate) async fn append_public_audit_entry(
     state: &AppState,
     headers: &HeaderMap,
@@ -723,7 +708,7 @@ pub(crate) async fn append_public_audit_entry(
 ) -> Result<(), String> {
     let config = resolved_wiki_config(state, &payload.wiki_id)?;
     let client = BearerHttpClient::new(state.http_client.clone(), session.access_token.clone());
-    let period_slug = audit_period_slug_from_clock(entry.executed_at_ms);
+    let period_slug = crate::calendar::month_key(entry.executed_at_ms);
     let document = resolve_public_storage_document(
         state,
         headers,

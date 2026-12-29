@@ -1,5 +1,7 @@
 //! Map operator choices to citation wire requests.
 
+use crate::pages::InvalidStateTransitionError;
+use leptos::prelude::*;
 use sp42_core::{
     CitationConcernKind, CitationFinding, ReverifyFindingRequest, SessionActionExecutionRequest,
     SessionActionKind,
@@ -81,10 +83,155 @@ pub(super) fn claim_request(
     }
 }
 
+/// Which of the four action-row controls is currently open. `None` of them
+/// pre-selected — the row starts fully closed (PRD-0014 `DoD`: no default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OpenPanel {
+    None,
+    EditText,
+    FixCitation,
+    FlagCitation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Operation {
+    Reverify,
+    Edit,
+    Flag,
+    Repair,
+}
+
+impl Operation {
+    fn allowed(self, panel: OpenPanel) -> bool {
+        match self {
+            Self::Reverify => true,
+            Self::Edit => panel == OpenPanel::EditText,
+            Self::Flag => panel == OpenPanel::FlagCitation,
+            Self::Repair => panel == OpenPanel::FixCitation,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Reverify => "Re-verifying against the current article state...",
+            Self::Edit => "Saving edit...",
+            Self::Flag => "Flagging citation...",
+            Self::Repair => "Applying bare-URL repair...",
+        }
+    }
+}
+
+pub(super) enum Command {
+    Toggle(OpenPanel),
+    Close,
+    Notice(String),
+    Start(Operation),
+    Finish(Operation, Result<String, String>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Phase {
+    Idle(OpenPanel, String),
+    Working(OpenPanel, Operation),
+}
+
+impl Phase {
+    fn transition(&mut self, command: Command) -> Result<(), InvalidStateTransitionError> {
+        use Command::{Close, Finish, Notice, Start, Toggle};
+        *self = match (&*self, command) {
+            (Self::Idle(panel, _), Toggle(target)) => Self::Idle(
+                if *panel == target {
+                    OpenPanel::None
+                } else {
+                    target
+                },
+                String::new(),
+            ),
+            (Self::Idle(_, _), Close) => Self::Idle(OpenPanel::None, String::new()),
+            (Self::Idle(panel, _), Notice(message)) => Self::Idle(*panel, message),
+            (Self::Idle(panel, _), Start(op)) if op.allowed(*panel) => Self::Working(*panel, op),
+            (Self::Working(panel, active), Finish(op, result)) if *active == op => match result {
+                Ok(message) => Self::Idle(OpenPanel::None, message),
+                Err(message) => Self::Idle(*panel, message),
+            },
+            (Self::Idle(..), Start(_) | Finish(..))
+            | (Self::Working(..), Toggle(_) | Close | Notice(_) | Start(_) | Finish(..)) => {
+                return Err(InvalidStateTransitionError);
+            }
+        };
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Row(RwSignal<Phase>);
+
+impl Row {
+    pub(super) fn new() -> Self {
+        Self(RwSignal::new(Phase::Idle(OpenPanel::None, String::new())))
+    }
+
+    pub(super) fn panel(self) -> OpenPanel {
+        self.0.with(|phase| match phase {
+            Phase::Idle(panel, _) | Phase::Working(panel, _) => *panel,
+        })
+    }
+
+    pub(super) fn status(self) -> String {
+        self.0.with(|phase| match phase {
+            Phase::Idle(_, message) => message.clone(),
+            Phase::Working(_, op) => op.label().to_string(),
+        })
+    }
+
+    pub(super) fn working(self) -> bool {
+        self.0.with(|phase| matches!(phase, Phase::Working(..)))
+    }
+
+    pub(super) fn send(self, command: Command) -> bool {
+        self.0.try_maybe_update(|phase| {
+            let accepted = phase.transition(command).is_ok();
+            (accepted, accepted)
+        }) == Some(true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn row_blocks_switch_close_duplicate_and_wrong_completions_while_working() {
+        let mut phase = Phase::Idle(OpenPanel::None, String::new());
+        assert_eq!(
+            phase.transition(Command::Start(Operation::Edit)),
+            Err(InvalidStateTransitionError)
+        );
+        phase
+            .transition(Command::Toggle(OpenPanel::EditText))
+            .unwrap();
+        phase.transition(Command::Start(Operation::Edit)).unwrap();
+        for command in [
+            Command::Start(Operation::Edit),
+            Command::Start(Operation::Reverify),
+            Command::Toggle(OpenPanel::FixCitation),
+            Command::Close,
+            Command::Finish(Operation::Repair, Ok("stale".into())),
+        ] {
+            assert_eq!(phase.transition(command), Err(InvalidStateTransitionError));
+            assert_eq!(phase, Phase::Working(OpenPanel::EditText, Operation::Edit));
+        }
+        phase
+            .transition(Command::Finish(Operation::Edit, Err("retry".into())))
+            .unwrap();
+        assert_eq!(phase, Phase::Idle(OpenPanel::EditText, "retry".into()));
+        phase.transition(Command::Start(Operation::Edit)).unwrap();
+        phase
+            .transition(Command::Finish(Operation::Edit, Ok("saved".into())))
+            .unwrap();
+        assert_eq!(phase, Phase::Idle(OpenPanel::None, "saved".into()));
+    }
 
     #[wasm_bindgen_test]
     fn edit_preserves_claim_and_replacement_verbatim() {

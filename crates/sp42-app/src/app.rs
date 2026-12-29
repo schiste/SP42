@@ -18,7 +18,7 @@ use crate::platform::auth::{
 use crate::platform::config::{
     is_local_deployment, is_split_origin_deployment, selected_wiki_id, try_request_wiki_switch,
 };
-use crate::platform::console;
+use crate::platform::{console, globals::EventListener};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkspaceView {
@@ -104,7 +104,7 @@ pub fn App() -> impl IntoView {
             // keeps rendering on a dead session and the next API call 401s,
             // stranding the user in a stale UI until a manual reload. Codex
             // review #90.
-            register_visibility_recheck(refresh);
+            let visibility = register_visibility_recheck(refresh);
             // Single re-gate authority: any API call that returns 401 re-fetches
             // the real /auth/session and re-renders the gate, regardless of which
             // call detected the expired session. Re-fetching (rather than
@@ -112,9 +112,11 @@ pub fn App() -> impl IntoView {
             // user sees the correct Wikimedia-login / setup state, not a stale
             // "not configured". The per-layer cookie/session/token timers are now
             // belt-and-suspenders, not the load-bearing trigger. Codex review #90.
-            crate::platform::http::set_unauthorized_handler(move || {
+            let unauthorized = crate::platform::http::set_unauthorized_handler(move || {
                 refresh.run(());
             });
+            let handlers = send_wrapper::SendWrapper::new((visibility, unauthorized));
+            on_cleanup(move || drop(handlers));
         }
         true
     });
@@ -163,32 +165,17 @@ pub fn App() -> impl IntoView {
 
 /// Re-run `refresh` whenever the tab becomes visible again, so an idle-expired
 /// session returns the user to the login gate instead of a stale workspace.
-fn register_visibility_recheck(refresh: Callback<()>) {
-    use wasm_bindgen::JsCast;
-    use wasm_bindgen::closure::Closure;
-
-    let Some(document) = web_sys::window().and_then(|window| window.document()) else {
-        return;
-    };
-    let callback = Closure::<dyn FnMut(web_sys::Event)>::new(move |_event: web_sys::Event| {
-        // Only re-check when the tab is shown, not when it is hidden.
-        let visible = web_sys::window()
-            .and_then(|window| window.document())
-            .is_none_or(|document| !document.hidden());
-        if visible {
+fn register_visibility_recheck(refresh: Callback<()>) -> Option<EventListener> {
+    let document = crate::platform::globals::browser_document()?;
+    EventListener::new(&document, "visibilitychange", move |_| {
+        if crate::platform::globals::browser_document().is_some_and(|doc| !doc.hidden()) {
             refresh.run(());
         }
-    });
-    if document
-        .add_event_listener_with_callback("visibilitychange", callback.as_ref().unchecked_ref())
-        .is_err()
-    {
+    })
+    .inspect_err(|_| {
         console::warn("[SP42] Could not enable session refresh when returning to this tab.");
-        return;
-    }
-    // Leak the closure intentionally — it must live for the page lifetime (the
-    // same pattern as the PWA install-prompt listener in `platform/pwa.rs`).
-    callback.forget();
+    })
+    .ok()
 }
 
 fn failure_notice(message: ReadSignal<Option<&'static str>>) -> impl IntoView {

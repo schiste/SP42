@@ -1,5 +1,5 @@
 #[cfg(target_arch = "wasm32")]
-use std::cell::RefCell;
+use std::{cell::RefCell, rc::Rc};
 
 #[cfg(target_arch = "wasm32")]
 use gloo_net::http::{Request, RequestBuilder};
@@ -15,25 +15,37 @@ thread_local! {
     // Single re-gate trigger: invoked whenever any API call receives HTTP 401,
     // so the auth gate drops to login regardless of which call detected the
     // expired session — the server session is the one authority. Codex review #90.
-    static ON_UNAUTHORIZED: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+    static ON_UNAUTHORIZED: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
 }
 
-/// Register the handler invoked on any API `401`. The app installs one at mount
-/// (flip the auth state to anonymous); mirrors the CSRF thread-local pattern.
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn set_unauthorized_handler(handler: impl Fn() + 'static) {
-    ON_UNAUTHORIZED.with(|cell| {
-        *cell.borrow_mut() = Some(Box::new(handler));
-    });
+pub(crate) struct UnauthorizedHandler(Rc<dyn Fn()>);
+
+impl Drop for UnauthorizedHandler {
+    fn drop(&mut self) {
+        ON_UNAUTHORIZED.with_borrow_mut(|current| {
+            if current
+                .as_ref()
+                .is_some_and(|active| Rc::ptr_eq(active, &self.0))
+            {
+                *current = None;
+            }
+        });
+    }
 }
 
-#[cfg(target_arch = "wasm32")]
+/// A retiring owner must never revoke a newer mount's session handler.
+#[must_use]
+pub(crate) fn set_unauthorized_handler(handler: impl Fn() + 'static) -> UnauthorizedHandler {
+    let handler: Rc<dyn Fn()> = Rc::new(handler);
+    ON_UNAUTHORIZED.set(Some(handler.clone()));
+    UnauthorizedHandler(handler)
+}
+
 fn notify_unauthorized() {
-    ON_UNAUTHORIZED.with(|cell| {
-        if let Some(handler) = cell.borrow().as_ref() {
-            handler();
-        }
-    });
+    // Release the borrow before the callback can replace or revoke itself.
+    if let Some(handler) = ON_UNAUTHORIZED.with_borrow(Clone::clone) {
+        handler();
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -367,7 +379,9 @@ mod tests {
 
         let fired = Rc::new(Cell::new(0u32));
         let counter = fired.clone();
-        super::set_unauthorized_handler(move || counter.set(counter.get() + 1));
+        let previous = super::set_unauthorized_handler(|| panic!("obsolete handler"));
+        let current = super::set_unauthorized_handler(move || counter.set(counter.get() + 1));
+        drop(previous);
 
         assert!(super::finish_response(super::Origin::SessionProbe, 401, vec![], "ctx").is_err());
         assert_eq!(
@@ -387,5 +401,9 @@ mod tests {
             b"ok"
         );
         assert_eq!(fired.get(), 1, "success must not re-gate");
+
+        drop(current);
+        assert!(super::finish_response(super::Origin::Api, 401, vec![], "ctx").is_err());
+        assert_eq!(fired.get(), 1, "a disposed owner cannot be re-gated");
     }
 }

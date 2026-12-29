@@ -15,7 +15,7 @@ use wasm_bindgen::JsValue;
 use sp42_core::routes;
 
 #[cfg(target_arch = "wasm32")]
-use super::globals;
+use super::globals::{self, EventListener};
 
 const MANIFEST_PATH: &str = routes::MANIFEST_JSON_PATH;
 const SW_PATH: &str = routes::SERVICE_WORKER_PATH;
@@ -542,7 +542,7 @@ fn service_worker_active_cache() -> Option<String> {
 
 // ---------------------------------------------------------------------------
 // Thread-local storage for the deferred install prompt (Chromium only).
-// Follows the same pattern as EVENT_SOURCE_HANDLES in runtime.rs.
+// Listeners and any deferred browser event belong to the mounted shell.
 // ---------------------------------------------------------------------------
 
 #[cfg(target_arch = "wasm32")]
@@ -550,8 +550,8 @@ thread_local! {
     static DEFERRED_INSTALL_PROMPT: RefCell<Option<JsValue>> = const {
         RefCell::new(None)
     };
-    static INSTALL_PROMPT_LISTENER_ATTACHED: Cell<bool> = const { Cell::new(false) };
-    static SERVICE_WORKER_MESSAGE_LISTENER_ATTACHED: Cell<bool> = const { Cell::new(false) };
+    static INSTALL_PROMPT_LISTENER: RefCell<Option<EventListener>> = const { RefCell::new(None) };
+    static SERVICE_WORKER_LISTENER: RefCell<Option<EventListener>> = const { RefCell::new(None) };
     static SERVICE_WORKER_UPDATE_READY: Cell<bool> = const { Cell::new(false) };
     static SERVICE_WORKER_ACTIVE_CACHE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
@@ -590,44 +590,46 @@ pub fn inject_manifest_link() -> bool {
 // Install prompt
 // ---------------------------------------------------------------------------
 
+fn listen_once(
+    slot: &'static std::thread::LocalKey<RefCell<Option<EventListener>>>,
+    target: &web_sys::EventTarget,
+    kind: &'static str,
+    callback: impl FnMut(web_sys::Event) + 'static,
+) -> bool {
+    slot.with_borrow_mut(|current| {
+        if current.is_none() {
+            *current = EventListener::new(target, kind, callback).ok();
+        }
+        current.is_some()
+    })
+}
+
+pub(crate) fn clear_listeners() {
+    drop(INSTALL_PROMPT_LISTENER.take());
+    drop(SERVICE_WORKER_LISTENER.take());
+    DEFERRED_INSTALL_PROMPT.set(None);
+    SERVICE_WORKER_ACTIVE_CACHE.set(None);
+    SERVICE_WORKER_UPDATE_READY.set(false);
+}
+
 /// Attach a listener for the `beforeinstallprompt` event (Chromium browsers).
 ///
 /// The event is stored in thread-local storage for later use by
 /// [`trigger_install_prompt`].  Returns `true` if the listener was attached.
 #[cfg(target_arch = "wasm32")]
 pub fn listen_for_install_prompt() -> bool {
-    use wasm_bindgen::closure::Closure;
-
-    // Guard: only attach the listener once per page lifetime.
-    if INSTALL_PROMPT_LISTENER_ATTACHED.with(|flag| flag.get()) {
-        return true;
-    }
-
-    let Some(_window) = globals::browser_window() else {
+    let Some(window) = globals::browser_window() else {
         return false;
     };
-
-    let callback = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
-        event.prevent_default();
-        let prompt_event: JsValue = event.into();
-        DEFERRED_INSTALL_PROMPT.with(|cell| {
-            *cell.borrow_mut() = Some(prompt_event);
-        });
-    });
-
-    let success = _window
-        .add_event_listener_with_callback("beforeinstallprompt", callback.as_ref().unchecked_ref())
-        .is_ok();
-
-    // Leak the closure intentionally — it must live for the page lifetime.
-    // There is no struct to hold it (unlike EventSource/WebSocket handles).
-    callback.forget();
-
-    if success {
-        INSTALL_PROMPT_LISTENER_ATTACHED.with(|flag| flag.set(true));
-    }
-
-    success
+    listen_once(
+        &INSTALL_PROMPT_LISTENER,
+        &window,
+        "beforeinstallprompt",
+        |event| {
+            event.prevent_default();
+            DEFERRED_INSTALL_PROMPT.set(Some(event.into()));
+        },
+    )
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -658,54 +660,38 @@ fn parse_worker_message(kind: &str, cache: Option<String>) -> Option<WorkerMessa
 
 #[cfg(target_arch = "wasm32")]
 pub fn listen_for_service_worker_messages() -> bool {
-    use wasm_bindgen::closure::Closure;
-
-    if SERVICE_WORKER_MESSAGE_LISTENER_ATTACHED.with(|flag| flag.get()) {
-        return true;
-    }
-
     let Some(container) = globals::browser_service_worker_container() else {
         return false;
     };
+    listen_once(&SERVICE_WORKER_LISTENER, &container, "message", |event| {
+        let Ok(event) = event.dyn_into::<web_sys::MessageEvent>() else {
+            return;
+        };
+        let data = event.data();
+        let event_type = js_sys::Reflect::get(&data, &JsValue::from_str("type"))
+            .ok()
+            .and_then(|value| value.as_string());
+        let cache_name = js_sys::Reflect::get(&data, &JsValue::from_str("cache"))
+            .ok()
+            .and_then(|value| value.as_string());
 
-    let callback =
-        Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |event: web_sys::MessageEvent| {
-            let data = event.data();
-            let event_type = js_sys::Reflect::get(&data, &JsValue::from_str("type"))
-                .ok()
-                .and_then(|value| value.as_string());
-            let cache_name = js_sys::Reflect::get(&data, &JsValue::from_str("cache"))
-                .ok()
-                .and_then(|value| value.as_string());
-
-            let message = event_type
-                .as_deref()
-                .and_then(|kind| parse_worker_message(kind, cache_name));
-            match message {
-                Some(WorkerMessage::UpdateReady) => {
-                    SERVICE_WORKER_UPDATE_READY.with(|cell| cell.set(true));
-                }
-                Some(WorkerMessage::Active(cache)) => {
-                    SERVICE_WORKER_ACTIVE_CACHE.with(|cell| *cell.borrow_mut() = Some(cache));
-                    SERVICE_WORKER_UPDATE_READY.with(|cell| cell.set(false));
-                }
-                Some(WorkerMessage::Version(cache)) => {
-                    SERVICE_WORKER_ACTIVE_CACHE.with(|cell| *cell.borrow_mut() = Some(cache));
-                }
-                None => {}
+        let message = event_type
+            .as_deref()
+            .and_then(|kind| parse_worker_message(kind, cache_name));
+        match message {
+            Some(WorkerMessage::UpdateReady) => {
+                SERVICE_WORKER_UPDATE_READY.with(|cell| cell.set(true));
             }
-        });
-
-    let success = container
-        .add_event_listener_with_callback("message", callback.as_ref().unchecked_ref())
-        .is_ok();
-    callback.forget();
-
-    if success {
-        SERVICE_WORKER_MESSAGE_LISTENER_ATTACHED.with(|flag| flag.set(true));
-    }
-
-    success
+            Some(WorkerMessage::Active(cache)) => {
+                SERVICE_WORKER_ACTIVE_CACHE.with(|cell| *cell.borrow_mut() = Some(cache));
+                SERVICE_WORKER_UPDATE_READY.with(|cell| cell.set(false));
+            }
+            Some(WorkerMessage::Version(cache)) => {
+                SERVICE_WORKER_ACTIVE_CACHE.with(|cell| *cell.borrow_mut() = Some(cache));
+            }
+            None => {}
+        }
+    })
 }
 
 /// Fire the deferred install prompt.
@@ -950,6 +936,37 @@ mod tests {
         manifest_path, normalize_manifest_href, offline_fallback_path, pwa_guidance_lines,
         pwa_status_lines, service_worker_path, shell_asset_paths,
     };
+
+    #[wasm_bindgen_test]
+    fn pwa_listener_cleanup_allows_a_fresh_registration() {
+        let target = web_sys::EventTarget::new().unwrap();
+        let event = web_sys::Event::new("beforeinstallprompt").unwrap();
+        let attach = || {
+            super::listen_once(
+                &super::INSTALL_PROMPT_LISTENER,
+                &target,
+                "beforeinstallprompt",
+                |event| super::DEFERRED_INSTALL_PROMPT.set(Some(event.into())),
+            )
+        };
+        assert!(attach());
+        assert!(super::listen_once(
+            &super::INSTALL_PROMPT_LISTENER,
+            &target,
+            "beforeinstallprompt",
+            |_| panic!("duplicate registration"),
+        ));
+        target.dispatch_event(&event).unwrap();
+        assert!(super::is_install_prompt_available());
+        super::clear_listeners();
+        assert!(!super::is_install_prompt_available());
+        target.dispatch_event(&event).unwrap();
+        assert!(!super::is_install_prompt_available());
+        assert!(attach());
+        target.dispatch_event(&event).unwrap();
+        assert!(super::is_install_prompt_available());
+        super::clear_listeners();
+    }
 
     #[wasm_bindgen_test]
     fn cache_changes_require_recognized_worker_messages() {

@@ -56,10 +56,7 @@ fn accept_event(
     }
     let queued = stream_event_to_queued_edit(event);
     console::debug(&format!(
-        "[SP42] SSE: rev {} \"{}\" by {} (score {})",
-        queued.event.rev_id,
-        queued.event.title,
-        queued.event.performer.stable_label(),
+        "[SP42] SSE: edit queued (score {})",
         queued.score.total
     ));
     set_all_edits.update(|edits| {

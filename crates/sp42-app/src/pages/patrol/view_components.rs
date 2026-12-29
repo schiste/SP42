@@ -304,7 +304,13 @@ pub(super) fn SessionBar(
                     .with(|loaded| loaded.as_ref().map(|view| {
                         (view.wiki_id.clone(), view.username.clone(), view.queue_count)
                     }))
-                    .map(|(wiki_id, username, queue_count)| {
+                    .map_or_else(|| {
+                        Text(
+                            TextProps::new(ui_children(|| view! { "loading..." }.into_any()))
+                                .with_tone(Tone::Muted),
+                        )
+                        .into_any()
+                    }, |(wiki_id, username, queue_count)| {
                         view! {
                             {Text(TextProps::new(ui_children(move || {
                                 view! { {wiki_id} }.into_any()
@@ -319,13 +325,6 @@ pub(super) fn SessionBar(
                                 view! { {format!("{queue_count} edits")} }.into_any()
                             })))}
                         }
-                        .into_any()
-                    })
-                    .unwrap_or_else(|| {
-                        Text(
-                            TextProps::new(ui_children(|| view! { "loading..." }.into_any()))
-                                .with_tone(Tone::Muted),
-                        )
                         .into_any()
                     })
             }}
@@ -352,14 +351,14 @@ pub(super) fn SessionBar(
             })}
             {move || {
                 let status = action_status.get();
-                if !status.is_empty() {
+                if status.is_empty() {
+                    ().into_any()
+                } else {
                     Text(
                         TextProps::new(ui_children(move || view! { {status} }.into_any()))
                             .with_size(Size::XSmall),
                     )
                     .into_any()
-                } else {
-                    ().into_any()
                 }
             }}
             {Button(
@@ -493,7 +492,7 @@ pub(super) fn DiffPane(
                 };
                 // The pair effect updates content. A live score change updates only the header.
                 let selected = selected_edit.get_untracked();
-                let source = selected.as_ref().map(|edit| edit.event.rev_id).unwrap_or(0);
+                let source = selected.as_ref().map_or(0, |edit| edit.event.rev_id);
                 view! {
                     <DiffViewer
                         diff=text

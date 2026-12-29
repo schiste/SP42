@@ -100,10 +100,12 @@ The browser shell's unit tests are `wasm`-only: `sp42-app`'s modules are
 execute separately:
 
 ```sh
+cargo ci-wasm-clippy
 ./scripts/check-wasm-tests.sh
 ```
 
-That script runs them through `wasm-bindgen-test` under the Node runner. It uses
+The Clippy alias covers the Wasm application and its tests with warnings denied.
+The test script runs them through `wasm-bindgen-test` under the Node runner. It uses
 `--release` deliberately — the debug wasm is ~180 MB and the runner exhausts the
 disk parsing it. If you touch anything under `crates/sp42-app/`, run it before
 opening a pull request; `pre-commit` does this for you when `wasm-pack` is

@@ -11,12 +11,13 @@ use super::{CitationUseSite, CitationVerdict, SourceUnavailableReason, prefetch_
 use crate::citation::concurrency::{BodyBudget, PageLookups};
 use crate::citation::fallback;
 use crate::citation::verify::{
-    FetchedSource, VerificationOutcome, Verifier, VerifyOptions, fetch_source,
+    CitationFinding, FetchedSource, Projection, VerificationOutcome, Verifier, VerifyOptions,
+    fetch_source,
 };
 use crate::errors::CitationVerificationError;
 
 type Outcome = Result<VerificationOutcome, CitationVerificationError>;
-type SiteResult = (String, usize, Outcome);
+type SiteResult<T> = (String, usize, Result<T, CitationVerificationError>);
 
 pub(super) struct Sources<'a, C: ?Sized, M: ?Sized> {
     verifier: Verifier<'a, C, M>,
@@ -32,9 +33,10 @@ impl<'a, C: HttpClient + ?Sized, M: ModelClient + ?Sized> Sources<'a, C, M> {
         clock: &'a dyn Clock,
         panel: &'a [ModelRef],
         options: &'a VerifyOptions,
+        projection: Projection,
     ) -> Self {
         Self {
-            verifier: Verifier::new(fetch_client, model_client, clock, panel),
+            verifier: Verifier::new(fetch_client, model_client, clock, panel, projection),
             options,
             archives: PageLookups::default(),
             budget: BodyBudget::default(),
@@ -128,7 +130,7 @@ impl<'a, C: HttpClient + ?Sized, M: ModelClient + ?Sized> Sources<'a, C, M> {
         &self,
         site: CitationUseSite,
         body: Option<&FetchedSource>,
-    ) -> SiteResult {
+    ) -> SiteResult<VerificationOutcome> {
         let outcome = self
             .verifier
             .verify(
@@ -153,7 +155,7 @@ impl<'a, C: HttpClient + ?Sized, M: ModelClient + ?Sized> Sources<'a, C, M> {
         &self,
         sites: Vec<CitationUseSite>,
         limit: usize,
-    ) -> Vec<SiteResult> {
+    ) -> Vec<SiteResult<CitationFinding>> {
         let mut groups = Vec::new();
         let mut by_url = HashMap::new();
         let mut archives = HashSet::new();
@@ -179,7 +181,8 @@ impl<'a, C: HttpClient + ?Sized, M: ModelClient + ?Sized> Sources<'a, C, M> {
             while running.len() < limit.max(1) {
                 if let Some((index, site, body)) = ready.pop_front() {
                     running.push(Either::Left(async move {
-                        Either::Left((index, self.verify(site, Some(&body)).await))
+                        let (id, block, result) = self.verify(site, Some(&body)).await;
+                        Either::Left((index, (id, block, result.map(|outcome| outcome.finding))))
                     }));
                 } else if let Some((url, sites)) = pending.next() {
                     let shared = archives.contains(&url);
@@ -219,7 +222,7 @@ mod tests {
         StubModelClient,
     };
 
-    use super::{CitationUseSite, Sources, VerifyOptions};
+    use super::{CitationUseSite, Projection, Sources, VerifyOptions};
     use crate::citation::concurrency::MAX_PREFETCH_CACHE_BYTES;
     use crate::{CitationVerificationRequest, ClaimContext};
 
@@ -278,7 +281,7 @@ mod tests {
         let clock = FixedClock::new(0);
         let panel = [ModelRef::new("test", "m", "m")];
         let options = VerifyOptions::default();
-        let sources = Sources::new(&http, &model, &clock, &panel, &options);
+        let sources = Sources::new(&http, &model, &clock, &panel, &options, Projection::Finding);
         assert!(sources.budget.reserve(MAX_PREFETCH_CACHE_BYTES));
         assert!(!sources.budget.reserve(1));
         let sites = vec![

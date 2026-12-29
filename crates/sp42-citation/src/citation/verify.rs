@@ -776,30 +776,34 @@ pub fn build_source_excerpt(source_text: &str, passage: Option<&LocatedPassage>)
     if source_text.trim().is_empty() {
         return None;
     }
-    let chars: Vec<char> = source_text.chars().collect();
-    let total = chars.len();
-    if total <= SOURCE_EXCERPT_MAX_CHARS {
-        return Some(source_text.trim().to_string());
-    }
-    // The passage offset is a byte offset into `source_text`; map it to a char index.
-    let center = passage.map_or(0, |passage| {
-        source_text
+    // Offsets are bytes. Walk only the window around the quote, rounding an
+    // invalid offset up to the next character as in the original char count.
+    let center = source_text.ceil_char_boundary(passage.map_or(0, |p| p.offset));
+    let before = |end: usize, count: usize| {
+        source_text[..end]
             .char_indices()
-            .take_while(|(byte, _)| *byte < passage.offset)
-            .count()
-    });
-    let half = SOURCE_EXCERPT_MAX_CHARS / 2;
-    let mut start = center.saturating_sub(half);
-    let end = (start + SOURCE_EXCERPT_MAX_CHARS).min(total);
-    start = end.saturating_sub(SOURCE_EXCERPT_MAX_CHARS);
-    let body: String = chars[start..end].iter().collect();
-    let body = body.trim();
+            .rev()
+            .nth(count - 1)
+            .map_or(0, |(byte, _)| byte)
+    };
+    let mut start = before(center, SOURCE_EXCERPT_MAX_CHARS / 2);
+    let end = if let Some((length, _)) = source_text[start..]
+        .char_indices()
+        .nth(SOURCE_EXCERPT_MAX_CHARS)
+    {
+        start + length
+    } else {
+        // Near the end, shift the window left to fill the available space.
+        start = before(source_text.len(), SOURCE_EXCERPT_MAX_CHARS);
+        source_text.len()
+    };
+    let body = source_text[start..end].trim();
     let mut excerpt = String::new();
     if start > 0 {
         excerpt.push_str("… ");
     }
     excerpt.push_str(body);
-    if end < total {
+    if end < source_text.len() {
         excerpt.push_str(" …");
     }
     Some(excerpt)
@@ -1052,7 +1056,7 @@ where
     C: HttpClient + ?Sized,
     M: ModelClient + ?Sized,
 {
-    let verifier = Verifier::new(fetch_client, model_client, clock, panel);
+    let verifier = Verifier::new(fetch_client, model_client, clock, panel, Projection::Audit);
     verifier
         .verify(
             request,
@@ -1064,6 +1068,13 @@ where
         .await
 }
 
+/// Only standalone results and Re-verify expose per-model audit records.
+#[derive(Clone, Copy)]
+pub(super) enum Projection {
+    Audit,
+    Finding,
+}
+
 /// Shared only for the duration of one verification run. Sources rejected by
 /// the usability gate never trigger a metadata lookup.
 pub(super) struct Verifier<'a, C: ?Sized, M: ?Sized> {
@@ -1072,6 +1083,7 @@ pub(super) struct Verifier<'a, C: ?Sized, M: ?Sized> {
     clock: &'a dyn Clock,
     panel: &'a [ModelRef],
     metadata: PageLookups<Option<CitoidMetadata>>,
+    projection: Projection,
 }
 
 impl<'a, C: HttpClient + ?Sized, M: ModelClient + ?Sized> Verifier<'a, C, M> {
@@ -1080,6 +1092,7 @@ impl<'a, C: HttpClient + ?Sized, M: ModelClient + ?Sized> Verifier<'a, C, M> {
         model_client: &'a M,
         clock: &'a dyn Clock,
         panel: &'a [ModelRef],
+        projection: Projection,
     ) -> Self {
         Self {
             fetch_client,
@@ -1087,6 +1100,7 @@ impl<'a, C: HttpClient + ?Sized, M: ModelClient + ?Sized> Verifier<'a, C, M> {
             clock,
             panel,
             metadata: PageLookups::default(),
+            projection,
         }
     }
 
@@ -1220,7 +1234,10 @@ impl<'a, C: HttpClient + ?Sized, M: ModelClient + ?Sized> Verifier<'a, C, M> {
         // quote) — reviewer context the surfaced finding does not otherwise carry.
         // Source metadata is attached separately by the server route (deduped + paced).
         finding.source_excerpt = build_source_excerpt(&fetched.text, finding.passage.as_ref());
-        let votes = build_model_votes(&model_verdicts, &fetched.text);
+        let votes = match self.projection {
+            Projection::Audit => build_model_votes(&model_verdicts, &fetched.text),
+            Projection::Finding => Vec::new(),
+        };
         Ok(VerificationOutcome { finding, votes })
     }
 }
@@ -1256,6 +1273,35 @@ mod excerpt_tests {
         assert!(excerpt.contains("MARKER PASSAGE HERE"));
         assert!(excerpt.starts_with('…') && excerpt.ends_with('…'));
         assert!(excerpt.chars().count() < body.chars().count());
+    }
+
+    #[test]
+    fn multibyte_window_honors_byte_offsets_and_shifts_at_the_tail() {
+        let body = format!("{}🔍{}", "語".repeat(900), "é".repeat(500));
+        let excerpt = |offset| {
+            build_source_excerpt(
+                &body,
+                Some(&LocatedPassage {
+                    quote: "🔍".into(),
+                    offset,
+                }),
+            )
+            .unwrap()
+        };
+        let marker = body.find('🔍').unwrap();
+        assert_eq!(
+            excerpt(marker),
+            format!("… {}🔍{} …", "語".repeat(350), "é".repeat(349))
+        );
+        assert_eq!(
+            excerpt(marker + 1),
+            format!("… {}🔍{} …", "語".repeat(349), "é".repeat(350))
+        );
+        assert_eq!(
+            excerpt(usize::MAX),
+            format!("… {}🔍{}", "語".repeat(199), "é".repeat(500))
+        );
+        assert_eq!(excerpt(0), format!("{} …", "語".repeat(700)));
     }
 
     #[test]

@@ -1,8 +1,6 @@
 //! `EventStreams` ingestion and filtering lives here.
 
 use std::collections::BTreeSet;
-use std::net::IpAddr;
-use std::str::FromStr;
 
 use serde::Deserialize;
 
@@ -100,7 +98,7 @@ impl StreamIngestor {
             })?;
 
         let byte_delta = raw.length.map_or(0, |length| {
-            compute_byte_delta(length.new_length, length.old_length)
+            crate::compute_byte_delta(length.new_length, length.old_length)
         });
 
         Ok(Some(EditEvent {
@@ -111,7 +109,7 @@ impl StreamIngestor {
             namespace: raw.namespace,
             rev_id,
             old_rev_id: revision.old_rev_id,
-            performer: classify_editor(&raw.user),
+            performer: EditorIdentity::from(raw.user.as_str()),
             timestamp_ms: raw.timestamp.to_ms()?,
             is_bot: raw.bot.into(),
             is_minor: raw.minor.into(),
@@ -144,24 +142,6 @@ impl StreamIngestor {
         }
 
         Ok(events)
-    }
-}
-
-fn classify_editor(user: &str) -> EditorIdentity {
-    if user.starts_with('~') {
-        return EditorIdentity::Temporary {
-            label: user.to_string(),
-        };
-    }
-
-    if IpAddr::from_str(user).is_ok() {
-        return EditorIdentity::Anonymous {
-            label: user.to_string(),
-        };
-    }
-
-    EditorIdentity::Registered {
-        username: user.to_string(),
     }
 }
 
@@ -221,10 +201,6 @@ const fn normalize_unix_timestamp_ms(value: i64) -> i64 {
     } else {
         value.saturating_mul(1_000)
     }
-}
-
-fn compute_byte_delta(new_length: i32, old_length: Option<i32>) -> i32 {
-    new_length.saturating_sub(old_length.unwrap_or(0))
 }
 
 #[derive(Debug, Deserialize)]

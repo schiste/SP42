@@ -241,14 +241,14 @@ pub fn parse_recent_changes_response(
             namespace: change.namespace,
             rev_id: change.revid,
             old_rev_id: change.old_revid,
-            performer: classify_editor(&change.user),
+            performer: EditorIdentity::from(change.user.as_str()),
             timestamp_ms: parse_rfc3339_utc_to_ms(&change.timestamp)?,
             is_bot: change.bot,
             is_minor: change.minor,
             is_new_page: FlagState::from(change.change_type == "new" || change.is_new.is_enabled()),
             tags: change.tags,
             comment: change.comment.filter(|value| !value.is_empty()),
-            byte_delta: compute_byte_delta(change.newlen, change.oldlen),
+            byte_delta: crate::compute_byte_delta(change.newlen, change.oldlen),
             is_patrolled: change.patrolled,
         });
     }
@@ -261,32 +261,10 @@ pub fn parse_recent_changes_response(
     })
 }
 
-fn classify_editor(user: &str) -> EditorIdentity {
-    if user.starts_with('~') {
-        return EditorIdentity::Temporary {
-            label: user.to_string(),
-        };
-    }
-
-    if user.parse::<std::net::IpAddr>().is_ok() {
-        return EditorIdentity::Anonymous {
-            label: user.to_string(),
-        };
-    }
-
-    EditorIdentity::Registered {
-        username: user.to_string(),
-    }
-}
-
 fn parse_rfc3339_utc_to_ms(value: &str) -> Result<i64, RecentChangesError> {
     crate::timestamp::parse_utc_ms(value).ok_or_else(|| RecentChangesError::InvalidResponse {
         message: format!("unsupported timestamp format: {value}"),
     })
-}
-
-fn compute_byte_delta(newlen: i32, oldlen: Option<i32>) -> i32 {
-    newlen.saturating_sub(oldlen.unwrap_or(0))
 }
 
 pub(crate) fn normalize_continue_token(

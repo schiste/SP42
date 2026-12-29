@@ -30,7 +30,7 @@ Green topics go directly to a worker. For Yellow topics, scope each turn to one 
 - [ ] #2 Memory leaks and resource cleanup — Yellow · A–D verified locally, merge pending
 - [ ] #3 Data fetching, I/O cascades and sequential async work — Yellow · A–D verified locally, merge pending
 - [ ] #6 Over-fetching and payload bloat — Green · A–D verified locally, merge pending
-- [ ] #10 CPU hotspots and render thrashing — Yellow
+- [ ] #10 CPU hotspots and render thrashing — Yellow · A recorded
 - [ ] #15 Cache invalidation, stampedes and memory bounds — Yellow
 
 ## #4 · Phase A — Discovery manifest
@@ -614,3 +614,38 @@ Exclude bounded history, normalized queue limits, explicit complete inspection a
 The final gate also detects label resolution in the shared revision loader. It found 32 matches on the original tree and zero after remediation (0.17 s). All 1,384 host and 152 Wasm tests passed, with one live test ignored. Workspace build, Clippy, service worker, supply chain and static gates passed. Release size was 1,528,480 raw and 643,383 gzip bytes. Chromium cancelled a response with an understated length after crossing 32 MiB and recovered on retry. A three-verdict report preserved group order, totals, action ordinal and cancellation. Mount, authentication and two-size smoke fixtures also passed.
 
 Review checked authorization, no second POST after a large receipt, no credential reflection in tested previews, deferred labels, UTF-8 boundaries, cursor and selection parity, and preservation of full standalone votes. Tests cover chunked, truncated and oversized input, including a large 401. The new limits reject oversized responses rather than returning partial JSON. The client must still receive the complete public wire representation. The projections reduce retained state.
+
+## Wave 4 · #10 · CPU and render costs
+
+### A · Discovery at `cfb6463`
+
+Paths relative to `crates/`. Scope each worker to one source folder. Exclude startup-only initialization, small bounded leaves and precompiled regular expressions.
+
+| Module and lines | Cost and risk | Proposed change |
+| --- | --- | --- |
+| `sp42-platform/src/diff_engine.rs:418–443,513,1231,1331–1386`, `article_inventory.rs:96–132,283` | Repeated case folding of the remaining article can process about 10 GB for a 100 kB plain string. Notes re-extract references. | Fold once, keep monotone byte offsets and reuse extraction. Test mixed Unicode and malformed input. |
+| `sp42-platform/src/diff_engine.rs:313,324,349–369,525–548,858,953,1072–1089,1142–1165` | Unbounded diff and n-gram costs, repeated heading scans and rebuilt move word bags. | Bound detail work while preserving both source texts. Index headings and signatures, preserve duplicate-word semantics. |
+| `sp42-platform/src/wikibase.rs:945–956,1749–1775`, `review_session.rs:465–473` | Repeated property and marker scans. Statement matching repeatedly searches unmatched statements. | First ordinal map and ordered keyed candidates, with GUID priority and duplicate tests. |
+| `sp42-platform/src/training_data.rs:34–70`, `wiki_storage.rs:356–395` | Per-row serialization and copied storage values. | Write to one buffer, compare exact bytes including escaping and newline behavior. |
+| `sp42-citation/src/citation/locate_quote.rs:179–220,297–333`, `verify.rs:544–566,1002` | The 50-window limit does not bound the full LCS matrix for long quotes. Repeated normalization and numeric-token scans magnify the cost. | Rolling rows with stable span tie-breaking, indexed numeric membership and reuse prepared source data. Preserve match thresholds. |
+| `sp42-server/src/static_assets.rs:76–91,133`, `live_queue.rs:598,622,718–755` | Synchronous existence probes and repeated trust scans on request paths. | Async reads with missing-only fallback. Index trusted contributors per source and keep source order. |
+| `sp42-server/src/revision_artifacts.rs:288–335,515,588`, `parsoid_editor.rs:63,163–254,270,287,319`, `wiki_response.rs:159` | Parsing, full diffs and DOM operations block the async executor. | Bounded CPU work outside request locks. Keep permits through cancellation. Test progress of independent requests. |
+| `sp42-server/src/operator_live.rs:36–42`, `revision_artifacts.rs:43–181`, `citation_routes.rs:224,322`, `main.rs:773,818`, `review_routes.rs:106,183` | Large JSON encoding and document analysis can monopolize worker threads. | Move heavy serialization or analysis off the executor. Preserve response bodies, content types, status and nulls. |
+| `sp42-server/src/coordination.rs:23–27,128–149,327–344`, `socket.rs:97–121`, `session_runtime.rs:96–99,148–167,293–329`, `main.rs:1036,1055` | Frame cloning per subscriber and repeated full expiry scans. | Share immutable frames and amortize sweeps with exact authorization and count checks. |
+| `sp42-app/src/pages/patrol.rs:127–147`, `patrol/revision_artifacts.rs:258–269`, `patrol/view_components.rs:408,480–508` | Unrelated changes republish selection, recreate the grid and can reset the editor. | Separate auth, selection metadata and revision-pair dependencies. Test that live arrivals leave the editor intact. |
+| `sp42-app/src/pages/patrol/queue_controller.rs:95–119`, `eventstream_controller.rs:31–45`, `keyboard_controller.rs:26,36`, `components/queue_column.rs:29–112` | Quadratic grouping and up to 200 rows copied or reconstructed on prepend. | Ordered tuple index, update only on accepted events and use stable keyed rows with current metadata. |
+| `sp42-app/src/components/diff_viewer.rs:254–291,489–490,546–547,609–620,842–915,1256,1329`, `rendered_hunk_preview.rs:65–83`, `rendered_highlight.rs:60–71,198` | Eager collapsed preview work, broad invalidation and repeated suffix searches. | Lazy per-hunk projections, share immutable rows, cap initial render sizes, retain the next match per phrase. |
+| `sp42-app/src/pages/citation.rs:181–211,239–274,326–354`, `citation/report.rs:25–35`, `components/entity_diff_viewer.rs:36–54`, `media_diff_gallery.rs:21–101` | Large reports construct all rows including collapsed groups. | Render in bounded windows with all rows reachable, keeping group counts and order. |
+
+No forced layout read/write interleaving was found. Rust's regex engine avoids backtracking and the citation patterns inspected are already lazy statics. The inventory previews now cap their own row counts.
+
+Additional traces in the same modules
+
+| Module and lines | Cost and risk | Proposed change |
+| --- | --- | --- |
+| `sp42-server/src/operation_locks.rs:13,41–45,68–75,98–105`, `review_routes.rs:203–208`, `coordination.rs:219–228`, `static_assets.rs:114–115` | Repeated payload hashing and sorting under locks, repeated encoding of constant wiki IDs. | Precompute hash but keep exact equality, sort snapshots after unlock and share immutable bytes. |
+| `sp42-citation/src/citation/extract.rs:139–141,169,250–266`, `locate_quote.rs:100–108`, `verify.rs:691–698` | Repeated sentence and prefix scans and redundant source preparation. | Use ordered sentence offsets, incremental fragment cursors and one verification-local source. |
+
+### B · Static gate
+
+`scripts/check-hotpaths.py` took 0.12 s for the initial scan. Six negative controls and three safe examples passed. The first 18 reports included two single-actor insert checks in `storage_routes.rs:302,316`. Those scans run once per document so the repeated trust lookup rule applies to live queue ranking. The corrected baseline is 16. Rendering counts, cancellation and match equivalence require runtime tests.

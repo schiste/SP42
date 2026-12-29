@@ -73,14 +73,14 @@ pub(crate) async fn browser_shell_unavailable() -> impl IntoResponse {
     )
 }
 
-fn static_asset_path(file_name: &str) -> PathBuf {
+fn static_asset_path(file_name: &str) -> std::io::Result<PathBuf> {
     let dist_candidate = browser_app_dist_dir().join(file_name);
-    if dist_candidate.is_file() {
-        dist_candidate
+    if dist_candidate.try_exists()? {
+        Ok(dist_candidate)
     } else if file_name == "sw.js" {
-        app_static_dir().join(file_name)
+        Ok(app_static_dir().join(file_name))
     } else {
-        ui_static_dir().join(file_name)
+        Ok(ui_static_dir().join(file_name))
     }
 }
 
@@ -144,10 +144,12 @@ pub(crate) async fn get_offline_html() -> impl IntoResponse {
 
 pub(crate) async fn get_static_icon(Path(icon_name): Path<String>) -> impl IntoResponse {
     let candidate = ui_static_dir().join("icons").join(&icon_name);
-    if candidate.is_file() {
-        serve_static_file(candidate, "image/svg+xml").await
-    } else {
-        StatusCode::NOT_FOUND.into_response()
+    match tokio::fs::metadata(&candidate).await {
+        Ok(metadata) if metadata.is_file() => {
+            serve_static_file(Ok(candidate), "image/svg+xml").await
+        }
+        Ok(_) => StatusCode::NOT_FOUND.into_response(),
+        Err(error) => static_file_error(&error),
     }
 }
 
@@ -155,7 +157,11 @@ pub(crate) async fn get_favicon() -> impl IntoResponse {
     Redirect::temporary(route_contracts::SP42_ICON_192_PATH)
 }
 
-async fn serve_static_file(path: PathBuf, content_type: &'static str) -> Response {
+async fn serve_static_file(path: std::io::Result<PathBuf>, content_type: &'static str) -> Response {
+    let path = match path {
+        Ok(path) => path,
+        Err(error) => return static_file_error(&error),
+    };
     match tokio::fs::read(path).await {
         Ok(bytes) => (
             StatusCode::OK,
@@ -163,6 +169,32 @@ async fn serve_static_file(path: PathBuf, content_type: &'static str) -> Respons
             bytes,
         )
             .into_response(),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
+        Err(error) => static_file_error(&error),
+    }
+}
+
+fn static_file_error(error: &std::io::Error) -> Response {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    tracing::error!(kind = ?error.kind(), "failed to read static asset");
+    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{StatusCode, static_file_error};
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn only_missing_assets_return_not_found() {
+        assert_eq!(
+            static_file_error(&Error::from(ErrorKind::NotFound)).status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            static_file_error(&Error::from(ErrorKind::PermissionDenied)).status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
     }
 }

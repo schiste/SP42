@@ -1,5 +1,6 @@
 use std::fmt;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use sp42_core::{LocalOAuthConfigStatus, LocalOAuthSourceReport};
@@ -24,25 +25,25 @@ impl fmt::Debug for LocalOAuthConfig {
 }
 
 impl LocalOAuthConfig {
-    pub fn load() -> Self {
-        let mut config = Self::load_from_candidates(candidate_paths());
+    pub fn load() -> io::Result<Self> {
+        let mut config = Self::load_from_candidates(candidate_paths()?)?;
         config.apply_env_overrides();
-        config
+        Ok(config)
     }
 
-    pub fn load_from_candidates<I>(candidates: I) -> Self
+    pub fn load_from_candidates<I>(candidates: I) -> io::Result<Self>
     where
         I: IntoIterator<Item = PathBuf>,
     {
         for candidate in candidates {
-            let Ok(contents) = fs::read_to_string(&candidate) else {
-                continue;
-            };
-
-            return parse_local_env(&contents, Some(candidate));
+            match fs::read_to_string(&candidate) {
+                Ok(contents) => return Ok(parse_local_env(&contents, Some(candidate))),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
         }
 
-        Self::default()
+        Ok(Self::default())
     }
 
     pub fn access_token(&self) -> Option<&str> {
@@ -151,11 +152,10 @@ pub fn write_local_credentials(updates: &[(String, String)]) -> std::io::Result<
         }
     }
 
-    let target = target_env_path();
+    let target = target_env_path()?;
     let existing = read_credential_file(&target)?;
     let merged = merge_env(&existing, updates);
-    fs::write(&target, merged)?;
-    restrict_permissions(&target);
+    write_credential_file(&target, &merged)?;
 
     Ok(target.file_name().map_or_else(
         || LOCAL_ENV_FILE_NAME.to_string(),
@@ -173,17 +173,15 @@ fn read_credential_file(target: &Path) -> std::io::Result<String> {
 
 /// Update an existing `.env.wikimedia.local` in place, otherwise create one in
 /// the current working directory (the repo root under `dev-local.sh`).
-fn target_env_path() -> PathBuf {
-    for candidate in candidate_paths() {
+fn target_env_path() -> io::Result<PathBuf> {
+    for candidate in candidate_paths()? {
         if candidate.file_name().and_then(|name| name.to_str()) == Some(LOCAL_ENV_FILE_NAME)
-            && candidate.is_file()
+            && candidate.try_exists()?
         {
-            return candidate;
+            return Ok(candidate);
         }
     }
-    std::env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join(LOCAL_ENV_FILE_NAME)
+    Ok(std::env::current_dir()?.join(LOCAL_ENV_FILE_NAME))
 }
 
 fn merge_env(existing: &str, updates: &[(String, String)]) -> String {
@@ -225,14 +223,22 @@ fn push_env_line(out: &mut String, key: &str, value: &str) {
     out.push('\n');
 }
 
-#[cfg(unix)]
-fn restrict_permissions(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-}
+fn write_credential_file(path: &Path, contents: &str) -> io::Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-#[cfg(not(unix))]
-fn restrict_permissions(_path: &Path) {}
+    let mut options = fs::OpenOptions::new();
+    options.create(true).write(true).truncate(false);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(path)?;
+    // Existing files ignore the creation mode. Secure the same handle before replacing data.
+    #[cfg(unix)]
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.set_len(0)?;
+    file.write_all(contents.as_bytes())?;
+    file.sync_all()
+}
 
 fn parse_local_env(contents: &str, source_path: Option<PathBuf>) -> LocalOAuthConfig {
     let mut config = LocalOAuthConfig {
@@ -283,19 +289,18 @@ fn parse_value(raw_value: &str) -> String {
     trimmed.to_string()
 }
 
-fn candidate_paths() -> Vec<PathBuf> {
+fn candidate_paths() -> io::Result<Vec<PathBuf>> {
     let mut candidates = Vec::new();
 
-    if let Ok(current_dir) = std::env::current_dir() {
-        extend_unique(
-            &mut candidates,
-            ancestor_paths(&current_dir, LOCAL_ENV_FILE_NAME),
-        );
-        extend_unique(
-            &mut candidates,
-            ancestor_paths(&current_dir, FALLBACK_ENV_FILE_NAME),
-        );
-    }
+    let current_dir = std::env::current_dir()?;
+    extend_unique(
+        &mut candidates,
+        ancestor_paths(&current_dir, LOCAL_ENV_FILE_NAME),
+    );
+    extend_unique(
+        &mut candidates,
+        ancestor_paths(&current_dir, FALLBACK_ENV_FILE_NAME),
+    );
 
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     extend_unique(
@@ -307,7 +312,7 @@ fn candidate_paths() -> Vec<PathBuf> {
         ancestor_paths(manifest_dir, FALLBACK_ENV_FILE_NAME),
     );
 
-    candidates
+    Ok(candidates)
 }
 
 fn ancestor_paths(start: &Path, file_name: &str) -> Vec<PathBuf> {
@@ -338,13 +343,39 @@ mod tests {
         assert_eq!(super::read_credential_file(&file)?, "");
         fs::write(&file, [0xff])?;
         let result = super::read_credential_file(&file);
+        let fallback = dir.join("fallback");
+        fs::write(&fallback, "WIKIMEDIA_ACCESS_TOKEN=other")?;
+        let load = LocalOAuthConfig::load_from_candidates([file.clone(), fallback.clone()]);
         fs::remove_file(file)?;
+        fs::remove_file(fallback)?;
+        assert_eq!(
+            load.expect_err("cannot switch identities").kind(),
+            std::io::ErrorKind::InvalidData
+        );
         fs::remove_dir(dir)?;
         assert_eq!(
             result.expect_err("invalid UTF-8").kind(),
             std::io::ErrorKind::InvalidData
         );
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_and_existing_credential_files_are_private() -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("sp42-private-credentials-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let file = dir.join("config");
+        super::write_credential_file(&file, "first")?;
+        assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o777, 0o600);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644))?;
+        super::write_credential_file(&file, "new")?;
+        assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(&file)?, "new");
+        fs::remove_file(file)?;
+        fs::remove_dir(dir)
     }
 
     #[test]
@@ -428,7 +459,8 @@ mod tests {
         )
         .expect("config file should write");
 
-        let config = LocalOAuthConfig::load_from_candidates([config_path.clone()]);
+        let config = LocalOAuthConfig::load_from_candidates([config_path.clone()])
+            .expect("load local credential fixture");
 
         assert_eq!(config.access_token(), Some("token-from-file"));
         assert_eq!(config.source_report().file_name, super::LOCAL_ENV_FILE_NAME);
@@ -452,7 +484,11 @@ mod tests {
         )
         .expect("config file should write");
 
-        let config = LocalOAuthConfig::load_from_candidates([config_path.clone()]);
+        let config = LocalOAuthConfig::load_from_candidates([
+            temp_dir.join(super::LOCAL_ENV_FILE_NAME),
+            config_path.clone(),
+        ])
+        .expect("load local credential fixture");
 
         assert_eq!(config.access_token(), Some("token-from-dot-env"));
         assert_eq!(
@@ -520,7 +556,8 @@ mod tests {
 
     #[test]
     fn load_prefers_process_environment_over_file_values() {
-        let mut config = LocalOAuthConfig::load_from_candidates(Vec::<PathBuf>::new());
+        let mut config = LocalOAuthConfig::load_from_candidates(Vec::<PathBuf>::new())
+            .expect("load local credential fixture");
         config.apply_env_overrides_from_iter([
             (
                 "WIKIMEDIA_ACCESS_TOKEN".to_string(),

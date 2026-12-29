@@ -425,10 +425,13 @@ pub(crate) async fn post_local_credentials(
                 "saved_keys": saved_keys,
             })))
         }
-        Err(error) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("Could not write credentials: {error}") })),
-        )),
+        Err(error) => {
+            tracing::error!(kind = ?error.kind(), "failed to save local credentials");
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "Could not write credentials." })),
+            ))
+        }
     }
 }
 

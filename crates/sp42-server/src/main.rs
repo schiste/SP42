@@ -291,6 +291,7 @@ async fn main() -> Result<(), std::io::Error> {
     let wiki_registry = WikiRegistry::load().map_err(io::Error::other)?;
     let settings =
         config::Startup::load(wiki_registry.default_wiki_id()).map_err(io::Error::other)?;
+    let local_oauth = LocalOAuthConfig::load()?;
     let listener = TcpListener::bind(&settings.bind_addr).await?;
     let local_addr = listener.local_addr()?;
     info!(
@@ -319,7 +320,7 @@ async fn main() -> Result<(), std::io::Error> {
         revision_artifacts: Arc::new(RwLock::new(HashMap::new())),
         rendered_hunks: Arc::new(RwLock::new(HashMap::new())),
         http_client: build_http_client()?,
-        local_oauth: LocalOAuthConfig::load(),
+        local_oauth,
         runtime_storage_root: config::runtime_storage_root(),
         ingestion_supervisor: Arc::new(RwLock::new(HashMap::new())),
         capability_targets: settings.targets,

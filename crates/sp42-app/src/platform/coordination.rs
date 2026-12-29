@@ -178,58 +178,26 @@ pub fn coordination_room_narrative_lines(report: &RoomInspectionReport) -> Vec<S
                 narrative.active_actors.join(", ")
             }
         ));
-        lines.push(format!(
-            "claimed_revisions={}",
-            if narrative.claimed_revisions.is_empty() {
+        for (name, revisions) in [
+            ("claimed_revisions", &narrative.claimed_revisions),
+            ("flagged_revisions", &narrative.flagged_revisions),
+            ("score_delta_revisions", &narrative.score_delta_revisions),
+            (
+                "race_resolution_revisions",
+                &narrative.race_resolution_revisions,
+            ),
+        ] {
+            let ids = if revisions.is_empty() {
                 "none".to_string()
             } else {
-                narrative
-                    .claimed_revisions
+                revisions
                     .iter()
-                    .map(|rev_id| rev_id.to_string())
+                    .map(ToString::to_string)
                     .collect::<Vec<_>>()
                     .join(", ")
-            }
-        ));
-        lines.push(format!(
-            "flagged_revisions={}",
-            if narrative.flagged_revisions.is_empty() {
-                "none".to_string()
-            } else {
-                narrative
-                    .flagged_revisions
-                    .iter()
-                    .map(|rev_id| rev_id.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            }
-        ));
-        lines.push(format!(
-            "score_delta_revisions={}",
-            if narrative.score_delta_revisions.is_empty() {
-                "none".to_string()
-            } else {
-                narrative
-                    .score_delta_revisions
-                    .iter()
-                    .map(|rev_id| rev_id.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            }
-        ));
-        lines.push(format!(
-            "race_resolution_revisions={}",
-            if narrative.race_resolution_revisions.is_empty() {
-                "none".to_string()
-            } else {
-                narrative
-                    .race_resolution_revisions
-                    .iter()
-                    .map(|rev_id| rev_id.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            }
-        ));
+            };
+            lines.push(format!("{name}={ids}"));
+        }
         lines.push(format!(
             "recent_action={}",
             narrative.latest_action.as_deref().unwrap_or("none")
@@ -250,6 +218,11 @@ pub fn coordination_room_narrative_lines(report: &RoomInspectionReport) -> Vec<S
     lines
 }
 
+/// Load the coordination room overview.
+///
+/// # Errors
+///
+/// Returns an error if the request fails or the room list cannot be decoded.
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_coordination_snapshot() -> Result<CoordinationSnapshot, String> {
     get_json(
@@ -260,6 +233,11 @@ pub async fn fetch_coordination_snapshot() -> Result<CoordinationSnapshot, Strin
     .await
 }
 
+/// Load the coordination state for one wiki.
+///
+/// # Errors
+///
+/// Returns an error on request failure or a malformed room state response.
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_coordination_room_state(
     wiki_id: &str,
@@ -272,6 +250,11 @@ pub async fn fetch_coordination_room_state(
     .await
 }
 
+/// Fetch inspection reports for all coordination rooms.
+///
+/// # Errors
+///
+/// Returns an error if the request fails or any room report is invalid.
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_coordination_inspections() -> Result<RoomInspectionCollection, String> {
     let bytes = get_bytes(
@@ -282,6 +265,11 @@ pub async fn fetch_coordination_inspections() -> Result<RoomInspectionCollection
     parse_room_inspection_collection(&bytes)
 }
 
+/// Inspect the coordination room for one wiki.
+///
+/// # Errors
+///
+/// Returns an error if the request fails or the inspection report is malformed.
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_coordination_room_inspection(
     wiki_id: &str,

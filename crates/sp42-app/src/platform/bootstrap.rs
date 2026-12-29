@@ -178,11 +178,6 @@ pub fn bootstrap_error_lines(error: &str) -> Vec<String> {
 mod tests {
     use super::{BrowserBootstrapSnapshot, bootstrap_error_lines, bootstrap_status_sections};
     use sp42_coordination::CoordinationSnapshot;
-    use sp42_core::{
-        DevAuthActionTokenAvailability, DevAuthCapabilityReport, DevAuthProbeAcceptance,
-        DevAuthSessionStatus, LocalOAuthConfigStatus,
-    };
-    use sp42_reporting::ServerDebugSummary;
     use wasm_bindgen_test::wasm_bindgen_test;
 
     #[wasm_bindgen_test]
@@ -262,86 +257,19 @@ mod tests {
             },
             dev_auth_bootstrap: super::auth::DevAuthBootstrapStatus {
                 bootstrap_ready: true,
-                oauth: LocalOAuthConfigStatus::default(),
-                session: DevAuthSessionStatus {
-                    authenticated: false,
-                    username: None,
-                    scopes: vec![],
-                    expires_at_ms: None,
-                    token_present: false,
-                    bridge_mode: "browser-preview".to_string(),
-                    csrf_token: None,
-                    local_token_available: false,
-                },
                 source_path: Some("private-canary".to_string()),
+                ..super::auth::preview_dev_auth_bootstrap_status()
             },
             coordination: CoordinationSnapshot::default(),
             runtime: super::debug::RuntimeDebugStatus {
-                project: "SP42".to_string(),
                 uptime_ms: 1,
-                auth: DevAuthSessionStatus {
-                    authenticated: false,
-                    username: None,
-                    scopes: vec![],
-                    expires_at_ms: None,
-                    token_present: false,
-                    bridge_mode: "browser-preview".to_string(),
-                    csrf_token: None,
-                    local_token_available: false,
-                },
-                oauth: LocalOAuthConfigStatus::default(),
                 bootstrap: super::auth::DevAuthBootstrapStatus {
                     bootstrap_ready: true,
-                    oauth: LocalOAuthConfigStatus::default(),
-                    session: DevAuthSessionStatus {
-                        authenticated: false,
-                        username: None,
-                        scopes: vec![],
-                        expires_at_ms: None,
-                        token_present: false,
-                        bridge_mode: "browser-preview".to_string(),
-                        csrf_token: None,
-                        local_token_available: false,
-                    },
-                    source_path: None,
+                    ..super::auth::preview_dev_auth_bootstrap_status()
                 },
-                coordination: CoordinationSnapshot::default(),
+                ..super::debug::preview_runtime_debug_status()
             },
-            server_debug: ServerDebugSummary {
-                project: "SP42".to_string(),
-                auth: DevAuthSessionStatus {
-                    authenticated: false,
-                    username: None,
-                    scopes: vec![],
-                    expires_at_ms: None,
-                    token_present: false,
-                    bridge_mode: "browser-preview".to_string(),
-                    csrf_token: None,
-                    local_token_available: false,
-                },
-                oauth: LocalOAuthConfigStatus::default(),
-                capabilities: DevAuthCapabilityReport {
-                    checked: false,
-                    wiki_id: "frwiki".to_string(),
-                    username: None,
-                    oauth_grants: vec![],
-                    wiki_groups: vec![],
-                    wiki_rights: vec![],
-                    acceptance: DevAuthProbeAcceptance {
-                        profile_accepted: false,
-                        userinfo_accepted: false,
-                    },
-                    token_availability: DevAuthActionTokenAvailability {
-                        csrf_token_available: false,
-                        patrol_token_available: false,
-                        rollback_token_available: false,
-                    },
-                    capabilities: sp42_core::DevAuthDerivedCapabilities::default(),
-                    notes: vec![],
-                    error: None,
-                },
-                coordination: CoordinationSnapshot::default(),
-            },
+            server_debug: super::debug::preview_server_debug_summary(),
             errors: vec![
                 "runtime debug: fetch runtime debug status: HTTP 403: private-canary".to_string(),
                 "private-canary: transport error".to_string(),

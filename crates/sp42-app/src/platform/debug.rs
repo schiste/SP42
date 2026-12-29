@@ -89,6 +89,11 @@ pub fn preview_dev_action_history() -> Vec<DevActionHistoryRecord> {
     Vec::new()
 }
 
+/// Read the server diagnostic summary.
+///
+/// # Errors
+///
+/// Returns an error if the request fails or the summary cannot be decoded.
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_server_debug_summary() -> Result<ServerDebugSummary, String> {
     get_json(
@@ -99,6 +104,11 @@ pub async fn fetch_server_debug_summary() -> Result<ServerDebugSummary, String> 
     .await
 }
 
+/// Read the current runtime diagnostics.
+///
+/// # Errors
+///
+/// Returns an error on request failure or an invalid runtime status object.
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_runtime_debug_status() -> Result<RuntimeDebugStatus, String> {
     let bytes = get_bytes(
@@ -109,6 +119,11 @@ pub async fn fetch_runtime_debug_status() -> Result<RuntimeDebugStatus, String> 
     parse_runtime_debug_status(&bytes)
 }
 
+/// Check the developer session capabilities for one wiki.
+///
+/// # Errors
+///
+/// Returns an error if the request fails or the capability report is malformed.
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_dev_auth_capabilities(wiki_id: &str) -> Result<DevAuthCapabilityReport, String> {
     get_json(
@@ -119,6 +134,11 @@ pub async fn fetch_dev_auth_capabilities(wiki_id: &str) -> Result<DevAuthCapabil
     .await
 }
 
+/// Load recent developer actions from the bridge.
+///
+/// # Errors
+///
+/// Returns an error on request failure or a malformed history collection or entry.
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_dev_action_history() -> Result<Vec<DevActionHistoryRecord>, String> {
     let bytes = get_bytes(
@@ -170,8 +190,7 @@ pub fn dev_action_history_lines(history: &[DevActionHistoryRecord]) -> Vec<Strin
             record.wiki_id,
             record
                 .rev_id
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| "none".to_string()),
+                .map_or_else(|| "none".to_string(), |value| value.to_string()),
             record.actor.as_deref().unwrap_or("unknown"),
             record.status
         ));
@@ -196,53 +215,40 @@ fn parse_runtime_debug_status(bytes: &[u8]) -> Result<RuntimeDebugStatus, String
 fn parse_dev_action_history(bytes: &[u8]) -> Result<Vec<DevActionHistoryRecord>, String> {
     let value: Value = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
 
-    match value {
-        Value::Array(entries) => entries
-            .into_iter()
-            .map(parse_history_record)
-            .collect::<Result<Vec<_>, _>>(),
+    let entries = match value {
+        Value::Array(entries) => entries,
         Value::Object(mut object) => {
-            if let Some(history) = object
+            let history = object
                 .remove("history")
                 .or_else(|| object.remove("entries"))
-            {
-                parse_history_value(history)
-            } else {
-                Err(
-                    "action history payload must contain a `history` or `entries` array"
-                        .to_string(),
-                )
-            }
+                .ok_or("action history payload must contain a `history` or `entries` array")?;
+            let Value::Array(entries) = history else {
+                return Err("action history collection must be an array".to_string());
+            };
+            entries
         }
-        _ => Err("action history response must be a JSON array or object".to_string()),
-    }
-}
-
-fn parse_history_value(value: Value) -> Result<Vec<DevActionHistoryRecord>, String> {
-    match value {
-        Value::Array(entries) => entries
-            .into_iter()
-            .map(parse_history_record)
-            .collect::<Result<Vec<_>, _>>(),
-        _ => Err("action history collection must be an array".to_string()),
-    }
+        _ => return Err("action history response must be a JSON array or object".to_string()),
+    };
+    entries.into_iter().map(parse_history_record).collect()
 }
 
 fn parse_history_record(value: Value) -> Result<DevActionHistoryRecord, String> {
-    let object = value
-        .as_object()
-        .ok_or_else(|| "action history entry must be a JSON object".to_string())?;
+    let Value::Object(mut object) = value else {
+        return Err("action history entry must be a JSON object".to_string());
+    };
 
     Ok(DevActionHistoryRecord {
-        timestamp_ms: read_u64(object, &["timestamp_ms", "timestamp", "created_at_ms"]),
-        wiki_id: read_string(object, &["wiki_id", "wiki"]).unwrap_or_else(|| "unknown".to_string()),
-        rev_id: read_u64(object, &["rev_id", "revision_id"]),
-        kind: read_string(object, &["kind", "action", "type"])
+        timestamp_ms: read_u64(&object, &["timestamp_ms", "timestamp", "created_at_ms"]),
+        wiki_id: read_string(&mut object, &["wiki_id", "wiki"])
             .unwrap_or_else(|| "unknown".to_string()),
-        actor: read_string(object, &["actor", "username", "user"]),
-        status: read_string(object, &["status", "state"]).unwrap_or_else(|| "unknown".to_string()),
-        summary: read_string(object, &["summary", "message", "note"]),
-        result: read_string(object, &["result", "response_preview", "response"]),
+        rev_id: read_u64(&object, &["rev_id", "revision_id"]),
+        kind: read_string(&mut object, &["kind", "action", "type"])
+            .unwrap_or_else(|| "unknown".to_string()),
+        actor: read_string(&mut object, &["actor", "username", "user"]),
+        status: read_string(&mut object, &["status", "state"])
+            .unwrap_or_else(|| "unknown".to_string()),
+        summary: read_string(&mut object, &["summary", "message", "note"]),
+        result: read_string(&mut object, &["result", "response_preview", "response"]),
     })
 }
 
@@ -256,10 +262,10 @@ fn read_u64(object: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<u6
     })
 }
 
-fn read_string(object: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
+fn read_string(object: &mut serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
     keys.iter().find_map(|key| {
-        object.get(*key).and_then(|value| match value {
-            Value::String(text) => Some(text.clone()),
+        object.remove(*key).and_then(|value| match value {
+            Value::String(text) => Some(text),
             Value::Number(number) => Some(number.to_string()),
             Value::Bool(flag) => Some(flag.to_string()),
             _ => None,
@@ -393,7 +399,7 @@ mod tests {
         let lines = dev_action_history_lines(&[DevActionHistoryRecord {
             timestamp_ms: Some(42),
             wiki_id: "frwiki".to_string(),
-            rev_id: Some(123456),
+            rev_id: Some(123_456),
             kind: "Rollback".to_string(),
             actor: Some("Tester".to_string()),
             status: "success".to_string(),

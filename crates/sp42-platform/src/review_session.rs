@@ -183,7 +183,49 @@ pub struct SessionEnded {
     pub ended_by: ReviewEndedBy,
 }
 
+#[derive(Clone, Copy)]
+enum ReviewPhase {
+    Open,
+    Feedback,
+    Ended(ReviewEndedBy),
+}
+
+impl ReviewPhase {
+    fn active(prompts: &[ReviewPrompt]) -> Self {
+        if prompts.is_empty() {
+            Self::Open
+        } else {
+            Self::Feedback
+        }
+    }
+
+    fn wire(self) -> (ReviewSessionStatus, Option<ReviewEndedBy>) {
+        match self {
+            Self::Open => (ReviewSessionStatus::Open, None),
+            Self::Feedback => (ReviewSessionStatus::Feedback, None),
+            Self::Ended(by) => (ReviewSessionStatus::Ended, Some(by)),
+        }
+    }
+}
+
 impl ReviewSession {
+    // The public fields also admit hand-built and deserialized sessions.
+    // Treat any evidence of closure as terminal until an explicit resume.
+    fn phase(&self) -> ReviewPhase {
+        match (self.status, self.ended_by) {
+            (_, Some(by)) => ReviewPhase::Ended(by),
+            (ReviewSessionStatus::Ended, None) => ReviewPhase::Ended(ReviewEndedBy::Operator),
+            (ReviewSessionStatus::Open | ReviewSessionStatus::Feedback, None) => {
+                ReviewPhase::active(&self.queued_prompts)
+            }
+        }
+    }
+
+    fn set_phase(&mut self, phase: ReviewPhase, now_ms: i64) {
+        (self.status, self.ended_by) = phase.wire();
+        self.updated_at_ms = now_ms;
+    }
+
     /// A fresh open session on `(wiki_id, title)` at `rev_id`.
     #[must_use]
     pub fn open(wiki_id: &str, title: &str, rev_id: u64, now_ms: i64) -> Self {
@@ -226,27 +268,21 @@ impl ReviewSession {
     /// [`ReopenRefused`] when the operator ended the session and the caller
     /// did not explicitly request a reopen.
     pub fn gate_reopen(&self, reopen_requested: bool) -> Result<(), ReopenRefused> {
-        if self.ended_by == Some(ReviewEndedBy::Operator) && !reopen_requested {
-            return Err(ReopenRefused);
+        match self.phase() {
+            ReviewPhase::Ended(ReviewEndedBy::Operator) if !reopen_requested => Err(ReopenRefused),
+            ReviewPhase::Open | ReviewPhase::Feedback | ReviewPhase::Ended(_) => Ok(()),
         }
-        Ok(())
     }
 
     /// Resume an ended session as open again (after [`Self::gate_reopen`]).
     /// Re-pinning to a *different* revision drops the findings overlay: the
     /// markers describe the old revision's blocks.
     pub fn resume(&mut self, rev_id: u64, now_ms: i64) {
-        self.status = if self.queued_prompts.is_empty() {
-            ReviewSessionStatus::Open
-        } else {
-            ReviewSessionStatus::Feedback
-        };
-        self.ended_by = None;
+        self.set_phase(ReviewPhase::active(&self.queued_prompts), now_ms);
         if self.rev_id != rev_id {
             self.findings.clear();
         }
         self.rev_id = rev_id;
-        self.updated_at_ms = now_ms;
     }
 
     /// Replace the session's findings overlay with one report's markers.
@@ -292,21 +328,16 @@ impl ReviewSession {
         end_session: bool,
         now_ms: i64,
     ) -> Result<(), SessionEnded> {
-        if self.status == ReviewSessionStatus::Ended {
-            return Err(SessionEnded {
-                // An ended session always records who ended it; fall back to
-                // the operator (the conservative gate) for hand-built state.
-                ended_by: self.ended_by.unwrap_or(ReviewEndedBy::Operator),
-            });
+        if let ReviewPhase::Ended(ended_by) = self.phase() {
+            return Err(SessionEnded { ended_by });
         }
         self.queued_prompts.extend(prompts);
-        if end_session {
-            self.status = ReviewSessionStatus::Ended;
-            self.ended_by = Some(ReviewEndedBy::Operator);
-        } else if !self.queued_prompts.is_empty() {
-            self.status = ReviewSessionStatus::Feedback;
-        }
-        self.updated_at_ms = now_ms;
+        let next = if end_session {
+            ReviewPhase::Ended(ReviewEndedBy::Operator)
+        } else {
+            ReviewPhase::active(&self.queued_prompts)
+        };
+        self.set_phase(next, now_ms);
         Ok(())
     }
 
@@ -314,24 +345,19 @@ impl ReviewSession {
     /// queued before an end still deliver first (marked `session_ended`);
     /// only a later poll reports `Ended`.
     pub fn take_feedback(&mut self, now_ms: i64) -> ReviewFeedbackTake {
-        if !self.queued_prompts.is_empty() {
-            let prompts = std::mem::take(&mut self.queued_prompts);
-            let session_ended = self.status == ReviewSessionStatus::Ended;
-            if !session_ended {
-                self.status = ReviewSessionStatus::Open;
+        let next = match self.phase() {
+            ReviewPhase::Open => return ReviewFeedbackTake::Waiting,
+            ReviewPhase::Feedback => ReviewPhase::Open,
+            ReviewPhase::Ended(ended_by) if self.queued_prompts.is_empty() => {
+                return ReviewFeedbackTake::Ended { ended_by };
             }
-            self.updated_at_ms = now_ms;
-            return ReviewFeedbackTake::Feedback {
-                prompts,
-                session_ended,
-                ended_by: self.ended_by,
-            };
-        }
-        match self.ended_by {
-            Some(ended_by) if self.status == ReviewSessionStatus::Ended => {
-                ReviewFeedbackTake::Ended { ended_by }
-            }
-            _ => ReviewFeedbackTake::Waiting,
+            terminal @ ReviewPhase::Ended(_) => terminal,
+        };
+        self.set_phase(next, now_ms);
+        ReviewFeedbackTake::Feedback {
+            prompts: std::mem::take(&mut self.queued_prompts),
+            session_ended: self.ended_by.is_some(),
+            ended_by: self.ended_by,
         }
     }
 
@@ -351,25 +377,24 @@ impl ReviewSession {
     /// downgrade the operator-ended reopen gate to a freely-reopenable
     /// agent end.
     pub fn end(&mut self, by: ReviewEndedBy, now_ms: i64) {
-        if self.status == ReviewSessionStatus::Ended {
+        if let ReviewPhase::Ended(_) = self.phase() {
             return;
         }
-        self.status = ReviewSessionStatus::Ended;
-        self.ended_by = Some(by);
-        self.updated_at_ms = now_ms;
+        self.set_phase(ReviewPhase::Ended(by), now_ms);
     }
 
     /// Wire-facing snapshot of this session.
     #[must_use]
     pub fn snapshot(&self) -> ReviewSessionSnapshot {
+        let (status, ended_by) = self.phase().wire();
         ReviewSessionSnapshot {
             wiki_id: self.wiki_id.clone(),
             title: self.title.clone(),
             rev_id: self.rev_id,
-            status: self.status,
+            status,
             pending_prompts: self.queued_prompts.len(),
             findings: self.findings.len(),
-            ended_by: self.ended_by,
+            ended_by,
             updated_at_ms: self.updated_at_ms,
         }
     }
@@ -651,6 +676,15 @@ pub fn poll_next_step(take: &ReviewFeedbackTake, title: &str) -> String {
         ),
         ReviewFeedbackTake::Feedback {
             session_ended: true,
+            ended_by: Some(ReviewEndedBy::Agent),
+            ..
+        } => format!(
+            "Final feedback batch: the agent ended the review of \"{title}\". Apply the \
+             feedback and stop polling. Open a new session if further review is needed."
+        ),
+        ReviewFeedbackTake::Feedback {
+            session_ended: true,
+            ended_by: Some(ReviewEndedBy::Operator) | None,
             ..
         } => format!(
             "Final feedback batch: the operator ended the review of \"{title}\". Apply the \
@@ -680,6 +714,9 @@ pub fn poll_status(take: &ReviewFeedbackTake) -> ReviewPollStatus {
         ReviewFeedbackTake::Ended { .. } => ReviewPollStatus::Ended,
     }
 }
+
+#[cfg(test)]
+mod lifecycle_tests;
 
 #[cfg(test)]
 mod tests {

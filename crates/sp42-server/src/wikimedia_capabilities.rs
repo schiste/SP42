@@ -1,9 +1,5 @@
-use std::env;
-use std::fmt;
-
 use reqwest::Client;
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
 use tracing::{debug, warn};
 
 use sp42_core::{
@@ -16,8 +12,9 @@ use sp42_wiki::{
     derive_wiki_capability_profile,
 };
 
+use crate::oauth_runtime::auth_json;
+
 const PROFILE_URL: &str = "https://meta.wikimedia.org/w/rest.php/oauth2/resource/profile";
-const ERROR_BODY_PREVIEW_LIMIT: usize = 240;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapabilityProbeTargets {
@@ -27,39 +24,31 @@ pub struct CapabilityProbeTargets {
 
 impl Default for CapabilityProbeTargets {
     fn default() -> Self {
-        let profile_url = env::var("SP42_TEST_PROFILE_URL")
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| PROFILE_URL.to_string());
-        let api_url = env::var("SP42_TEST_API_URL")
-            .ok()
-            .filter(|value| !value.trim().is_empty());
-
         Self {
-            profile_url,
-            api_url,
+            profile_url: PROFILE_URL.to_string(),
+            api_url: None,
         }
     }
 }
 
-#[derive(Debug, serde::Serialize, Deserialize)]
+#[derive(serde::Serialize, Deserialize)]
 struct OAuthProfile {
     username: String,
     #[serde(default)]
     grants: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct UserInfoEnvelope {
     query: UserInfoQuery,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct UserInfoQuery {
     userinfo: UserInfoPayload,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct UserInfoPayload {
     name: String,
     #[serde(default)]
@@ -68,70 +57,21 @@ struct UserInfoPayload {
     rights: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct TokenEnvelope {
     query: TokenQuery,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct TokenQuery {
     tokens: TokenPayload,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct TokenPayload {
     csrftoken: Option<String>,
     patroltoken: Option<String>,
     rollbacktoken: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CapabilityProbeStage {
-    Profile,
-    UserInfo,
-    Tokens,
-}
-
-impl CapabilityProbeStage {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Profile => "profile",
-            Self::UserInfo => "userinfo",
-            Self::Tokens => "tokens",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CapabilityProbeError {
-    stage: CapabilityProbeStage,
-    endpoint: String,
-    params: Option<String>,
-    message: String,
-    status: Option<u16>,
-    body_preview: Option<String>,
-}
-
-impl fmt::Display for CapabilityProbeError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "{} probe failed: endpoint={}",
-            self.stage.label(),
-            self.endpoint
-        )?;
-        if let Some(params) = &self.params {
-            write!(formatter, " params={params}")?;
-        }
-        if let Some(status) = self.status {
-            write!(formatter, " status={status}")?;
-        }
-        write!(formatter, " message={}", self.message)?;
-        if let Some(body_preview) = &self.body_preview {
-            write!(formatter, " body={body_preview}")?;
-        }
-        Ok(())
-    }
 }
 
 pub async fn probe_with_targets(
@@ -161,6 +101,10 @@ pub async fn probe_with_targets(
             fetched
         }
         Err(error) => {
+            warn!(
+                wiki_id = config.wiki_id.as_str(),
+                "wikimedia capability probe failed"
+            );
             report.checked = true;
             report.error = Some(error);
             report.notes.extend(base_notes(oauth_status));
@@ -191,11 +135,9 @@ async fn fetch_profile(
     token: &str,
     targets: &CapabilityProbeTargets,
 ) -> Result<OAuthProfile, String> {
-    fetch_json(
+    auth_json(
         client.get(&targets.profile_url).bearer_auth(token),
-        CapabilityProbeStage::Profile,
-        &targets.profile_url,
-        None,
+        "profile probe",
     )
     .await
 }
@@ -214,14 +156,9 @@ async fn fetch_userinfo(
         ("format", "json"),
         ("formatversion", "2"),
     ];
-    let envelope: UserInfoEnvelope = fetch_json(
-        client
-            .get(endpoint.clone())
-            .bearer_auth(token)
-            .query(&params),
-        CapabilityProbeStage::UserInfo,
-        &endpoint,
-        Some(query_string(&params)),
+    let envelope: UserInfoEnvelope = auth_json(
+        client.get(endpoint).bearer_auth(token).query(&params),
+        "userinfo probe",
     )
     .await?;
     Ok(envelope.query.userinfo)
@@ -241,14 +178,9 @@ async fn fetch_action_tokens(
         ("format", "json"),
         ("formatversion", "2"),
     ];
-    let envelope: TokenEnvelope = fetch_json(
-        client
-            .get(endpoint.clone())
-            .bearer_auth(token)
-            .query(&params),
-        CapabilityProbeStage::Tokens,
-        &endpoint,
-        Some(query_string(&params)),
+    let envelope: TokenEnvelope = auth_json(
+        client.get(endpoint).bearer_auth(token).query(&params),
+        "tokens probe",
     )
     .await?;
     Ok(envelope.query.tokens)
@@ -330,92 +262,6 @@ fn derive_report(
     }
 }
 
-async fn fetch_json<T>(
-    request: reqwest::RequestBuilder,
-    stage: CapabilityProbeStage,
-    endpoint: &str,
-    params: Option<String>,
-) -> Result<T, String>
-where
-    T: DeserializeOwned,
-{
-    let response = request.send().await.map_err(|error| {
-        CapabilityProbeError {
-            stage,
-            endpoint: endpoint.to_string(),
-            params: params.clone(),
-            message: error.to_string(),
-            status: None,
-            body_preview: None,
-        }
-        .to_string()
-    })?;
-
-    let status = response.status();
-    let body = response.text().await.map_err(|error| {
-        CapabilityProbeError {
-            stage,
-            endpoint: endpoint.to_string(),
-            params: params.clone(),
-            message: format!("failed to read response body: {error}"),
-            status: Some(status.as_u16()),
-            body_preview: None,
-        }
-        .to_string()
-    })?;
-
-    if !status.is_success() {
-        let error = CapabilityProbeError {
-            stage,
-            endpoint: endpoint.to_string(),
-            params,
-            message: "upstream returned a non-success status".to_string(),
-            status: Some(status.as_u16()),
-            body_preview: Some(preview_body(&body)),
-        };
-        warn!(error = %error, "wikimedia capability probe request failed");
-        return Err(error.to_string());
-    }
-
-    serde_json::from_str(&body).map_err(|error| {
-        let error = CapabilityProbeError {
-            stage,
-            endpoint: endpoint.to_string(),
-            params,
-            message: format!("response payload was invalid JSON: {error}"),
-            status: Some(status.as_u16()),
-            body_preview: Some(preview_body(&body)),
-        };
-        warn!(error = %error, "wikimedia capability probe response failed to decode");
-        error.to_string()
-    })
-}
-
-fn query_string(params: &[(&str, &str)]) -> String {
-    params
-        .iter()
-        .map(|(key, value)| format!("{key}={value}"))
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
-fn preview_body(body: &str) -> String {
-    let trimmed = body.trim();
-    if trimmed.is_empty() {
-        return "empty".to_string();
-    }
-
-    let preview = trimmed
-        .chars()
-        .take(ERROR_BODY_PREVIEW_LIMIT)
-        .collect::<String>();
-    if trimmed.chars().count() > ERROR_BODY_PREVIEW_LIMIT {
-        format!("{preview}...")
-    } else {
-        preview
-    }
-}
-
 fn base_notes(oauth_status: &LocalOAuthConfigStatus) -> Vec<String> {
     let mut notes = Vec::new();
 
@@ -459,6 +305,68 @@ mod tests {
         WikiRegistry::embedded_default()
             .expect("embedded wiki registry should load")
             .default_config()
+    }
+
+    #[tokio::test]
+    async fn auth_failures_do_not_reveal_endpoints_or_response_bodies() {
+        use axum::{Router, http::StatusCode, routing::get};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("address");
+        let app = Router::new()
+            .route(
+                "/error",
+                get(|| async { (StatusCode::FORBIDDEN, "body-sentinel") }),
+            )
+            .route(
+                "/invalid",
+                get(|| async { r#"{"username":"fixture","grants":"body-sentinel"}"# }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+        let client = Client::builder().no_proxy().build().expect("client");
+        let status = LocalOAuthConfigStatus {
+            client_id_present: true,
+            client_secret_present: true,
+            access_token_present: true,
+        };
+        let report = probe_with_targets(
+            &client,
+            Some("credential-sentinel"),
+            &status,
+            &default_wiki_config(),
+            &CapabilityProbeTargets {
+                profile_url: format!("http://{addr}/error?key=query-sentinel"),
+                api_url: None,
+            },
+        )
+        .await;
+        assert!(report.checked);
+        let message = report.error.as_deref().expect("probe failure");
+        assert!(message.contains("profile probe") && message.contains("403"));
+        assert!(
+            !serde_json::to_string(&report)
+                .expect("report")
+                .contains("sentinel")
+        );
+        for endpoint in [
+            format!("http://{addr}/invalid?key=query-sentinel"),
+            "http://bad host/path-sentinel".to_string(),
+        ] {
+            let Err(error) = crate::oauth_runtime::fetch_oauth_profile(
+                &client,
+                "credential-sentinel",
+                &endpoint,
+            )
+            .await
+            else {
+                panic!("expected profile failure")
+            };
+            assert!(error.contains("oauth profile fetch"));
+            assert!(!error.contains("sentinel"));
+        }
+        server.abort();
     }
 
     #[test]
@@ -510,7 +418,7 @@ mod tests {
         use axum::{Json, Router};
         use tokio::net::TcpListener;
 
-        #[derive(Debug, Deserialize)]
+        #[derive(Deserialize)]
         struct ApiQuery {
             meta: Option<String>,
             #[serde(rename = "type")]

@@ -70,7 +70,6 @@ pub(crate) async fn post_execute_action(
     let client = BearerHttpClient::new(state.http_client.clone(), session.access_token.clone());
     let executed_at_ms = state.clock.now_ms();
     info!(
-        session_id = session.session_id.as_str(),
         wiki_id = payload.wiki_id.as_str(),
         rev_id = payload.rev_id,
         kind = ?payload.kind,
@@ -661,7 +660,11 @@ pub(crate) async fn patrol_original_edit_if_possible(
     rev_id: u64,
 ) {
     if let Ok(patrol_token) = execute_fetch_token(client, config, TokenKind::Patrol).await
-        && let Err(error) = execute_patrol(
+        && let Err(ActionError::Execution {
+            http_status,
+            retryable,
+            ..
+        }) = execute_patrol(
             client,
             config,
             &PatrolRequest {
@@ -671,7 +674,12 @@ pub(crate) async fn patrol_original_edit_if_possible(
         )
         .await
     {
-        tracing::warn!(rev_id, %error, "auto-patrol failed; revision left unpatrolled");
+        tracing::warn!(
+            rev_id,
+            ?http_status,
+            retryable,
+            "auto-patrol failed; revision left unpatrolled"
+        );
     }
 }
 

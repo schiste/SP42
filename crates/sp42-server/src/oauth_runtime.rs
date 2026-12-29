@@ -8,7 +8,7 @@ use crate::http_errors::invalid_payload;
 use crate::local_env::LocalOAuthConfig;
 use crate::state::{AppState, PendingOAuthLogin};
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[derive(serde::Deserialize)]
 pub(crate) struct OAuthProfileResponse {
     pub(crate) username: String,
     #[serde(default)]
@@ -70,11 +70,12 @@ pub(crate) fn redirect_with_status(target: &str, key: &str, value: &str) -> Stri
     )
 }
 
-pub(crate) fn public_base_url(headers: &HeaderMap) -> Result<String, String> {
-    if let Ok(base_url) = std::env::var("SP42_PUBLIC_BASE_URL")
-        && !base_url.trim().is_empty()
-    {
-        return Ok(base_url.trim_end_matches('/').to_string());
+pub(crate) fn public_base_url(
+    headers: &HeaderMap,
+    configured: Option<&str>,
+) -> Result<String, String> {
+    if let Some(base_url) = configured {
+        return Ok(base_url.trim_end_matches('/').to_owned());
     }
 
     let host = headers
@@ -88,30 +89,33 @@ pub(crate) fn public_base_url(headers: &HeaderMap) -> Result<String, String> {
                 .to_string(),
         );
     }
-    let scheme = headers
-        .get("x-forwarded-proto")
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or("http");
+    let mut forwarded = headers.get_all("x-forwarded-proto").iter();
+    let scheme = match (forwarded.next(), forwarded.next()) {
+        (None, _) => "http",
+        (Some(value), None) if value.as_bytes().eq_ignore_ascii_case(b"http") => "http",
+        (Some(value), None) if value.as_bytes().eq_ignore_ascii_case(b"https") => "https",
+        _ => return Err("invalid forwarded protocol for oauth redirect URI".to_string()),
+    };
     Ok(format!("{scheme}://{host}"))
 }
 
-pub(crate) fn is_local_host(host: &str) -> bool {
-    let authority = host.trim();
-    let host_without_port = if authority.starts_with('[') {
-        authority
-            .split_once(']')
-            .map_or(authority, |(head, _)| &head[1..])
-    } else {
-        authority.split(':').next().unwrap_or(authority)
-    };
-
-    matches!(host_without_port, "localhost" | "127.0.0.1" | "::1")
+fn is_local_host(host: &str) -> bool {
+    ["localhost", "127.0.0.1", "[::1]"]
+        .into_iter()
+        .any(|local| {
+            host == local
+                || host
+                    .strip_prefix(local)
+                    .and_then(|suffix| suffix.strip_prefix(':'))
+                    .is_some_and(|port| {
+                        port.bytes().all(|c| c.is_ascii_digit()) && port.parse::<u16>().is_ok()
+                    })
+        })
 }
 
 pub(crate) fn oauth_client_config_for_request(
     state: &AppState,
-    headers: &HeaderMap,
+    callback_base: &str,
     wiki_id: &str,
 ) -> Result<OAuthClientConfig, (StatusCode, Json<serde_json::Value>)> {
     let config =
@@ -121,12 +125,8 @@ pub(crate) fn oauth_client_config_for_request(
         .client_id()
         .ok_or_else(|| invalid_payload("oauth client id is missing"))?
         .to_string();
-    let redirect_uri = reqwest::Url::parse(&format!(
-        "{}{}",
-        public_base_url(headers).map_err(|message| invalid_payload(&message))?,
-        AUTH_CALLBACK_PATH
-    ))
-    .map_err(|error| invalid_payload(&format!("oauth redirect URI was invalid: {error}")))?;
+    let redirect_uri = reqwest::Url::parse(&format!("{callback_base}{AUTH_CALLBACK_PATH}"))
+        .map_err(|error| invalid_payload(&format!("oauth redirect URI was invalid: {error}")))?;
 
     Ok(OAuthClientConfig {
         client_id,
@@ -182,31 +182,15 @@ pub(crate) async fn exchange_authorization_code(
     let client_secret = local_oauth
         .client_secret()
         .ok_or_else(|| "oauth client secret is missing".to_string())?;
-    let response = client
-        .post(oauth_config.token_url.clone())
-        .form(&[
-            ("grant_type", "authorization_code"),
-            ("client_id", oauth_config.client_id.as_str()),
-            ("client_secret", client_secret),
-            ("redirect_uri", oauth_config.redirect_uri.as_ref()),
-            ("code", code),
-            ("code_verifier", verifier),
-        ])
-        .send()
-        .await
-        .map_err(|error| format!("oauth token exchange failed: {error}"))?;
-    let status = response.status();
-    let body = response
-        .text()
-        .await
-        .map_err(|error| format!("oauth token response body could not be read: {error}"))?;
-    if !status.is_success() {
-        return Err(format!(
-            "oauth token exchange returned HTTP {status}: {body}"
-        ));
-    }
-    serde_json::from_str::<OAuthTokenResponse>(&body)
-        .map_err(|error| format!("oauth token response was invalid: {error}"))
+    let request = client.post(oauth_config.token_url.clone()).form(&[
+        ("grant_type", "authorization_code"),
+        ("client_id", oauth_config.client_id.as_str()),
+        ("client_secret", client_secret),
+        ("redirect_uri", oauth_config.redirect_uri.as_ref()),
+        ("code", code),
+        ("code_verifier", verifier),
+    ]);
+    auth_json(request, "oauth token exchange").await
 }
 
 pub(crate) async fn fetch_oauth_profile(
@@ -214,24 +198,38 @@ pub(crate) async fn fetch_oauth_profile(
     access_token: &str,
     profile_url: &str,
 ) -> Result<OAuthProfileResponse, String> {
-    let response = client
-        .get(profile_url)
-        .bearer_auth(access_token)
-        .send()
-        .await
-        .map_err(|error| format!("oauth profile fetch failed: {error}"))?;
+    auth_json(
+        client.get(profile_url).bearer_auth(access_token),
+        "oauth profile fetch",
+    )
+    .await
+}
+
+/// Errors cross the HTTP and logging boundaries. Neither a request URL, a
+/// provider response nor serde's diagnostic text is safe to include there.
+pub(crate) async fn auth_json<T: serde::de::DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+    stage: &'static str,
+) -> Result<T, String> {
+    let response = request.send().await.map_err(|error| {
+        let reason = if error.is_timeout() {
+            "timed out"
+        } else if error.is_connect() {
+            "connection failed"
+        } else {
+            "request failed"
+        };
+        format!("{stage}: {reason}")
+    })?;
     let status = response.status();
+    if !status.is_success() {
+        return Err(format!("{stage} returned HTTP {status}"));
+    }
     let body = response
         .text()
         .await
-        .map_err(|error| format!("oauth profile body could not be read: {error}"))?;
-    if !status.is_success() {
-        return Err(format!(
-            "oauth profile fetch returned HTTP {status}: {body}"
-        ));
-    }
-    serde_json::from_str::<OAuthProfileResponse>(&body)
-        .map_err(|error| format!("oauth profile response was invalid: {error}"))
+        .map_err(|_| format!("{stage}: unreadable response (HTTP {status})"))?;
+    serde_json::from_str(&body).map_err(|_| format!("{stage}: invalid response (HTTP {status})"))
 }
 
 pub(crate) fn validate_bootstrap_payload(
@@ -258,7 +256,35 @@ pub(crate) fn validate_bootstrap_payload(
 
 #[cfg(test)]
 mod tests {
-    use super::{HeaderValue, sanitize_redirect_target};
+    use super::{HeaderMap, HeaderValue, public_base_url, sanitize_redirect_target};
+
+    #[test]
+    fn configured_base_wins_and_local_scheme_is_constrained() {
+        let mut headers = HeaderMap::new();
+        headers.insert("host", HeaderValue::from_static("localhost:8788"));
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        assert_eq!(
+            public_base_url(&headers, None).expect("local"),
+            "https://localhost:8788"
+        );
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("ftp"));
+        assert!(public_base_url(&headers, None).is_err());
+        assert_eq!(
+            public_base_url(&headers, Some("https://example.org/app")).expect("configured"),
+            "https://example.org/app"
+        );
+        headers.remove("x-forwarded-proto");
+        headers.insert(
+            "host",
+            HeaderValue::from_static("localhost:123@other.example"),
+        );
+        assert!(public_base_url(&headers, None).is_err());
+        headers.insert("host", HeaderValue::from_static("[::1]:8788"));
+        assert_eq!(
+            public_base_url(&headers, None).expect("IPv6"),
+            "http://[::1]:8788"
+        );
+    }
 
     fn origins() -> Vec<HeaderValue> {
         vec![HeaderValue::from_static("https://app.example.org")]

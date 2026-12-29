@@ -27,50 +27,83 @@ pub struct StreamEvent {
 
 impl StreamEvent {
     pub fn byte_delta(&self) -> i32 {
-        (self.length_new - self.length_old) as i32
+        // The parser checks this range. Preserve saturation for directly
+        // constructed events, as in the server's StreamIngestor.
+        let delta = self.length_new.saturating_sub(self.length_old);
+        i32::try_from(delta).unwrap_or(if delta.is_negative() {
+            i32::MIN
+        } else {
+            i32::MAX
+        })
     }
+}
+
+#[derive(serde::Deserialize)]
+struct ChangePayload {
+    #[serde(rename = "type")]
+    kind: ChangeKind,
+    wiki: String,
+    title: String,
+    namespace: i32,
+    revision: Revision,
+    user: String,
+    timestamp: i64,
+    #[serde(default)]
+    bot: bool,
+    #[serde(default)]
+    minor: bool,
+    #[serde(default)]
+    patrolled: bool,
+    comment: Option<String>,
+    length: Option<Lengths>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ChangeKind {
+    Edit,
+    New,
+}
+
+#[derive(serde::Deserialize)]
+struct Revision {
+    new: std::num::NonZeroU64,
+    old: Option<u64>,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct Lengths {
+    new: u64,
+    old: Option<u64>,
 }
 
 /// Parse a JSON event from the EventStreams SSE `data:` line.
 pub fn parse_stream_event(json: &str) -> Option<StreamEvent> {
-    let v: serde_json::Value = serde_json::from_str(json).ok()?;
-
-    // Only process edits (not log, categorize, etc.)
-    let change_type = v.get("type")?.as_str()?;
-    if change_type != "edit" && change_type != "new" {
+    let payload: ChangePayload = serde_json::from_str(json).ok()?;
+    if payload.wiki.trim().is_empty() || payload.title.trim().is_empty() {
         return None;
     }
+    // The length object can be absent, and a new page has no previous length.
+    let length = payload.length.unwrap_or_default();
+    let length_old = i64::try_from(length.old.unwrap_or(0)).ok()?;
+    let length_new = i64::try_from(length.new).ok()?;
+    i32::try_from(length_new.checked_sub(length_old)?).ok()?;
 
     Some(StreamEvent {
-        wiki: v.get("wiki")?.as_str()?.to_string(),
-        title: v.get("title")?.as_str()?.to_string(),
-        namespace: v.get("namespace")?.as_i64()? as i32,
-        rev_id: v.get("revision")?.get("new")?.as_u64()?,
-        old_rev_id: v.get("revision")?.get("old")?.as_u64(),
-        user: v.get("user")?.as_str()?.to_string(),
-        bot: v.get("bot").and_then(|b| b.as_bool()).unwrap_or(false),
-        minor: v.get("minor").and_then(|b| b.as_bool()).unwrap_or(false),
-        new_page: change_type == "new",
-        patrolled: v
-            .get("patrolled")
-            .and_then(|b| b.as_bool())
-            .unwrap_or(false),
-        timestamp_ms: v.get("timestamp").and_then(|t| t.as_i64()).unwrap_or(0) * 1000,
-        comment: v
-            .get("comment")
-            .and_then(|c| c.as_str())
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string),
-        length_old: v
-            .get("length")
-            .and_then(|l| l.get("old"))
-            .and_then(|n| n.as_i64())
-            .unwrap_or(0),
-        length_new: v
-            .get("length")
-            .and_then(|l| l.get("new"))
-            .and_then(|n| n.as_i64())
-            .unwrap_or(0),
+        wiki: payload.wiki,
+        title: payload.title,
+        namespace: payload.namespace,
+        rev_id: payload.revision.new.get(),
+        old_rev_id: payload.revision.old,
+        user: payload.user,
+        bot: payload.bot,
+        minor: payload.minor,
+        new_page: matches!(payload.kind, ChangeKind::New),
+        patrolled: payload.patrolled,
+        timestamp_ms: payload.timestamp.checked_mul(1_000)?,
+        comment: payload.comment.filter(|value| !value.is_empty()),
+        length_old,
+        length_new,
     })
 }
 
@@ -155,6 +188,49 @@ mod tests {
         assert_eq!(ev.wiki, "frwiki");
         assert_eq!(ev.rev_id, 123);
         assert_eq!(ev.byte_delta(), 10);
+    }
+
+    #[wasm_bindgen_test]
+    fn new_page_can_omit_previous_revision_and_length() {
+        let event = parse_stream_event(
+            r#"{
+            "type":"new","wiki":"frwiki","title":"A","namespace":0,
+            "revision":{"new":23},"length":{"new":19},"user":"B","timestamp":123
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(event.old_rev_id, None);
+        assert!(event.new_page);
+        assert_eq!(event.byte_delta(), 19);
+        assert_eq!(event.timestamp_ms, 123_000);
+    }
+
+    #[wasm_bindgen_test]
+    fn malformed_or_overflowing_events_are_not_queued() {
+        let valid = serde_json::json!({
+            "type":"edit","wiki":"frwiki","title":"A","namespace":0,
+            "revision":{"new":23,"old":22},"user":"B","timestamp":123
+        });
+        assert!(parse_stream_event(&valid.to_string()).is_some());
+        for (field, invalid) in [
+            ("namespace", serde_json::json!(2_147_483_648_i64)),
+            ("timestamp", serde_json::json!(i64::MAX)),
+            ("timestamp", serde_json::Value::Null),
+            ("patrolled", serde_json::json!("false")),
+            ("revision", serde_json::json!({"new": 23, "old": "bad"})),
+            ("revision", serde_json::json!({"new": 0})),
+            ("wiki", serde_json::json!(" ")),
+            ("title", serde_json::json!("")),
+            ("length", serde_json::json!({"new": 2_147_483_648_i64})),
+            ("length", serde_json::json!({"new": 10, "old": -1})),
+        ] {
+            let mut payload = valid.clone();
+            payload[field] = invalid;
+            assert!(
+                parse_stream_event(&payload.to_string()).is_none(),
+                "{field}"
+            );
+        }
     }
 
     #[wasm_bindgen_test]

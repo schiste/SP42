@@ -968,15 +968,10 @@ async fn fetch_metadata<C>(client: &C, source_url: &str) -> Option<CitoidMetadat
 where
     C: HttpClient + ?Sized,
 {
-    let response = client
-        .execute(build_citoid_request(source_url))
-        .await
-        .ok()?;
-    if !(200..300).contains(&response.status) {
-        return None;
-    }
-    let raw = parse_citoid_response(&response.body)?;
-    build_citoid_header(&raw, source_url)
+    super::fallback::metadata(client, build_citoid_request(source_url), "citoid", |body| {
+        build_citoid_header(&parse_citoid_response(body)?, source_url)
+    })
+    .await
 }
 
 /// Run the bounded repair turn (SP42#25 layer 3): one extra call per support-class
@@ -1017,8 +1012,9 @@ async fn run_repair_turn<M>(
     )
     .await;
     for (index, attempt) in repairs {
-        if let Ok(attempt) = attempt {
-            model_verdicts[index].repair = Some(attempt);
+        match attempt {
+            Ok(attempt) => model_verdicts[index].repair = Some(attempt),
+            Err(error) => super::fallback::report("quote repair", &error),
         }
     }
 }
@@ -1128,7 +1124,8 @@ where
     let results = map_with_concurrency(panel.to_vec(), concurrency, |model, _index| async move {
         match execute_citation_verify(model_client, &model, params, inputs).await {
             Ok(verdict) => Ok(verdict),
-            Err(CitationVerificationError::InvalidResponse { .. }) => {
+            Err(error @ CitationVerificationError::InvalidResponse { .. }) => {
+                super::fallback::report("panel vote", &error);
                 source_unavailable_model_vote(&model, params, inputs)
             }
             Err(error) => Err(error),
@@ -1232,6 +1229,31 @@ mod tests {
     use crate::citation::verdict::{CitationVerdict, SupportLevel, Verdict};
     use crate::traits::{FixedClock, StubHttpClient};
     use crate::types::HttpResponse;
+
+    #[test]
+    fn optional_metadata_distinguishes_valid_sidecars_from_failed_requests() {
+        let valid = br#"[{"title":"Test"}]"#;
+        let response = |status, body: &[u8]| {
+            Ok(HttpResponse {
+                status,
+                headers: BTreeMap::new(),
+                body: body.to_vec(),
+            })
+        };
+        let client = StubHttpClient::new([
+            Err(sp42_types::HttpClientError::Transport {
+                message: "private-url-canary".into(),
+            }),
+            response(503, valid),
+            response(200, b"not-json"),
+            response(200, valid),
+        ]);
+        let lookup = || block_on(super::fetch_metadata(&client, "https://example.org"));
+        assert!(lookup().is_none());
+        assert!(lookup().is_none());
+        assert!(lookup().is_none());
+        assert_eq!(lookup().expect("metadata").title.as_deref(), Some("Test"));
+    }
 
     fn model() -> ModelRef {
         ModelRef::new("openrouter", "test-model", "test-model")

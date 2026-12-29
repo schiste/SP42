@@ -1,7 +1,9 @@
 //! Page-level verification: request, orchestrator output report, and stats.
 
+mod sources;
+
 use crate::citation::citoid::CitoidMetadata;
-use crate::citation::concurrency::{MAX_PREFETCH_CACHE_BYTES, PageLookups, map_with_concurrency};
+use crate::citation::concurrency::{PageLookups, map_with_concurrency};
 pub use crate::citation::contracts::PageVerificationRequest;
 use crate::citation::extract::{
     BlockFailure, BookUseSite, CitationUseSite, ExtractOutcome, SkippedReason, SkippedRef,
@@ -17,16 +19,17 @@ use crate::citation::verdict::{CitationVerdict, SupportLevel};
 use crate::citation::verify::{
     BookScanProvenance, CitationFinding, CitationVerificationRequest, FetchedSource,
     SourceProvenance, SourceUnavailableReason, VerificationOutcome, VerifyOptions,
-    book_scan_unavailable_outcome, book_searched_not_supported_outcome, fetch_source, sha256_hex,
+    book_scan_unavailable_outcome, book_searched_not_supported_outcome, sha256_hex,
     verify_citation_use_site,
 };
 use crate::errors::CitationVerificationError;
+use sources::Sources;
 use sp42_types::{Clock, HttpClient, ModelClient, ModelRef};
 use std::collections::{HashMap, HashSet};
 
 /// Bytes a prefetched source retains in the page cache: the extracted text plus the
 /// pre-extraction HTML kept for the usability gate. `raw_html` can dwarf `text` on
-/// chrome-heavy pages, so it must count against [`MAX_PREFETCH_CACHE_BYTES`] — otherwise
+/// chrome-heavy pages, so it must count against the page byte limit — otherwise
 /// the cache can hold far more than the intended cap.
 fn prefetch_retained_bytes(source: &FetchedSource) -> usize {
     source.text.len() + source.raw_html.as_ref().map_or(0, String::len)
@@ -231,76 +234,8 @@ fn finding_marker_detail(finding: &CitationFinding) -> Option<String> {
     }
 }
 
-/// Try archive fallbacks if the primary URL came back `SourceUnavailable`.
-/// Returns the original outcome if no archives work or if no archives exist.
-async fn try_archive_fallback<C, M>(
-    fetch_client: &C,
-    model_client: &M,
-    clock: &dyn Clock,
-    panel: &[ModelRef],
-    us: &crate::citation::extract::CitationUseSite,
-    outcome: Result<VerificationOutcome, CitationVerificationError>,
-    options: &VerifyOptions,
-) -> Result<VerificationOutcome, CitationVerificationError>
-where
-    C: HttpClient + ?Sized,
-    M: ModelClient + ?Sized,
-{
-    // Only fall back to an archive when the live URL is *unreachable* (dead link). An
-    // `Unusable` source (fetched 2xx but a PDF/JS shell/wrong page) is a tool limitation, not
-    // a dead link (ADR-0011 §7) — archiving it would wrongly stamp `archive_of` and tell the
-    // reviewer to repair a live URL that is fine. It would also usually be futile (the archived
-    // copy is the same unreadable artifact).
-    if let Ok(o) = &outcome
-        && matches!(o.finding.verdict, CitationVerdict::SourceUnavailable)
-        && o.finding.source_unavailable_reason == Some(SourceUnavailableReason::Unreachable)
-        && !us.archive_urls.is_empty()
-    {
-        for archive in &us.archive_urls {
-            if let Ok(body) = fetch_source(fetch_client, archive.as_str())
-                .await
-                .inspect_err(|error| super::fallback::report("archive fetch", error))
-            {
-                let mut alt_request = us.request.clone();
-                alt_request.source_url = archive.clone();
-                let mut alt_opts = options.clone();
-                // Don't fetch Citoid metadata for archive verification; the body fetch is the only
-                // network call we want to make for fallback sources.
-                alt_opts.include_metadata = false;
-                alt_opts.prefetched = Some(body);
-                if let Ok(mut alt) = verify_citation_use_site(
-                    fetch_client,
-                    model_client,
-                    clock,
-                    panel,
-                    &alt_request,
-                    Some(&us.context),
-                    us.use_site_ordinal,
-                    alt_opts,
-                )
-                .await
-                .inspect_err(|error| super::fallback::report("archive verification", error))
-                    && !matches!(alt.finding.verdict, CitationVerdict::SourceUnavailable)
-                {
-                    // The verdict came from the archive; record the unreachable live
-                    // URL it stands in for so the report can flag it for repair.
-                    alt.finding.archive_of = Some(us.request.source_url.clone());
-                    return Ok(alt);
-                }
-            }
-        }
-    }
-    outcome
-}
-
-/// Verify a single use-site, including archive fallback attempts if the primary
-/// URL is unavailable. Returns (`ref_id`, `block_ordinal`, `outcome`).
-///
-/// Used both by `verify_page`'s fan-out (with a shared prefetched-body cache)
-/// and directly by the Re-verify route (PRD-0014, with an empty `bodies` map
-/// so the source is always fetched fresh) — the single entry point for
-/// per-use-site verification, so Re-verify introduces no new verification
-/// logic of its own.
+/// Verify one use-site with the page verifier's archive and provenance rules.
+/// An empty body map makes Re-verify (PRD-0014) fetch the source afresh.
 pub async fn verify_one_use_site<C, M, S>(
     fetch_client: &C,
     model_client: &M,
@@ -319,46 +254,10 @@ where
     M: ModelClient + ?Sized,
     S: std::hash::BuildHasher,
 {
-    let mut opts = options.clone();
-    opts.prefetched = bodies.get(&us.request.source_url.to_string()).cloned();
-    let outcome = verify_citation_use_site(
-        fetch_client,
-        model_client,
-        clock,
-        panel,
-        &us.request,
-        Some(&us.context),
-        us.use_site_ordinal,
-        opts,
-    )
-    .await;
-
-    // Try archive fallbacks if primary came back unavailable.
-    let outcome = try_archive_fallback(
-        fetch_client,
-        model_client,
-        clock,
-        panel,
-        &us,
-        outcome,
-        options,
-    )
-    .await;
-
-    // Stamp the page-provenance the report needs to be self-contained: which ref
-    // this verdict belongs to, the claim it judged, and the context it was read
-    // against. (`archive_of` is stamped inside try_archive_fallback.)
-    let outcome = outcome.map(|mut o| {
-        o.finding.ref_id.clone_from(&us.ref_id);
-        o.finding.is_bare_url_ref = us.is_bare_url_ref;
-        o.finding.claim.clone_from(&us.request.claim);
-        o.finding
-            .preceding_context
-            .clone_from(&us.context.preceding_sentences);
-        o
-    });
-
-    (us.ref_id, us.block_ordinal, outcome)
+    let body = bodies.get(us.request.source_url.as_str());
+    Sources::new(fetch_client, model_client, clock, panel, options)
+        .verify(us, body)
+        .await
 }
 
 /// Tally the page-level summary counts from the verified findings. The
@@ -784,75 +683,9 @@ where
     (resolution, verdict)
 }
 
-/// Prefetch each distinct source URL once, into the shared body cache the
-/// use-site fan-out reads — but cap the retained bytes so a citation-heavy
-/// page can't OOM the server. Fetches run in concurrency-sized chunks and
-/// *caching* stops once retained bodies reach `MAX_PREFETCH_CACHE_BYTES`; any
-/// URL past the budget is simply not prefetched, so `verify_one_use_site`
-/// lazily (re)fetches it on demand (un-deduped). Peak retained ≈ budget +
-/// `page_concurrency` * source cap. A proper evict-after-last-use fix is
-/// tracked in SP42#59. A transport error inserts a sentinel (empty text,
-/// status 0) so no use-site re-fetches; the empty-text path routes to
-/// `SourceUnavailable` via the body-usability gate.
-async fn prefetch_bodies<C>(
-    fetch_client: &C,
-    use_sites: &[crate::citation::extract::CitationUseSite],
-    page_concurrency: usize,
-) -> HashMap<String, FetchedSource>
-where
-    C: HttpClient + ?Sized,
-{
-    let mut distinct: Vec<String> = Vec::new();
-    for us in use_sites {
-        let u = us.request.source_url.to_string();
-        if !distinct.contains(&u) {
-            distinct.push(u);
-        }
-    }
-    let mut bodies: HashMap<String, FetchedSource> = HashMap::new();
-    let mut retained_bytes: usize = 0;
-    let mut budget_hit = false;
-    for chunk in distinct.chunks(page_concurrency) {
-        if retained_bytes >= MAX_PREFETCH_CACHE_BYTES {
-            budget_hit = true;
-            break;
-        }
-        let fetched = map_with_concurrency(chunk.to_vec(), page_concurrency, |url, _| async move {
-            (url.clone(), fetch_source(fetch_client, &url).await)
-        })
-        .await;
-        for (url, result) in fetched {
-            let source = result.unwrap_or_else(|error| {
-                super::fallback::report("source prefetch", &error);
-                FetchedSource {
-                    text: String::new(),
-                    status: 0,
-                    content_type: String::new(),
-                    raw_html: None,
-                    book_snippet: false,
-                }
-            });
-            retained_bytes += prefetch_retained_bytes(&source);
-            bodies.insert(url, source);
-        }
-    }
-    if budget_hit {
-        tracing::warn!(
-            distinct_sources = distinct.len(),
-            cached_sources = bodies.len(),
-            retained_bytes,
-            "verify_page source-body cache hit its byte budget; remaining sources will be \
-             re-fetched per use-site (un-deduped) to bound memory"
-        );
-    }
-    bodies
-}
-
-/// Verify every use-site in `extract` against its source. Fetches each distinct
-/// source URL once (shared via the prefetched option), fans the existing
-/// per-use-site verifier with bounded concurrency, and assembles a read-only
-/// report. A per-use-site error becomes an extraction-failure entry, never a
-/// top-level error.
+/// Verify every use-site in `extract` against its source. Claims share each
+/// distinct primary body. A per-use-site error becomes an extraction-failure
+/// entry, never a top-level error.
 ///
 /// Concurrency is two-level and multiplicative: `page_concurrency` bounds how
 /// many use-sites (and distinct source fetches) are in flight at once, while
@@ -905,39 +738,43 @@ where
         .count();
     let refs_seen = distinct_use_site_refs.len() + skipped_only + failures.len();
 
-    // Pre-bind shared refs OUTSIDE the closures so the spawned futures capture
-    // plain `&`/`&dyn` (Copy) references, not re-borrows of locals — mirrors the
-    // panel fan-out in verify.rs and avoids fighting the borrow checker.
-    let fetch_client: &C = fetch_client;
-    let model_client: &M = model_client;
-    let clock: &dyn Clock = clock;
-    let panel: &[ModelRef] = panel;
-
-    // 1. Prefetch each distinct source URL once, into a shared body cache.
-    // Page-level concurrency: distinct fetches in flight. The per-use-site panel
-    // concurrency stays `options.concurrency` (applied inside verify_one_use_site).
-    let page_concurrency = page_concurrency.max(1);
-    let bodies = prefetch_bodies(fetch_client, &use_sites, page_concurrency).await;
-
-    // 2. Fan verify over use-sites, sharing the prefetched body.
-    // Every distinct URL is now in `bodies` (including sentinel entries for failed fetches),
-    // so every use-site finds a prefetched body and never re-fetches.
-    // Archive URLs are consulted on-demand only if the primary URL returns SourceUnavailable.
-    let mut extraction_failures = failures;
-    let mut findings = Vec::new();
-    let results = map_with_concurrency(use_sites, page_concurrency, |us, _| {
-        verify_one_use_site(
-            fetch_client,
+    // Keep both lanes inside one page and model budget. Reserve at most
+    // three slots for the third-party book APIs (ADR-0015). A single slot
+    // keeps the original web-then-book schedule.
+    let limit = page_concurrency.max(1);
+    let book_limit = if use_sites.is_empty() {
+        limit
+    } else {
+        limit / 2
+    }
+    .clamp(1, 3)
+    .min(book_use_sites.len());
+    let sources = Sources::new(fetch_client, model_client, clock, panel, &options);
+    let book_reads = BookReads {
+        client: fetch_client,
+        identifiers: PageLookups::default(),
+        scans: ScanReads::with_budget(sources.budget()),
+    };
+    let web = sources.verify_all(use_sites, (limit - book_limit).max(1));
+    let books = map_with_concurrency(book_use_sites, book_limit, |site, _| {
+        verify_book_use_site(
+            &book_reads,
             model_client,
             clock,
             panel,
-            us,
-            &bodies,
+            page,
+            site,
             &options,
         )
-    })
-    .await;
+    });
+    let (results, book_results) = if limit == 1 {
+        (web.await, books.await)
+    } else {
+        futures::join!(web, books)
+    };
 
+    let mut extraction_failures = failures;
+    let mut findings = Vec::new();
     for (ref_id, block_ordinal, outcome) in results {
         match outcome {
             Ok(o) => findings.push(o.finding),
@@ -948,33 +785,6 @@ where
         }
     }
 
-    drop(bodies);
-
-    // 3. Book citations (PRD-0009 Layers 1+2): resolve each against Open
-    // Library, ground resolved books in their exact-edition scan's
-    // search-inside snippets, and refine the skip for unresolved ones.
-    // Read-only against two third-party hosts; concurrency stays low out of
-    // REST politeness (ADR-0015 sizes third-party REST fan-out at <= 3).
-    let book_reads = BookReads {
-        client: fetch_client,
-        identifiers: PageLookups::default(),
-        scans: ScanReads::default(),
-    };
-    let page_ref = page;
-    let book_options = &options;
-    let book_results =
-        map_with_concurrency(book_use_sites, page_concurrency.clamp(1, 3), |site, _| {
-            verify_book_use_site(
-                &book_reads,
-                model_client,
-                clock,
-                panel,
-                page_ref,
-                site,
-                book_options,
-            )
-        })
-        .await;
     let mut book_resolutions = Vec::new();
     for (resolution, verdict) in book_results {
         book_resolutions.push(resolution);
@@ -990,7 +800,6 @@ where
     // lane's internal order (Codex P2, PR 147).
     findings.sort_by_key(|finding| finding.use_site_ordinal);
 
-    // 4. Stats.
     let stats = tally_stats(
         refs_seen,
         &findings,
@@ -1373,6 +1182,64 @@ mod orchestrator_tests {
         ) -> Result<HttpResponse, sp42_types::HttpClientError> {
             self.urls.lock().unwrap().push(request.url.clone());
             self.responses.execute(request).await
+        }
+    }
+
+    #[test]
+    fn book_and_web_reads_overlap_within_the_page_limit() {
+        use futures::FutureExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct PendingReads {
+            books: AtomicUsize,
+            web: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl HttpClient for PendingReads {
+            async fn execute(
+                &self,
+                request: sp42_types::HttpRequest,
+            ) -> Result<HttpResponse, sp42_types::HttpClientError> {
+                if request.url.host_str() == Some("openlibrary.org") {
+                    self.books.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    self.web.fetch_add(1, Ordering::SeqCst);
+                }
+                std::future::pending().await
+            }
+        }
+
+        let mut extract = extract_use_sites(&[book_block(None)], &page());
+        let web = &two_use_sites_same_url().use_sites[0];
+        let book = extract.book_use_sites.pop().unwrap();
+        for index in 1..=8 {
+            let mut site = web.clone();
+            site.request.source_url.set_path(&format!("/{index}"));
+            extract.use_sites.push(site);
+            let mut site = book.clone();
+            site.book.identifiers = vec![
+                crate::wikitext_editor::BookIdentifier::oclc(&format!("1234567{index}")).unwrap(),
+            ];
+            extract.book_use_sites.push(site);
+        }
+        for (limit, expected_books) in [(1, 0), (2, 1), (8, 3)] {
+            let http = PendingReads::default();
+            let pending = verify_page(
+                &http,
+                &StubModelClient::new([]),
+                &FixedClock::new(0),
+                &[model_ref()],
+                &page(),
+                extract.clone(),
+                VerifyOptions::default(),
+                limit,
+            )
+            .now_or_never();
+            assert!(pending.is_none());
+            assert_eq!(http.books.load(Ordering::SeqCst), expected_books);
+            assert_eq!(http.web.load(Ordering::SeqCst), limit - expected_books);
         }
     }
 
@@ -1909,6 +1776,81 @@ mod orchestrator_tests {
     }
 
     #[test]
+    fn archive_misses_and_hits_are_shared_without_requesting_later_fallbacks() {
+        let mut extracted = two_use_sites_same_url();
+        let first = url::Url::parse("https://archive.org/web/20241101/first").unwrap();
+        let second = url::Url::parse("https://archive.org/web/20241102/second").unwrap();
+        let last = url::Url::parse("https://archive.org/web/20241103/last").unwrap();
+        for site in &mut extracted.use_sites {
+            site.archive_urls = vec![first.clone(), second.clone(), last.clone()];
+        }
+        let http = CountingClient::new([
+            Ok(HttpResponse {
+                status: 404,
+                ..response("")
+            }),
+            Err(sp42_types::HttpClientError::Transport {
+                message: "offline".into(),
+            }),
+            Ok(response(&"Cats purr and sleep. ".repeat(20))),
+        ]);
+        let model = StubModelClient::new(
+            (0..2).map(|_| Ok(completion(r#"{"verdict":"SUPPORTED","quote":"Cats purr"}"#))),
+        );
+        let report = futures::executor::block_on(verify_page(
+            &http,
+            &model,
+            &FixedClock::new(0),
+            &[model_ref()],
+            &page(),
+            extracted,
+            VerifyOptions {
+                include_metadata: true,
+                ..VerifyOptions::default()
+            },
+            2,
+        ));
+        let urls = http.urls.lock().unwrap();
+        assert_eq!(urls.len(), 3);
+        assert_eq!(urls[1..], [first, second.clone()]);
+        assert_eq!(report.stats.supported, 2);
+        for finding in report.findings {
+            assert_eq!(finding.provenance.url, second);
+            assert_eq!(finding.archive_of, Some(urls[0].clone()));
+        }
+    }
+
+    #[test]
+    fn failed_prompt_metadata_is_looked_up_once_per_source() {
+        let http = CountingClient::new([
+            Ok(response(&"Cats purr and sleep. ".repeat(20))),
+            Err(sp42_types::HttpClientError::Transport {
+                message: "offline".into(),
+            }),
+        ]);
+        let model = StubModelClient::new(
+            (0..2).map(|_| Ok(completion(r#"{"verdict":"SUPPORTED","quote":"Cats purr"}"#))),
+        );
+        let report = futures::executor::block_on(verify_page(
+            &http,
+            &model,
+            &FixedClock::new(0),
+            &[model_ref()],
+            &page(),
+            two_use_sites_same_url(),
+            VerifyOptions {
+                include_metadata: true,
+                ..VerifyOptions::default()
+            },
+            2,
+        ));
+        let urls = http.urls.lock().unwrap();
+        assert_eq!(urls.len(), 2);
+        assert!(urls[1].path().contains("/citation/"));
+        assert_eq!(report.stats.supported, 2);
+    }
+
+    #[test]
     fn archive_fallback_used_when_primary_unavailable() {
         use futures::executor::block_on;
 
@@ -1937,8 +1879,7 @@ mod orchestrator_tests {
         assert_eq!(extract.use_sites.len(), 1);
 
         // HTTP queue: primary returns 503 (unavailable), archive returns good body.
-        // The primary fetch is done in verify_page's dedupe pass; the archive fetch
-        // is on-demand in try_archive_fallback.
+        // The archive fetch runs only after a failed primary.
         // Note: body must be >= 300 chars to pass the body-usability gate.
         let archive_body = b"This is the archived version of the page with substantial content \
 that exceeds the minimum body length threshold. It contains enough text to demonstrate that \
@@ -1947,13 +1888,13 @@ provides context about the cited material. This ensures that the body classifier
 reject it as too short, allowing the verification process to proceed normally."
             .to_vec();
         let http = StubHttpClient::new([
-            // Primary fetch (dedupe pass in verify_page)
+            // Primary fetch
             Ok(HttpResponse {
                 status: 503,
                 headers: std::collections::BTreeMap::new(),
                 body: vec![],
             }),
-            // Archive fetch (fallback in try_archive_fallback)
+            // Archive fetch
             Ok(HttpResponse {
                 status: 200,
                 headers: std::collections::BTreeMap::new(),

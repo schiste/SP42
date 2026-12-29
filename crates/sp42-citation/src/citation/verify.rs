@@ -36,7 +36,7 @@ use super::body_classifier::{BodyUsabilityReason, classify_source_usability};
 use super::citoid::{
     CitoidMetadata, build_citoid_header, build_citoid_request, parse_citoid_response,
 };
-use super::concurrency::map_with_concurrency;
+use super::concurrency::{PageLookups, map_with_concurrency};
 use super::locate_quote::{locate_quote, locate_quote_fuzzy};
 use super::parsing::{ParsedVerdict, parse_repair_response, parse_verdict_response};
 use super::prompts::{ClaimContext, build_repair_prompt, build_verify_prompt};
@@ -1052,114 +1052,177 @@ where
     C: HttpClient + ?Sized,
     M: ModelClient + ?Sized,
 {
-    if panel.is_empty() {
-        return Err(CitationVerificationError::InvalidRequest {
-            message: "model panel is empty".to_string(),
-        });
-    }
-
-    let fetched = match &options.prefetched {
-        Some(source) => source.clone(),
-        None => fetch_source(fetch_client, request.source_url.as_str()).await?,
-    };
-    let provenance = SourceProvenance {
-        url: request.source_url.clone(),
-        content_hash: sha256_hex(fetched.text.as_bytes()),
-        fetched_at: clock.now_ms(),
-        http_status: Some(fetched.status),
-    };
-
-    let body = if fetched.text.is_empty() {
-        None
-    } else {
-        Some(fetched.text.as_str())
-    };
-    let mut usability = classify_source_usability(
-        request.source_url.as_str(),
-        &fetched.content_type,
-        fetched.raw_html.as_deref(),
-        body,
-    );
-    // ADR-0024 Decision 4: a search-inside snippet body bypasses ONLY the
-    // generic short-body floor — a verbatim OCR snippet is a valid grounding
-    // body well below the web-page floor. Every other unusability reason
-    // still applies, and an empty snippet (`body == None`) stays unusable.
-    if fetched.book_snippet
-        && body.is_some()
-        && usability.reason == super::body_classifier::BodyUsabilityReason::ShortBody
-    {
-        usability = super::body_classifier::BodyUsability {
-            usable: true,
-            reason: super::body_classifier::BodyUsabilityReason::Ok,
-        };
-    }
-    if !usability.usable {
-        return Ok(unusable_source_outcome(
-            usability.reason,
-            &provenance,
+    let verifier = Verifier::new(fetch_client, model_client, clock, panel);
+    verifier
+        .verify(
+            request,
+            context,
             use_site_ordinal,
-        ));
+            &options,
+            options.prefetched.as_ref(),
+        )
+        .await
+}
+
+/// Shared only for the duration of one verification run. Sources rejected by
+/// the usability gate never trigger a metadata lookup.
+pub(super) struct Verifier<'a, C: ?Sized, M: ?Sized> {
+    pub(super) fetch_client: &'a C,
+    model_client: &'a M,
+    clock: &'a dyn Clock,
+    panel: &'a [ModelRef],
+    metadata: PageLookups<Option<CitoidMetadata>>,
+}
+
+impl<'a, C: HttpClient + ?Sized, M: ModelClient + ?Sized> Verifier<'a, C, M> {
+    pub(super) fn new(
+        fetch_client: &'a C,
+        model_client: &'a M,
+        clock: &'a dyn Clock,
+        panel: &'a [ModelRef],
+    ) -> Self {
+        Self {
+            fetch_client,
+            model_client,
+            clock,
+            panel,
+            metadata: PageLookups::default(),
+        }
     }
 
-    // Citoid metadata is verification-prompt context only (never grounded, never
-    // attached to the finding here). The page report's *display* metadata is fetched
-    // separately, deduped and paced, by the server route.
-    let metadata = if let Some(sidecar) = options.metadata_sidecar.clone() {
-        Some(sidecar)
-    } else if options.include_metadata {
-        fetch_metadata(fetch_client, request.source_url.as_str()).await
-    } else {
-        None
-    };
-    let inputs = VerifyModelInputs {
-        claim: &request.claim,
-        source_text: &fetched.text,
-        source_url: request.source_url.as_str(),
-        metadata: metadata.as_ref(),
-        context,
-    };
-
-    let params = &options.params;
-    let concurrency = options.concurrency.max(1);
-    let results = map_with_concurrency(panel.to_vec(), concurrency, |model, _index| async move {
-        match execute_citation_verify(model_client, &model, params, inputs).await {
-            Ok(verdict) => Ok(verdict),
-            Err(error @ CitationVerificationError::InvalidResponse { .. }) => {
-                super::fallback::report("panel vote", &error);
-                source_unavailable_model_vote(&model, params, inputs)
-            }
-            Err(error) => Err(error),
+    async fn metadata(&self, options: &VerifyOptions, url: &str) -> Option<CitoidMetadata> {
+        if let Some(sidecar) = &options.metadata_sidecar {
+            Some(sidecar.clone())
+        } else if options.include_metadata {
+            self.metadata
+                .read(
+                    url.to_owned(),
+                    fetch_metadata(self.fetch_client, url),
+                    |_| true,
+                )
+                .await
+        } else {
+            None
         }
-    })
-    .await;
-    let mut model_verdicts: Vec<ModelVerdict> = results.into_iter().collect::<Result<_, _>>()?;
+    }
 
-    // Bounded repair turn (SP42#25 layer 3): one extra call per support-class vote whose
-    // quote failed to locate. Best-effort — a failed repair call leaves the vote as-is.
-    if options.repair_turn {
-        run_repair_turn(
-            model_client,
-            params,
+    pub(super) async fn verify(
+        &self,
+        request: &CitationVerificationRequest,
+        context: Option<&ClaimContext>,
+        use_site_ordinal: u32,
+        options: &VerifyOptions,
+        prefetched: Option<&FetchedSource>,
+    ) -> Result<VerificationOutcome, CitationVerificationError> {
+        if self.panel.is_empty() {
+            return Err(CitationVerificationError::InvalidRequest {
+                message: "model panel is empty".to_string(),
+            });
+        }
+
+        let fetched = match prefetched {
+            Some(source) => source,
+            None => &fetch_source(self.fetch_client, request.source_url.as_str()).await?,
+        };
+        let provenance = SourceProvenance {
+            url: request.source_url.clone(),
+            content_hash: sha256_hex(fetched.text.as_bytes()),
+            fetched_at: self.clock.now_ms(),
+            http_status: Some(fetched.status),
+        };
+
+        let body = if fetched.text.is_empty() {
+            None
+        } else {
+            Some(fetched.text.as_str())
+        };
+        let mut usability = classify_source_usability(
+            request.source_url.as_str(),
+            &fetched.content_type,
+            fetched.raw_html.as_deref(),
+            body,
+        );
+        // ADR-0024 Decision 4: a search-inside snippet body bypasses ONLY the
+        // generic short-body floor — a verbatim OCR snippet is a valid grounding
+        // body well below the web-page floor. Every other unusability reason
+        // still applies, and an empty snippet (`body == None`) stays unusable.
+        if fetched.book_snippet
+            && body.is_some()
+            && usability.reason == super::body_classifier::BodyUsabilityReason::ShortBody
+        {
+            usability = super::body_classifier::BodyUsability {
+                usable: true,
+                reason: super::body_classifier::BodyUsabilityReason::Ok,
+            };
+        }
+        if !usability.usable {
+            return Ok(unusable_source_outcome(
+                usability.reason,
+                &provenance,
+                use_site_ordinal,
+            ));
+        }
+
+        // Citoid metadata is verification-prompt context only (never grounded, never
+        // attached to the finding here). The page report's *display* metadata is fetched
+        // separately, deduped and paced, by the server route.
+        let metadata = self.metadata(options, request.source_url.as_str()).await;
+        let inputs = VerifyModelInputs {
+            claim: &request.claim,
+            source_text: &fetched.text,
+            source_url: request.source_url.as_str(),
+            metadata: metadata.as_ref(),
+            context,
+        };
+
+        let params = &options.params;
+        let concurrency = options.concurrency.max(1);
+        let model_client = self.model_client;
+        let results = map_with_concurrency(
+            self.panel.to_vec(),
             concurrency,
-            inputs,
-            &fetched.text,
-            &mut model_verdicts,
+            |model, _index| async move {
+                match execute_citation_verify(model_client, &model, params, inputs).await {
+                    Ok(verdict) => Ok(verdict),
+                    Err(error @ CitationVerificationError::InvalidResponse { .. }) => {
+                        super::fallback::report("panel vote", &error);
+                        source_unavailable_model_vote(&model, params, inputs)
+                    }
+                    Err(error) => Err(error),
+                }
+            },
         )
         .await;
-    }
+        let mut model_verdicts: Vec<ModelVerdict> =
+            results.into_iter().collect::<Result<_, _>>()?;
 
-    let mut finding = assemble_citation_finding(
-        &fetched.text,
-        &provenance,
-        &model_verdicts,
-        use_site_ordinal,
-    );
-    // Attach a bounded excerpt of what the panel read (windowed on the located
-    // quote) — reviewer context the surfaced finding does not otherwise carry.
-    // Source metadata is attached separately by the server route (deduped + paced).
-    finding.source_excerpt = build_source_excerpt(&fetched.text, finding.passage.as_ref());
-    let votes = build_model_votes(&model_verdicts, &fetched.text);
-    Ok(VerificationOutcome { finding, votes })
+        // Bounded repair turn (SP42#25 layer 3): one extra call per support-class vote whose
+        // quote failed to locate. Best-effort — a failed repair call leaves the vote as-is.
+        if options.repair_turn {
+            run_repair_turn(
+                model_client,
+                params,
+                concurrency,
+                inputs,
+                &fetched.text,
+                &mut model_verdicts,
+            )
+            .await;
+        }
+
+        let mut finding = assemble_citation_finding(
+            &fetched.text,
+            &provenance,
+            &model_verdicts,
+            use_site_ordinal,
+        );
+        // Attach a bounded excerpt of what the panel read (windowed on the located
+        // quote) — reviewer context the surfaced finding does not otherwise carry.
+        // Source metadata is attached separately by the server route (deduped + paced).
+        finding.source_excerpt = build_source_excerpt(&fetched.text, finding.passage.as_ref());
+        let votes = build_model_votes(&model_verdicts, &fetched.text);
+        Ok(VerificationOutcome { finding, votes })
+    }
 }
 
 #[cfg(test)]

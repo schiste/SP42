@@ -31,11 +31,12 @@ impl Default for CapabilityProbeTargets {
     }
 }
 
-#[derive(serde::Serialize, Deserialize)]
-struct OAuthProfile {
-    username: String,
+#[derive(Clone, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
+pub(crate) struct OAuthProfile {
+    pub(crate) username: String,
     #[serde(default)]
-    grants: Vec<String>,
+    pub(crate) grants: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -80,6 +81,7 @@ pub async fn probe_with_targets(
     oauth_status: &LocalOAuthConfigStatus,
     config: &WikiConfig,
     targets: &CapabilityProbeTargets,
+    validated_profile: Option<OAuthProfile>,
 ) -> DevAuthCapabilityReport {
     let mut report = DevAuthCapabilityReport {
         wiki_id: config.wiki_id.clone(),
@@ -95,7 +97,7 @@ pub async fn probe_with_targets(
         return report;
     };
 
-    match fetch_report(client, token, config, targets).await {
+    match fetch_report(client, token, config, targets, validated_profile).await {
         Ok(mut fetched) => {
             fetched.notes.extend(base_notes(oauth_status));
             fetched
@@ -118,16 +120,22 @@ async fn fetch_report(
     token: &str,
     config: &WikiConfig,
     targets: &CapabilityProbeTargets,
+    validated_profile: Option<OAuthProfile>,
 ) -> Result<DevAuthCapabilityReport, String> {
     debug!(
         wiki_id = config.wiki_id.as_str(),
         "probing wikimedia capabilities"
     );
-    let profile = fetch_profile(client, token, targets).await?;
-    let userinfo = fetch_userinfo(client, token, config, targets).await?;
-    let tokens = fetch_action_tokens(client, token, config, targets).await?;
-
-    Ok(derive_report(config, profile, userinfo, &tokens))
+    let profile = match validated_profile {
+        Some(profile) => profile,
+        None => fetch_profile(client, token, targets).await?,
+    };
+    let (userinfo, tokens) = tokio::join!(
+        fetch_userinfo(client, token, config, targets),
+        fetch_action_tokens(client, token, config, targets),
+    );
+    // Keep the userinfo error first even when token lookup finishes earlier.
+    Ok(derive_report(config, profile, userinfo?, &tokens?))
 }
 
 async fn fetch_profile(
@@ -340,6 +348,7 @@ mod tests {
                 profile_url: format!("http://{addr}/error?key=query-sentinel"),
                 api_url: None,
             },
+            None,
         )
         .await;
         assert!(report.checked);
@@ -367,6 +376,69 @@ mod tests {
             assert!(!error.contains("sentinel"));
         }
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn callback_profile_is_reused_and_api_reads_overlap_in_error_order() {
+        use axum::{Router, http::StatusCode, routing::get};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
+        let both = Arc::new(tokio::sync::Barrier::new(2));
+        let app = Router::new()
+            .route(
+                "/profile",
+                get(move || async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    r#"{"username":"fixture"}"#
+                }),
+            )
+            .route(
+                "/api",
+                get(move || {
+                    let both = both.clone();
+                    async move {
+                        both.wait().await;
+                        StatusCode::FORBIDDEN
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = crate::tests::MockServer::start(listener, app);
+        let targets = CapabilityProbeTargets {
+            profile_url: format!("http://{addr}/profile"),
+            api_url: Some(format!("http://{addr}/api")),
+        };
+        let client = Client::builder().no_proxy().build().unwrap();
+        let profile =
+            crate::oauth_runtime::fetch_oauth_profile(&client, "fixture", &targets.profile_url)
+                .await
+                .unwrap();
+        let report = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            probe_with_targets(
+                &client,
+                Some("fixture"),
+                &LocalOAuthConfigStatus {
+                    client_id_present: true,
+                    client_secret_present: true,
+                    access_token_present: true,
+                },
+                &default_wiki_config(),
+                &targets,
+                Some(profile),
+            ),
+        )
+        .await
+        .expect("userinfo and tokens must reach the barrier together");
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            report.error.as_deref(),
+            Some("userinfo probe returned HTTP 403 Forbidden")
+        );
     }
 
     #[test]
@@ -493,6 +565,7 @@ mod tests {
                 profile_url: format!("http://{addr}/oauth2/resource/profile"),
                 api_url: Some(format!("http://{addr}/w/api.php")),
             },
+            None,
         )
         .await;
 

@@ -33,224 +33,66 @@ pub fn FilterBar(
     /// checkboxes match server behavior for configured wikis. Codex review #90.
     default_namespaces: ReadSignal<Vec<i32>>,
 ) -> impl IntoView {
-    macro_rules! update_filter {
-        ($body:expr) => {{
-            let updater: Box<dyn Fn(&mut PatrolFilterParams)> = Box::new($body);
-            let mut current = filters.get();
-            current.query.rccontinue = None;
-            updater(&mut current);
-            set_filters.set(current);
-        }};
-    }
-
-    let summary_text = move || {
-        let f = filters.get();
-        let mut parts = vec![format!("{} edits", f.query.limit)];
-        if f.query.unpatrolled_only.is_enabled() {
-            parts.push("unpatrolled".to_string());
-        }
-        if !f.query.include_minor.is_enabled() {
-            parts.push("no minor".to_string());
-        }
-        if f.query.include_bots.is_enabled() {
-            parts.push("+ bots".to_string());
-        }
-        if let Some(ref tag) = f.query.tag_filter {
-            parts.push(format!("tag:{tag}"));
-        }
-        parts.join(", ")
+    let controls = FilterControls {
+        filters,
+        set_filters,
     };
-
     FilterDisclosure(FilterDisclosureProps::new(
-        Signal::derive(move || format!("Filters: {}", summary_text())),
+        Signal::derive(move || filters.with(filter_summary)),
         ui_children(move || {
             view! {
                 {filter_select(
                     "Limit:",
                     SelectProps::new("patrol-limit", numeric_options(&["15", "25", "50"]))
-                        .with_value(Signal::derive(move || filters.get().query.limit.to_string()))
+                        .with_value(Signal::derive(move || filters.with(|f| f.query.limit.to_string())))
                         .with_density(Density::Compact)
                         .on_change(move |ev| {
-                            let value: u16 = event_target_value(&ev).parse().unwrap_or(15);
-                            update_filter!(move |f| f.query.limit = value);
+                            let value = event_target_value(&ev).parse().unwrap_or(15);
+                            controls.change(|f| f.query.limit = value);
                         }),
                 )}
-
                 {Separator()}
-
-                {filter_checkbox(
-                    "filter-unpatrolled",
-                    "Unpatrolled only",
-                    Signal::derive(move || filters.get().query.unpatrolled_only.is_enabled()),
-                    move |ev| {
-                        let checked = event_target_checked(&ev);
-                        update_filter!(move |f| f.query.unpatrolled_only = FlagState::from(checked));
-                    },
-                )}
-                {filter_checkbox(
-                    "filter-hide-minor",
-                    "Hide minor",
-                    Signal::derive(move || !filters.get().query.include_minor.is_enabled()),
-                    move |ev| {
-                        let checked = event_target_checked(&ev);
-                        update_filter!(move |f| f.query.include_minor = FlagState::from(!checked));
-                    },
-                )}
-                {filter_checkbox(
-                    "filter-bots",
-                    "Bots",
-                    Signal::derive(move || filters.get().query.include_bots.is_enabled()),
-                    move |ev| {
-                        let checked = event_target_checked(&ev);
-                        update_filter!(move |f| f.query.include_bots = FlagState::from(checked));
-                    },
-                )}
-
+                {controls.checkbox("filter-unpatrolled", "Unpatrolled only",
+                    |f| f.query.unpatrolled_only.is_enabled(),
+                    |f, checked| f.query.unpatrolled_only = FlagState::from(checked))}
+                {controls.checkbox("filter-hide-minor", "Hide minor",
+                    |f| !f.query.include_minor.is_enabled(),
+                    |f, checked| f.query.include_minor = FlagState::from(!checked))}
+                {controls.checkbox("filter-bots", "Bots",
+                    |f| f.query.include_bots.is_enabled(),
+                    |f, checked| f.query.include_bots = FlagState::from(checked))}
                 {Separator()}
-
-                {filter_checkbox(
-                    "filter-registered",
-                    "Registered",
-                    Signal::derive(move || filters.get().query.include_registered.is_enabled()),
-                    move |ev| {
-                        let checked = event_target_checked(&ev);
-                        update_filter!(move |f| f.query.include_registered = FlagState::from(checked));
-                    },
-                )}
-                {filter_checkbox(
-                    "filter-anonymous",
-                    "Anonymous",
-                    Signal::derive(move || filters.get().query.include_anonymous.is_enabled()),
-                    move |ev| {
-                        let checked = event_target_checked(&ev);
-                        update_filter!(move |f| f.query.include_anonymous = FlagState::from(checked));
-                    },
-                )}
-                {filter_checkbox(
-                    "filter-temporary",
-                    "Temporary",
-                    Signal::derive(move || filters.get().query.include_temporary.is_enabled()),
-                    move |ev| {
-                        let checked = event_target_checked(&ev);
-                        update_filter!(move |f| f.query.include_temporary = FlagState::from(checked));
-                    },
-                )}
-                {filter_checkbox(
-                    "filter-hide-new-pages",
-                    "Hide new pages",
-                    Signal::derive(move || !filters.get().query.include_new_pages.is_enabled()),
-                    move |ev| {
-                        let checked = event_target_checked(&ev);
-                        update_filter!(move |f| f.query.include_new_pages = FlagState::from(!checked));
-                    },
-                )}
-                {filter_checkbox(
-                    "filter-group-edits",
-                    "Group edits",
-                    Signal::derive(move || filters.get().group_edits),
-                    move |ev| {
-                        let checked = event_target_checked(&ev);
-                        update_filter!(move |f| f.group_edits = checked);
-                    },
-                )}
-
+                {controls.checkbox("filter-registered", "Registered",
+                    |f| f.query.include_registered.is_enabled(),
+                    |f, checked| f.query.include_registered = FlagState::from(checked))}
+                {controls.checkbox("filter-anonymous", "Anonymous",
+                    |f| f.query.include_anonymous.is_enabled(),
+                    |f, checked| f.query.include_anonymous = FlagState::from(checked))}
+                {controls.checkbox("filter-temporary", "Temporary",
+                    |f| f.query.include_temporary.is_enabled(),
+                    |f, checked| f.query.include_temporary = FlagState::from(checked))}
+                {controls.checkbox("filter-hide-new-pages", "Hide new pages",
+                    |f| !f.query.include_new_pages.is_enabled(),
+                    |f, checked| f.query.include_new_pages = FlagState::from(!checked))}
+                {controls.checkbox("filter-group-edits", "Group edits",
+                    |f| f.group_edits,
+                    |f, checked| f.group_edits = checked)}
                 {Separator()}
-
-                {filter_select(
-                    "Min score:",
-                    SelectProps::new("filter-min-score", numeric_options(&["0", "10", "20", "30", "50", "70"]))
-                        .with_value(Signal::derive(move || {
-                            filters
-                                .get()
-                                .query
-                                .min_score
-                                .map_or_else(|| "0".to_string(), |score| score.to_string())
-                        }))
-                        .with_density(Density::Compact)
-                        .on_change(move |ev| {
-                            let value: i32 = event_target_value(&ev).parse().unwrap_or(0);
-                            update_filter!(move |f| f.query.min_score = if value == 0 { None } else { Some(value) });
-                        }),
-                )}
-
-                {Field(
-                    FieldProps::new(
-                        "Tag:",
-                        ui_children(move || {
-                            view! {
-                                {TextInput(
-                                    TextInputProps::new("filter-tag")
-                                        .with_value(Signal::derive(move || {
-                                            filters.get().query.tag_filter.unwrap_or_default()
-                                        }))
-                                        .with_placeholder("e.g. mw-reverted")
-                                        .with_density(Density::Compact)
-                                        .with_width(Width::Short)
-                                        .on_change(on_text_input(move |value| {
-                                            update_filter!(move |f| {
-                                                f.query.tag_filter = if value.trim().is_empty() {
-                                                    None
-                                                } else {
-                                                    Some(value.trim().to_string())
-                                                };
-                                            });
-                                        })),
-                                )}
-                            }
-                            .into_any()
-                        }),
-                    )
-                    .with_id("filter-tag")
-                    .with_density(Density::Compact),
-                )}
-
+                {controls.minimum_score()}
+                {controls.tag()}
                 {Separator()}
-
-                {NAMESPACE_OPTIONS
-                    .iter()
-                    .map(|&(ns, name)| {
-                        filter_checkbox(
-                            format!("filter-namespace-{ns}"),
-                            name,
-                            Signal::derive(move || {
-                                let namespaces = filters.get().query.namespaces;
-                                if namespaces.is_empty() {
-                                    default_namespaces.get().contains(&ns)
-                                } else {
-                                    namespaces.contains(&ns)
-                                }
-                            }),
-                            move |ev| {
-                                let checked = event_target_checked(&ev);
-                                update_filter!(move |f| {
-                                    if f.query.namespaces.is_empty() {
-                                        f.query.namespaces = default_namespaces.get_untracked();
-                                    }
-                                    let list = &mut f.query.namespaces;
-                                    if checked && !list.contains(&ns) {
-                                        list.push(ns);
-                                        list.sort_unstable();
-                                    } else if !checked {
-                                        list.retain(|&n| n != ns);
-                                    }
-                                });
-                            },
-                        )
-                    })
-                    .collect_view()}
-
+                {NAMESPACE_OPTIONS.iter().map(|&(ns, name)| {
+                    controls.namespace(ns, name, default_namespaces)
+                }).collect_view()}
                 {Spacer()}
-
                 {Button(
                     ButtonProps::new("Load older \u{25b8}")
                         .with_surface(ButtonSurface::Ghost)
                         .with_density(Density::Compact)
-                        .with_disabled(Signal::derive(move || next_continue.get().is_none()))
+                        .with_disabled(Signal::derive(move || next_continue.with(Option::is_none)))
                         .on_click(move |_| {
-                            if let Some(token) = next_continue.get() {
-                                let mut current = filters.get();
-                                current.query.rccontinue = Some(token);
-                                set_filters.set(current);
+                            if let Some(token) = next_continue.get_untracked() {
+                                set_filters.update(|f| f.query.rccontinue = Some(token));
                             }
                         }),
                 )}
@@ -258,6 +100,143 @@ pub fn FilterBar(
             .into_any()
         }),
     ))
+}
+
+fn filter_summary(filters: &PatrolFilterParams) -> String {
+    let query = &filters.query;
+    let mut parts = vec![format!("Filters: {} edits", query.limit)];
+    if query.unpatrolled_only.is_enabled() {
+        parts.push("unpatrolled".to_string());
+    }
+    if !query.include_minor.is_enabled() {
+        parts.push("no minor".to_string());
+    }
+    if query.include_bots.is_enabled() {
+        parts.push("+ bots".to_string());
+    }
+    if let Some(tag) = &query.tag_filter {
+        parts.push(format!("tag:{tag}"));
+    }
+    parts.join(", ")
+}
+
+#[derive(Clone, Copy)]
+struct FilterControls {
+    filters: ReadSignal<PatrolFilterParams>,
+    set_filters: WriteSignal<PatrolFilterParams>,
+}
+
+impl FilterControls {
+    // All changes except explicit pagination start a new result set.
+    fn change(self, update: impl FnOnce(&mut PatrolFilterParams)) {
+        self.set_filters.update(|current| {
+            current.query.rccontinue = None;
+            update(current);
+        });
+    }
+
+    fn checkbox(
+        self,
+        id: &'static str,
+        label: &'static str,
+        checked: fn(&PatrolFilterParams) -> bool,
+        update: fn(&mut PatrolFilterParams, bool),
+    ) -> impl IntoView {
+        filter_checkbox(
+            id,
+            label,
+            Signal::derive(move || self.filters.with(checked)),
+            move |ev| {
+                let value = event_target_checked(&ev);
+                self.change(|filters| update(filters, value));
+            },
+        )
+    }
+
+    fn minimum_score(self) -> impl IntoView {
+        filter_select(
+            "Min score:",
+            SelectProps::new(
+                "filter-min-score",
+                numeric_options(&["0", "10", "20", "30", "50", "70"]),
+            )
+            .with_value(Signal::derive(move || {
+                self.filters
+                    .with(|f| f.query.min_score.unwrap_or(0).to_string())
+            }))
+            .with_density(Density::Compact)
+            .on_change(move |ev| {
+                let value = event_target_value(&ev).parse().unwrap_or(0);
+                self.change(|f| f.query.min_score = (value != 0).then_some(value));
+            }),
+        )
+    }
+
+    fn tag(self) -> impl IntoView {
+        Field(
+            FieldProps::new(
+                "Tag:",
+                ui_children(move || {
+                    TextInput(
+                        TextInputProps::new("filter-tag")
+                            .with_value(Signal::derive(move || {
+                                self.filters
+                                    .with(|f| f.query.tag_filter.clone().unwrap_or_default())
+                            }))
+                            .with_placeholder("e.g. mw-reverted")
+                            .with_density(Density::Compact)
+                            .with_width(Width::Short)
+                            .on_change(on_text_input(move |value| {
+                                let tag = value.trim();
+                                self.change(|f| {
+                                    f.query.tag_filter = (!tag.is_empty()).then(|| tag.to_owned());
+                                });
+                            })),
+                    )
+                    .into_any()
+                }),
+            )
+            .with_id("filter-tag")
+            .with_density(Density::Compact),
+        )
+    }
+
+    fn namespace(
+        self,
+        ns: i32,
+        name: &'static str,
+        defaults: ReadSignal<Vec<i32>>,
+    ) -> impl IntoView {
+        filter_checkbox(
+            format!("filter-namespace-{ns}"),
+            name,
+            Signal::derive(move || {
+                self.filters.with(|filters| {
+                    let namespaces = &filters.query.namespaces;
+                    if namespaces.is_empty() {
+                        defaults.with(|items| items.contains(&ns))
+                    } else {
+                        namespaces.contains(&ns)
+                    }
+                })
+            }),
+            move |ev| {
+                let checked = event_target_checked(&ev);
+                self.change(|filters| {
+                    let list = &mut filters.query.namespaces;
+                    if list.is_empty() {
+                        *list = defaults.get_untracked();
+                    }
+                    if checked && !list.contains(&ns) {
+                        list.push(ns);
+                        list.sort_unstable();
+                    } else if !checked {
+                        list.retain(|&n| n != ns);
+                    }
+                });
+            },
+        )
+    }
 }
 
 fn filter_select(label: &'static str, select: SelectProps) -> impl IntoView {
@@ -312,6 +291,34 @@ fn event_target_checked(ev: &leptos::ev::Event) -> bool {
     use wasm_bindgen::JsCast;
     ev.target()
         .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
-        .map(|el| el.checked())
-        .unwrap_or(false)
+        .is_some_and(|el| el.checked())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn changing_a_filter_resets_the_cursor_and_keeps_other_settings() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let mut initial = PatrolFilterParams::default();
+            initial.query.limit = 25;
+            initial.query.rccontinue = Some("next".into());
+            let (filters, set_filters) = signal(initial);
+            let controls = FilterControls {
+                filters,
+                set_filters,
+            };
+            controls.change(|f| f.query.tag_filter = Some("mw-reverted".into()));
+            filters.with_untracked(|current| {
+                assert!(current.query.rccontinue.is_none());
+                assert_eq!(current.query.limit, 25);
+                let label = filter_summary(current);
+                assert!(label.starts_with("Filters: 25 edits"));
+                assert!(label.ends_with("tag:mw-reverted"));
+            });
+        });
+    }
 }

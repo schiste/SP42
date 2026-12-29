@@ -80,11 +80,13 @@ pub fn QueueColumn(
                 <For each=move || ids.get() key=|id| *id children=move |id| {
                     let row = row_for(rows,id);
                     let selected = Memo::new(move |_| selected_rev_id.get() == Some(id));
-                    move || row.get().map(|(item,count)| queue_item(item,count,selected,set_selected_rev_id))
+                    move || row.with(|state| {
+                        state.as_ref().map(|(item, count)| queue_item(item, *count, selected, set_selected_rev_id))
+                    })
                 }/>
                 {move || (ids.with(Vec::len) < count.get()).then(|| {
                     Button(ButtonProps::new("Show more edits").on_click(move |_| {
-                        requested.set(ids.with_untracked(Vec::len) + PAGE)
+                        requested.set(ids.with_untracked(Vec::len) + PAGE);
                     }))
                 })}
             }.into_any())).with_gap(Gap::None)).into_any()
@@ -93,11 +95,11 @@ pub fn QueueColumn(
 }
 
 fn queue_item(
-    item: Arc<QueuedEdit>,
+    item: &QueuedEdit,
     group_count: usize,
     selected: Memo<bool>,
     set_selected_rev_id: WriteSignal<Option<u64>>,
-) -> impl IntoView {
+) -> impl IntoView + use<> {
     let score = item.score.total;
     let title = item.event.title.clone();
     let is_patrolled = item.event.is_patrolled.is_enabled();
@@ -260,9 +262,9 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             let read = || {
-                retained.iter().for_each(|item| {
+                for item in &retained {
                     assert!(item.get_untracked().is_some());
-                })
+                }
             };
             read();
             assert_eq!(renders.load(Ordering::Relaxed), 199);

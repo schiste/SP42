@@ -27,12 +27,13 @@ pub fn ActionBar(
     let patrol_title = tooltip(SessionActionKind::Patrol);
     let undo_title = tooltip(SessionActionKind::Undo);
 
-    let preflight_notes = preflight.notes.join(" ");
+    let notes = preflight.notes;
 
     Toolbar(
         ToolbarProps::new(
             "Patrol actions",
             ui_children(move || {
+                let preflight_notes = notes.join(" ");
                 view! {
                     {Button(recommend_when(
                         ButtonProps::new("R Rollback")

@@ -3409,12 +3409,26 @@ struct MockWikiBackend {
 }
 
 async fn spawn_mock_wiki_backend(page_wikitext: &'static str) -> MockWikiBackend {
+    spawn_wiki_with_save_reply(
+        page_wikitext,
+        serde_json::json!({
+            "edit": { "result": "Success", "pageid": 1, "title": "Exemple", "newrevid": 4243 }
+        }),
+    )
+    .await
+}
+
+async fn spawn_wiki_with_save_reply(
+    page_wikitext: &'static str,
+    save_reply: serde_json::Value,
+) -> MockWikiBackend {
     let edit_bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
     let total_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let recorded = edit_bodies.clone();
     let request_counter = total_requests.clone();
     let handler = move |request: axum::extract::Request| {
         let recorded = recorded.clone();
+        let save_reply = save_reply.clone();
         let request_counter = request_counter.clone();
         async move {
             request_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -3443,9 +3457,7 @@ async fn spawn_mock_wiki_backend(page_wikitext: &'static str) -> MockWikiBackend
                     .lock()
                     .expect("mock edit log should lock")
                     .push(body);
-                serde_json::json!({
-                    "edit": { "result": "Success", "pageid": 1, "title": "Exemple", "newrevid": 4243 }
-                })
+                save_reply
             } else if body.contains("action=patrol") {
                 serde_json::json!({ "patrol": { "rcid": 7, "ns": 0, "title": "Exemple" } })
             } else {
@@ -3479,6 +3491,115 @@ fn wiki_config_for_backend(base_url: &str) -> sp42_core::WikiConfig {
         .parse()
         .expect("mock api url should parse");
     config
+}
+
+#[tokio::test]
+async fn unchanged_inline_edit_records_local_history_without_patrol_or_public_audit() {
+    let backend = spawn_wiki_with_save_reply(
+        "A word B",
+        serde_json::json!({"edit":{"result":"Success","nochange":""}}),
+    )
+    .await;
+    let mut state = test_state();
+    state.capability_targets.api_url = Some(format!("{}/w/api.php", backend.base_url));
+    let now = state.clock.now_ms();
+    let mut session = test_session("Reviewer", "test-token", now);
+    session.capability_cache.insert(
+        "frwiki".into(),
+        crate::state::CachedCapabilityReport {
+            fetched_at_ms: now,
+            report: capability_report_allowing_edit(),
+        },
+    );
+    let id = install_session(&state, None, session, now).await;
+    let payload = inline_edit_request(None, Some("word".into()), Some("word".into()));
+    let response = build_router(state.clone())
+        .oneshot(
+            Request::post(sp42_core::routes::DEV_ACTION_EXECUTE_PATH)
+                .header(
+                    axum::http::header::COOKIE,
+                    format!("{SESSION_COOKIE_NAME}={id}"),
+                )
+                .header(CSRF_HEADER_NAME, "csrf-token")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&payload).expect("serialize action"),
+                ))
+                .expect("request"),
+        )
+        .await
+        .expect("route");
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("response");
+    let result: sp42_core::SessionActionExecutionResponse =
+        serde_json::from_slice(&bytes).expect("action response");
+    assert!(!result.accepted);
+    assert_eq!(
+        result.warnings,
+        ["no change — the edit may have already been reverted"]
+    );
+    let sessions = state.sessions.read().await;
+    let history = &sessions[&id].action_history;
+    assert_eq!(history.len(), 1);
+    assert!(!history[0].accepted);
+    assert_eq!(history[0].warnings, result.warnings);
+    assert_eq!(history[0].error, result.message);
+    // CSRF, page read, save. No patrol token, patrol or public audit calls.
+    assert_eq!(backend.total_requests.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn bare_url_apply_patrols_only_a_confirmed_save() {
+    for (reply, expected_requests, ok) in [
+        (
+            serde_json::json!({"edit":{"result":"Success","newrevid":43}}),
+            4,
+            true,
+        ),
+        (
+            serde_json::json!({"edit":{"result":"Success","nochange":true}}),
+            2,
+            true,
+        ),
+        (serde_json::json!({"edit":{"result":"Success"}}), 2, false),
+        (
+            serde_json::json!({"edit":{"result":"Failure","newrevid":43}}),
+            2,
+            false,
+        ),
+        (
+            serde_json::json!({"edit":{"result":"Success","newrevid":0}}),
+            2,
+            false,
+        ),
+        (
+            serde_json::json!({"error":{"code":"editconflict"}}),
+            2,
+            false,
+        ),
+    ] {
+        let backend = spawn_wiki_with_save_reply("unused page text", reply).await;
+        let mut config = wiki_config_for_backend(&backend.base_url);
+        config.templates.bare_url_citation = Some("cite web".to_string());
+        let client = crate::runtime_adapters::BearerHttpClient::new(
+            reqwest::Client::new(),
+            "test-access-token".to_string(),
+        );
+        let result = crate::citation_routes::execute_bare_url_apply(
+            &client,
+            &config,
+            &bare_url_apply_payload(None),
+            &bare_url_test_editor("https://example.org/article"),
+        )
+        .await;
+        assert_eq!(result.is_ok(), ok);
+        assert_eq!(
+            backend.total_requests.load(Ordering::SeqCst),
+            expected_requests
+        );
+    }
 }
 
 #[tokio::test]

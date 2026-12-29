@@ -10,11 +10,10 @@ use std::time::Duration;
 use sp42_core::{
     ActionError, ActionResponseSummary, BareUrlApplyRequest, BareUrlApplyResponse, BareUrlDeclined,
     BareUrlOutcome, BareUrlProposal, BareUrlProposalsRequest, BareUrlProposalsResponse,
-    CitoidMetadata, FlagState, PageVerificationRequest, TokenKind, VerifyOptions,
-    WikiPageSaveRequest, WikitextEditor, WikitextNodeKind, WikitextNodeLocator, WikitextPageRef,
-    bare_url_references, build_citoid_header, citoid_language, execute_fetch_token,
-    execute_wiki_page_save, extract_use_sites, parse_action_response_summary,
-    render_bare_url_citation, verify_one_use_site, verify_page,
+    CitoidMetadata, PageVerificationRequest, TokenKind, VerifyOptions, WikitextEditor,
+    WikitextNodeKind, WikitextNodeLocator, WikitextPageRef, bare_url_references,
+    build_citoid_header, citoid_language, execute_fetch_token, extract_use_sites,
+    parse_action_response_summary, render_bare_url_citation, verify_one_use_site, verify_page,
 };
 
 use axum::{
@@ -28,8 +27,7 @@ use crate::wiki_reads::{Citoid, CitoidLookup, fetch_latest_revid};
 use sp42_types::HttpResponse;
 
 use crate::action_routes::{
-    action_error_from_editor, action_error_response, patrol_original_edit_if_possible,
-    replace_node_or_refuse,
+    action_error_from_editor, action_error_response, replace_node_or_refuse, save_page_edit,
 };
 use crate::config_for_state_wiki;
 use crate::http_errors::{forbidden_error, unauthorized_error};
@@ -445,24 +443,16 @@ pub(crate) async fn execute_bare_url_apply(
         .clone()
         .filter(|summary| !summary.trim().is_empty())
         .unwrap_or_else(|| BARE_URL_DEFAULT_SUMMARY.to_string());
-    let save_response = execute_wiki_page_save(
+    save_page_edit(
         client,
         config,
-        &WikiPageSaveRequest {
-            title: payload.title.clone(),
-            text: updated_text,
-            token,
-            summary: Some(summary),
-            baserevid: Some(payload.rev_id),
-            tags: Vec::new(),
-            watchlist: None,
-            create_only: FlagState::Disabled,
-            minor: FlagState::Disabled,
-        },
+        &payload.title,
+        payload.rev_id,
+        token,
+        updated_text,
+        summary,
     )
-    .await?;
-    patrol_original_edit_if_possible(client, config, payload.rev_id).await;
-    Ok(save_response)
+    .await
 }
 
 /// Gate that checks edit capability from a capability report.

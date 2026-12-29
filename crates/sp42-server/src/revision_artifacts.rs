@@ -8,42 +8,22 @@ use axum::{
 };
 use sp42_core::{
     ContentDiff, ContentDiffReport, QueuedEdit, RenderedHunkPreview, RenderedHunkSide,
-    RevisionContent, StructuredDiff, WikiConfig, build_media_diff, collect_label_ids, diff_lines,
-    parse_labels, parse_revision_contents, render_entity_diff_report, route_content_diff,
+    RevisionContent, WikiConfig, build_media_diff, collect_label_ids, diff_lines, parse_labels,
+    parse_revision_contents, render_entity_diff_report, route_content_diff,
 };
 use tracing::warn;
 
 use crate::action_routes::truncate_response_body;
 use crate::http_errors::{gateway_error, unauthorized_error};
-use crate::state::AppState;
+use crate::state::{
+    AppState, CachedRenderedHunkPreview, CachedRevisionArtifacts, RevisionArtifacts,
+};
 use crate::{access_token_for_request, config_for_state_wiki};
 
 const REVISION_ARTIFACT_CACHE_TTL_MS: i64 = 5 * 60 * 1000;
 const RENDERED_HUNK_CACHE_TTL_MS: i64 = 5 * 60 * 1000;
 const WIKIMEDIA_API_RETRY_ATTEMPTS: usize = 3;
 const WIKIMEDIA_API_RETRY_DELAY_MS: u64 = 150;
-
-#[derive(Debug, Clone)]
-pub(crate) struct RevisionArtifacts {
-    pub(crate) diff: StructuredDiff,
-    pub(crate) media_diff: Option<sp42_core::MediaDiffReport>,
-    /// The content-model-routed diff with resolved labels, when the pair
-    /// routed to the entity path (ADR-0016 Decision 4). `None` for wikitext
-    /// pairs, whose consumers stay on `diff` untouched.
-    pub(crate) content_diff: Option<ContentDiffReport>,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct CachedRevisionArtifacts {
-    pub(crate) fetched_at_ms: i64,
-    pub(crate) artifacts: RevisionArtifacts,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct CachedRenderedHunkPreview {
-    pub(crate) fetched_at_ms: i64,
-    pub(crate) preview: RenderedHunkPreview,
-}
 
 pub(crate) async fn get_revision_diff(
     Path((wiki_id, rev_id, old_rev_id)): Path<(String, u64, u64)>,

@@ -62,6 +62,7 @@ fn test_deployment_for_mode(mode: DeploymentMode) -> DeploymentConfig {
     DeploymentConfig {
         mode,
         public_base_url: None,
+        liftwing_url: None,
         allowed_origins: Vec::new(),
     }
 }

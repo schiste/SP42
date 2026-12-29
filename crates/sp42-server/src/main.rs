@@ -1,6 +1,7 @@
 mod action_routes;
 mod auth_routes;
 mod citation_routes;
+mod config;
 mod coordination;
 mod deployment;
 mod endpoint_manifest;
@@ -60,9 +61,7 @@ use crate::deployment::DeploymentConfig;
 use crate::http_errors::{gateway_error, invalid_payload, unauthorized_error};
 use crate::local_env::LocalOAuthConfig;
 use crate::routes::build_router;
-use crate::runtime_adapters::{
-    BearerHttpClient, build_http_client, init_tracing, runtime_storage_root,
-};
+use crate::runtime_adapters::{BearerHttpClient, build_http_client, init_tracing};
 use crate::runtime_status::{
     RoomInspectionCollection, ServerHealthStatus, empty_room_inspection, room_inspection,
 };
@@ -70,7 +69,7 @@ use crate::session_runtime::{
     current_session_snapshot, prune_expired_sessions, session_expires_at_ms,
 };
 use crate::state::{AppState, CachedCapabilityReport, SessionSnapshot};
-use crate::wikimedia_capabilities::{CapabilityProbeTargets, probe_with_targets};
+use crate::wikimedia_capabilities::probe_with_targets;
 
 const CAPABILITY_CACHE_TTL_MS: i64 = 30_000;
 
@@ -287,9 +286,11 @@ async fn wiki_storage_save_error_response(
 #[tokio::main]
 async fn main() -> Result<(), std::io::Error> {
     init_tracing();
-    let bind_addr =
-        std::env::var("SP42_BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8788".to_string());
-    let listener = TcpListener::bind(&bind_addr).await?;
+    let deployment = DeploymentConfig::load().map_err(io::Error::other)?;
+    let wiki_registry = WikiRegistry::load().map_err(io::Error::other)?;
+    let settings =
+        config::Startup::load(wiki_registry.default_wiki_id()).map_err(io::Error::other)?;
+    let listener = TcpListener::bind(&settings.bind_addr).await?;
     let local_addr = listener.local_addr()?;
     info!(
         bind = %local_addr,
@@ -297,11 +298,9 @@ async fn main() -> Result<(), std::io::Error> {
         "starting localhost server"
     );
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let deployment = DeploymentConfig::load().map_err(io::Error::other)?;
-    let wiki_registry = WikiRegistry::load().map_err(io::Error::other)?;
     info!(
         deployment_mode = deployment.mode.as_str(),
-        public_base_url = deployment.public_base_url.as_deref().unwrap_or(""),
+        public_base_configured = deployment.public_base_url.is_some(),
         allowed_origin_count = deployment.allowed_origins.len(),
         "loaded runtime deployment configuration"
     );
@@ -319,9 +318,9 @@ async fn main() -> Result<(), std::io::Error> {
         rendered_hunks: Arc::new(RwLock::new(HashMap::new())),
         http_client: build_http_client()?,
         local_oauth: LocalOAuthConfig::load(),
-        runtime_storage_root: runtime_storage_root(),
+        runtime_storage_root: runtime_adapters::runtime_storage_root(),
         ingestion_supervisor: Arc::new(RwLock::new(HashMap::new())),
-        capability_targets: CapabilityProbeTargets::default(),
+        capability_targets: settings.targets,
         clock: clock.clone(),
         coordination: CoordinationRegistry::new(clock),
         review_sessions: review_routes::new_review_session_store(),
@@ -331,14 +330,14 @@ async fn main() -> Result<(), std::io::Error> {
         next_client_id: Arc::new(AtomicU64::new(1)),
         started_at: Instant::now(),
     };
-    spawn_ingestion_supervisors(&state);
+    ingestion_supervisor::spawn_ingestion_supervisors(
+        &state,
+        settings.supervisor_wikis,
+        settings.poll_ms,
+    );
     let router = build_router(state);
 
     axum::serve(listener, router).await
-}
-
-fn spawn_ingestion_supervisors(state: &AppState) {
-    ingestion_supervisor::spawn_ingestion_supervisors(state);
 }
 
 async fn authenticated_wiki_context(
@@ -925,32 +924,14 @@ fn log_capability_probe_result(
     wiki_id: &str,
     report: &DevAuthCapabilityReport,
 ) {
-    if let Some(error) = &report.error {
-        match subject {
-            CapabilityProbeSubject::LocalToken => {
-                warn!(wiki_id, error, "local capability probe failed");
-            }
-            CapabilityProbeSubject::Session(session) => {
-                warn!(
-                    session_id = session.session_id.as_str(),
-                    wiki_id, error, "session capability probe failed"
-                );
-            }
-        }
+    let auth_mode = match subject {
+        CapabilityProbeSubject::LocalToken => "local",
+        CapabilityProbeSubject::Session(_) => "session",
+    };
+    if report.error.is_some() {
+        warn!(wiki_id, auth_mode, "capability probe failed");
     } else {
-        match subject {
-            CapabilityProbeSubject::LocalToken => {
-                info!(wiki_id, username = ?report.username, "local capability probe succeeded");
-            }
-            CapabilityProbeSubject::Session(session) => {
-                info!(
-                    session_id = session.session_id.as_str(),
-                    wiki_id,
-                    username = ?report.username,
-                    "session capability probe succeeded"
-                );
-            }
-        }
+        info!(wiki_id, auth_mode, "capability probe succeeded");
     }
 }
 
@@ -1168,14 +1149,8 @@ fn resolved_wiki_config(state: &AppState, wiki_id: &str) -> Result<sp42_core::Wi
         config.api_url = reqwest::Url::parse(api_url)
             .map_err(|error| format!("api_url override was invalid: {error}"))?;
     }
-    if let Some(liftwing_url) = std::env::var("SP42_TEST_LIFTWING_URL")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-    {
-        config.liftwing_url = Some(
-            reqwest::Url::parse(&liftwing_url)
-                .map_err(|error| format!("liftwing_url override was invalid: {error}"))?,
-        );
+    if let Some(endpoint) = &state.deployment.liftwing_url {
+        config.liftwing_url = Some(endpoint.clone());
     }
     Ok(config)
 }

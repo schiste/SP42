@@ -1,0 +1,95 @@
+//! Read and validate process settings before binding the server socket.
+
+use std::env;
+
+use crate::deployment::parse_http_url;
+use crate::wikimedia_capabilities::CapabilityProbeTargets;
+
+pub(crate) struct Startup {
+    pub bind_addr: String,
+    pub poll_ms: u64,
+    pub supervisor_wikis: Vec<String>,
+    pub targets: CapabilityProbeTargets,
+}
+
+fn setting(name: &str) -> Result<Option<String>, String> {
+    match env::var(name) {
+        Ok(value) => Ok(Some(value.trim().to_owned())),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(env::VarError::NotUnicode(_)) => Err(format!("{name} must be UTF-8")),
+    }
+}
+
+pub(crate) fn endpoint(name: &str) -> Result<Option<url::Url>, String> {
+    setting(name)?
+        .filter(|value| !value.is_empty())
+        .map(|value| parse_http_url(name, &value))
+        .transpose()
+}
+
+fn poll_interval(value: Option<&str>) -> Result<u64, String> {
+    match value {
+        None => Ok(15_000),
+        Some(raw) => raw
+            .parse::<u64>()
+            .ok()
+            .filter(|ms| *ms > 0)
+            .ok_or_else(|| "SP42_INGESTION_POLL_MS must be a positive integer".to_owned()),
+    }
+}
+
+fn wiki_ids(value: Option<&str>, default: &str) -> Result<Vec<String>, String> {
+    let mut ids = Vec::new();
+    for id in value
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or(default)
+        .split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        if !ids.iter().any(|entry| entry == id) {
+            ids.push(id.to_owned());
+        }
+    }
+    if ids.is_empty() {
+        return Err("SP42_SUPERVISOR_WIKIS must include at least one wiki".to_owned());
+    }
+    Ok(ids)
+}
+
+impl Startup {
+    pub(crate) fn load(default_wiki: &str) -> Result<Self, String> {
+        let mut targets = CapabilityProbeTargets::default();
+        if let Some(profile) = endpoint("SP42_TEST_PROFILE_URL")? {
+            targets.profile_url = profile.into();
+        }
+        targets.api_url = endpoint("SP42_TEST_API_URL")?.map(String::from);
+        Ok(Self {
+            bind_addr: setting("SP42_BIND_ADDR")?.unwrap_or_else(|| "127.0.0.1:8788".to_owned()),
+            poll_ms: poll_interval(setting("SP42_INGESTION_POLL_MS")?.as_deref())?,
+            supervisor_wikis: wiki_ids(setting("SP42_SUPERVISOR_WIKIS")?.as_deref(), default_wiki)?,
+            targets,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn polling_defaults_only_when_absent() {
+        assert_eq!(poll_interval(None), Ok(15_000));
+        assert_eq!(poll_interval(Some("42")), Ok(42));
+        for raw in ["0", "", "-1", "false", "18446744073709551616"] {
+            assert!(poll_interval(Some(raw)).is_err());
+        }
+    }
+
+    #[test]
+    fn one_worker_per_configured_wiki() {
+        assert_eq!(wiki_ids(None, "frwiki").unwrap(), ["frwiki"]);
+        assert_eq!(wiki_ids(Some(" a ,b,a, "), "c").unwrap(), ["a", "b"]);
+        assert!(wiki_ids(Some(", ,"), "c").is_err());
+    }
+}

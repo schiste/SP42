@@ -13,31 +13,12 @@ use crate::runtime_adapters::BearerHttpClient;
 use crate::runtime_status::{persisted_stream_status, runtime_storage_for};
 use crate::state::AppState;
 
-pub(crate) fn supervisor_poll_interval_ms() -> u64 {
-    std::env::var("SP42_INGESTION_POLL_MS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(15_000)
-}
-
-pub(crate) fn supervisor_wiki_ids(default_wiki_id: &str) -> Vec<String> {
-    let configured = std::env::var("SP42_SUPERVISOR_WIKIS")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| default_wiki_id.to_string());
-
-    configured
-        .split(',')
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToString::to_string)
-        .collect()
-}
-
-pub(crate) fn spawn_ingestion_supervisors(state: &AppState) {
-    let poll_interval_ms = supervisor_poll_interval_ms();
-    for wiki_id in supervisor_wiki_ids(state.default_wiki_id()) {
+pub(crate) fn spawn_ingestion_supervisors(
+    state: &AppState,
+    wiki_ids: Vec<String>,
+    poll_interval_ms: u64,
+) {
+    for wiki_id in wiki_ids {
         let state_clone = state.clone();
         tokio::spawn(async move {
             run_ingestion_supervisor_for_wiki(state_clone, wiki_id, poll_interval_ms).await;

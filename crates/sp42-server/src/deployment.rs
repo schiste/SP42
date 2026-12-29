@@ -15,14 +15,18 @@ impl DeploymentMode {
     /// A distributable artifact (container image, packaged binary) that
     /// forgets to set this must fail loudly, not boot with dev auth enabled.
     pub(crate) fn from_env() -> Result<Self, String> {
-        let raw = std::env::var("SP42_DEPLOYMENT_MODE").unwrap_or_default();
-        match raw.trim() {
+        Self::parse(std::env::var("SP42_DEPLOYMENT_MODE").ok().as_deref())
+    }
+
+    fn parse(raw: Option<&str>) -> Result<Self, String> {
+        match raw.unwrap_or_default().trim() {
             "local" => Ok(Self::Local),
             "vps" => Ok(Self::Vps),
             "desktop" => Ok(Self::Desktop),
-            other => Err(format!(
-                "SP42_DEPLOYMENT_MODE must be set explicitly to one of local, vps, desktop; got `{other}`"
-            )),
+            _ => Err(
+                "SP42_DEPLOYMENT_MODE must be set explicitly to one of local, vps, desktop"
+                    .to_owned(),
+            ),
         }
     }
 
@@ -61,6 +65,7 @@ impl DeploymentMode {
 pub(crate) struct DeploymentConfig {
     pub mode: DeploymentMode,
     pub public_base_url: Option<String>,
+    pub liftwing_url: Option<Url>,
     pub allowed_origins: Vec<HeaderValue>,
 }
 
@@ -71,6 +76,7 @@ impl DeploymentConfig {
         let allowed_origins = allowed_origins_from_env(mode, public_base_url.as_deref())?;
         Ok(Self {
             mode,
+            liftwing_url: crate::config::endpoint("SP42_TEST_LIFTWING_URL")?,
             public_base_url,
             allowed_origins,
         })
@@ -130,17 +136,24 @@ fn default_origins_for_mode(mode: DeploymentMode) -> Vec<HeaderValue> {
 }
 
 fn header_value(value: &str) -> Result<HeaderValue, String> {
-    HeaderValue::from_str(value)
-        .map_err(|error| format!("invalid HTTP header value `{value}`: {error}"))
+    HeaderValue::from_str(value).map_err(|error| format!("invalid HTTP header value: {error}"))
 }
 
-fn parse_http_url(label: &str, value: &str) -> Result<Url, String> {
-    let url = Url::parse(value)
-        .map_err(|error| format!("{label} contains invalid URL `{value}`: {error}"))?;
-    if matches!(url.scheme(), "http" | "https") {
+pub(crate) fn parse_http_url(label: &str, value: &str) -> Result<Url, String> {
+    let url =
+        Url::parse(value).map_err(|error| format!("{label} contains invalid URL: {error}"))?;
+    if matches!(url.scheme(), "http" | "https")
+        && url.has_host()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+    {
         Ok(url)
     } else {
-        Err(format!("{label} must use http or https; got `{value}`"))
+        Err(format!(
+            "{label} must use HTTP(S) without credentials, query or fragment"
+        ))
     }
 }
 
@@ -158,9 +171,8 @@ fn origin_header_value(label: &str, value: &str) -> Result<HeaderValue, String> 
 fn allowed_origin_header_value(label: &str, value: &str) -> Result<HeaderValue, String> {
     // Shared origin primitive: canonical scheme://host[:port], accepting custom
     // app schemes (e.g. tauri://localhost) so the desktop sidecar loads. ADR-0013.
-    let origin = sp42_core::origin_of(value).ok_or_else(|| {
-        format!("{label} origin `{value}` is not a valid scheme://host[:port] origin")
-    })?;
+    let origin =
+        sp42_core::origin_of(value).ok_or_else(|| format!("{label} contains an invalid origin"))?;
     header_value(&origin)
 }
 
@@ -182,6 +194,23 @@ const DESKTOP_ALLOWED_ORIGINS: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::{DeploymentMode, allowed_origin_header_value, allowed_origins_from_env};
+
+    #[test]
+    fn public_base_preserves_paths_and_rejects_sensitive_components() {
+        assert!(super::parse_http_url("base", "https://example.org/service").is_ok());
+        for raw in [
+            "https://user:sentinel@example.org",
+            "https://example.org/?sentinel",
+            "https://example.org/#sentinel",
+            "sentinel",
+        ] {
+            assert!(
+                !super::parse_http_url("base", raw)
+                    .unwrap_err()
+                    .contains("sentinel")
+            );
+        }
+    }
 
     #[test]
     fn allowed_origin_accepts_custom_app_scheme() {
@@ -207,29 +236,13 @@ mod tests {
     }
 
     #[test]
-    fn from_env_rejects_missing_and_empty_mode() {
-        // SAFETY: no other test reads/writes SP42_DEPLOYMENT_MODE.
-        unsafe {
-            std::env::remove_var("SP42_DEPLOYMENT_MODE");
+    fn rejects_missing_or_invalid_mode_without_echoing_input() {
+        for raw in [None, Some(""), Some(" "), Some("sentinel")] {
+            assert!(!DeploymentMode::parse(raw).unwrap_err().contains("sentinel"));
         }
-        let missing = DeploymentMode::from_env();
-        assert!(
-            missing.is_err(),
-            "an unset SP42_DEPLOYMENT_MODE must not silently become local"
-        );
-
-        // SAFETY: no other test reads/writes SP42_DEPLOYMENT_MODE.
-        unsafe {
-            std::env::set_var("SP42_DEPLOYMENT_MODE", "");
-        }
-        let empty = DeploymentMode::from_env();
-        // SAFETY: no other test reads/writes SP42_DEPLOYMENT_MODE.
-        unsafe {
-            std::env::remove_var("SP42_DEPLOYMENT_MODE");
-        }
-        assert!(
-            empty.is_err(),
-            "an empty SP42_DEPLOYMENT_MODE must be rejected too"
+        assert_eq!(
+            DeploymentMode::parse(Some(" vps ")),
+            Ok(DeploymentMode::Vps)
         );
     }
 

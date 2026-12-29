@@ -484,6 +484,13 @@ pub(crate) async fn post_bare_url_apply(
         ));
     };
     validate_csrf_header(&headers, &session)?;
+    let _reservation = state
+        .operations
+        .reserve_mutation(
+            &session.session_id,
+            crate::operation_locks::Mutation::Repair(&payload),
+        )
+        .map_err(|error| action_error_response(&error))?;
     let capabilities =
         crate::capability_report_for_session(&state, &session, &payload.wiki_id, false).await;
     ensure_bare_url_edit_capability(&capabilities)?;

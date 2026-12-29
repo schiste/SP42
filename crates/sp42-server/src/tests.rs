@@ -3627,14 +3627,7 @@ fn wiki_config_for_backend(base_url: &str) -> sp42_core::WikiConfig {
     config
 }
 
-async fn execute_inline_edit_with_history(
-    backend: &MockWikiBackend,
-) -> (
-    sp42_core::SessionActionExecutionResponse,
-    sp42_core::ActionExecutionLogEntry,
-) {
-    let mut state = test_state();
-    state.capability_targets.api_url = Some(format!("{}/w/api.php", backend.base_url));
+async fn install_edit_session(state: &AppState) -> String {
     let now = state.clock.now_ms();
     let mut session = test_session("Reviewer", "test-token", now);
     session.capability_cache.insert(
@@ -3644,9 +3637,107 @@ async fn execute_inline_edit_with_history(
             report: capability_report_allowing_edit(),
         },
     );
-    let id = install_session(&state, None, session)
+    install_session(state, None, session)
         .await
-        .expect("fresh session");
+        .expect("fresh session")
+}
+
+#[tokio::test]
+async fn ten_identical_submissions_execute_one_save_and_reject_nine_duplicates() {
+    use sp42_core::routes::{DEV_ACTION_EXECUTE_PATH, DEV_CITATION_BARE_URL_APPLY_PATH};
+    let inline = inline_edit_request(None, Some("word".into()), Some("updated".into()));
+    for (path, body) in [
+        (DEV_ACTION_EXECUTE_PATH, serde_json::json!(&inline)),
+        (
+            DEV_CITATION_BARE_URL_APPLY_PATH,
+            serde_json::json!(bare_url_apply_payload(None)),
+        ),
+    ] {
+        let backend = spawn_mock_wiki_backend("A word B").await;
+        let mut state = test_state();
+        state.capability_targets.api_url = Some(format!("{}/w/api.php", backend.base_url));
+        let mut config = state.wiki_registry.default_config();
+        config.templates.bare_url_citation = Some("cite web".into());
+        state.wiki_registry =
+            WikiRegistry::from_configs([config], None, "fixture".into()).expect("registry");
+        state.wikitext_editor = Arc::new(bare_url_test_editor("https://example.org/article"));
+        let session = install_edit_session(&state).await;
+        let cookie = session_cookie_header(&session);
+        let router = build_router(state.clone());
+        // All requests are polled on the same task while the first awaits loopback I/O.
+        let results = futures::future::join_all(
+            (0..10).map(|_| post_review_json(router.clone(), &cookie, path, &body)),
+        )
+        .await;
+        let mut accepted = 0;
+        for (status, response) in results {
+            if status == StatusCode::OK {
+                assert_eq!(response["accepted"], true);
+                accepted += 1;
+            } else {
+                assert_eq!(status, StatusCode::CONFLICT);
+                assert_eq!(response["code"], "action-in-progress");
+                assert_eq!(response["retryable"], false);
+            }
+        }
+        assert_eq!(accepted, 1);
+        assert_eq!(backend.edit_bodies.lock().expect("edits").len(), 1);
+        let sessions = state.sessions.read().await;
+        assert_eq!(
+            sessions[&session].action_history.len(),
+            usize::from(path == DEV_ACTION_EXECUTE_PATH)
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancelled_mutation_releases_exact_session_and_payload_key() {
+    use crate::operation_locks::{Mutation, OperationLocks};
+    let locks = OperationLocks::default();
+    let payload = inline_edit_request(None, Some("word".into()), Some("updated".into()));
+    let mut other = payload.clone();
+    other.summary = Some("different".into());
+    {
+        let pending = async {
+            let _reservation = locks
+                .reserve_mutation("one", Mutation::Action(&payload))
+                .expect("first");
+            std::future::pending::<()>().await;
+        };
+        tokio::pin!(pending);
+        assert!(futures::poll!(&mut pending).is_pending());
+        assert!(
+            locks
+                .reserve_mutation("one", Mutation::Action(&payload))
+                .is_err()
+        );
+        assert!(
+            locks
+                .reserve_mutation("two", Mutation::Action(&payload))
+                .is_ok()
+        );
+        assert!(
+            locks
+                .reserve_mutation("one", Mutation::Action(&other))
+                .is_ok()
+        );
+    }
+    assert!(
+        locks
+            .reserve_mutation("one", Mutation::Action(&payload))
+            .is_ok()
+    );
+}
+
+async fn execute_inline_edit_with_history(
+    backend: &MockWikiBackend,
+) -> (
+    sp42_core::SessionActionExecutionResponse,
+    sp42_core::ActionExecutionLogEntry,
+) {
+    let mut state = test_state();
+    state.capability_targets.api_url = Some(format!("{}/w/api.php", backend.base_url));
+    let id = install_edit_session(&state).await;
     let payload = inline_edit_request(None, Some("word".into()), Some("word".into()));
     let response = build_router(state.clone())
         .oneshot(

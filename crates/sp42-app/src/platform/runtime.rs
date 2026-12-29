@@ -137,6 +137,30 @@ impl Rng for BrowserRng {
     }
 }
 
+// A colon cannot occur in the legacy base64 encoding. Unknown versions
+// behave as a miss, so an older browser never interprets newer data.
+const BYTES_PREFIX: &str = "sp42:v1:";
+
+fn encode_stored_bytes(bytes: &[u8]) -> String {
+    let mut value = BYTES_PREFIX.to_owned();
+    base64::engine::general_purpose::STANDARD.encode_string(bytes, &mut value);
+    value
+}
+
+fn decode_stored_bytes(value: &str) -> Result<Option<Vec<u8>>, StorageError> {
+    let payload = match value.strip_prefix(BYTES_PREFIX) {
+        Some(encoded) => encoded,
+        None if value.starts_with("sp42:") => return Ok(None),
+        None => value,
+    };
+    base64::engine::general_purpose::STANDARD
+        .decode(payload)
+        .map(Some)
+        .map_err(|error| StorageError::Operation {
+            message: format!("localStorage decode failed: {error}"),
+        })
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LocalStorageBrowserStorage;
 
@@ -161,12 +185,7 @@ impl Storage for LocalStorageBrowserStorage {
             return Ok(None);
         };
 
-        base64::engine::general_purpose::STANDARD
-            .decode(value)
-            .map(Some)
-            .map_err(|error| StorageError::Operation {
-                message: format!("localStorage decode failed: {error}"),
-            })
+        decode_stored_bytes(&value)
     }
 
     async fn set(&self, key: String, value: Vec<u8>) -> Result<(), StorageError> {
@@ -176,7 +195,7 @@ impl Storage for LocalStorageBrowserStorage {
             });
         };
 
-        let encoded = base64::engine::general_purpose::STANDARD.encode(value);
+        let encoded = encode_stored_bytes(&value);
         storage
             .set_item(&key, &encoded)
             .map_err(|error| StorageError::Operation {
@@ -648,6 +667,28 @@ mod tests {
         let value = block_on(storage.get("key")).expect("get should succeed");
 
         assert_eq!(value, Some(b"value".to_vec()));
+    }
+
+    #[wasm_bindgen_test]
+    fn local_storage_accepts_legacy_bytes_and_skips_future_formats() {
+        let encoded = super::encode_stored_bytes(&[0, 255, 42]);
+        assert_eq!(encoded, "sp42:v1:AP8q");
+        for value in [encoded.as_str(), "AP8q"] {
+            assert_eq!(
+                super::decode_stored_bytes(value).expect("stored bytes"),
+                Some(vec![0, 255, 42])
+            );
+        }
+        assert_eq!(
+            super::decode_stored_bytes("sp42:v1:").expect("empty"),
+            Some(vec![])
+        );
+        assert_eq!(
+            super::decode_stored_bytes("sp42:v2:AP8q").expect("future"),
+            None
+        );
+        assert!(super::decode_stored_bytes("sp42:v1:!").is_err());
+        assert!(super::decode_stored_bytes("!").is_err());
     }
 
     #[wasm_bindgen_test]

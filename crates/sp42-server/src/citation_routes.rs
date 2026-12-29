@@ -508,6 +508,7 @@ mod tests {
     }
 
     struct MockCitoid {
+        _listener: crate::tests::MockServer,
         base_url: String,
         requests: Arc<AtomicUsize>,
     }
@@ -546,12 +547,8 @@ mod tests {
         let addr = listener
             .local_addr()
             .expect("mock citoid should expose addr");
-        tokio::spawn(async move {
-            axum::serve(listener, app)
-                .await
-                .expect("mock citoid should serve");
-        });
         MockCitoid {
+            _listener: crate::tests::MockServer::start(listener, app),
             base_url: format!("http://{addr}"),
             requests,
         }

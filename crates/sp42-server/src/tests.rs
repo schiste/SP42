@@ -278,7 +278,7 @@ fn mock_api_response(params: &std::collections::HashMap<String, String>) -> serd
     }
 }
 
-async fn mock_capability_server() -> (String, tokio::task::JoinHandle<()>) {
+async fn mock_capability_server() -> (String, MockServer) {
     async fn profile() -> Json<serde_json::Value> {
         Json(serde_json::json!({
             "username": "Schiste",
@@ -298,31 +298,46 @@ async fn mock_capability_server() -> (String, tokio::task::JoinHandle<()>) {
         .route("/oauth2/resource/profile", get(profile))
         .route("/w/api.php", get(api));
 
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("listener should bind");
-    let addr = listener.local_addr().expect("listener address");
-    let handle = tokio::spawn(async move {
-        axum::serve(listener, router)
-            .await
-            .expect("mock capability server should run");
-    });
-
-    (format!("http://{addr}"), handle)
+    spawn_test_server(router).await
 }
 
-async fn spawn_test_server(router: Router) -> (String, tokio::task::JoinHandle<()>) {
+/// Dropping the `JoinSet` aborts the listener even if an assertion panics.
+pub(crate) struct MockServer(tokio::task::JoinSet<()>);
+
+impl MockServer {
+    pub(crate) fn start(listener: TcpListener, router: Router) -> Self {
+        let mut tasks = tokio::task::JoinSet::new();
+        let _task = tasks.spawn(async move {
+            axum::serve(listener, router).await.expect("test listener");
+        });
+        Self(tasks)
+    }
+
+    async fn stop(mut self) {
+        self.0.abort_all();
+        if let Some(Err(error)) = self.0.join_next().await {
+            assert!(error.is_cancelled(), "unexpected mock exit: {error}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn fixture_stop_releases_the_listener_before_runtime_exit() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    MockServer::start(listener, Router::new()).stop().await;
+    let _rebound = TcpListener::bind(address).await.unwrap();
+}
+
+async fn spawn_test_server(router: Router) -> (String, MockServer) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("listener should bind");
     let addr = listener.local_addr().expect("listener address");
-    let handle = tokio::spawn(async move {
-        axum::serve(listener, router)
-            .await
-            .expect("test server should run");
-    });
-
-    (format!("http://{addr}"), handle)
+    (
+        format!("http://{addr}"),
+        MockServer::start(listener, router),
+    )
 }
 
 fn session_cookie_header(session_id: &str) -> String {
@@ -1267,7 +1282,7 @@ async fn healthz_reports_ready_when_local_token_is_loaded() {
         .await
         .expect("health request should succeed");
 
-    server.abort();
+    server.stop().await;
 
     assert_eq!(response.status(), StatusCode::OK);
 
@@ -1827,7 +1842,7 @@ async fn ten_audit_appends_merge_an_external_conflict_and_reject_a_missing_base(
             expected_writes
         );
     }
-    server.abort();
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -2049,7 +2064,7 @@ async fn capability_route_uses_injected_targets() {
         .await
         .expect("capabilities request should succeed");
 
-    server.abort();
+    server.stop().await;
 
     assert_eq!(response.status(), StatusCode::OK);
 
@@ -2123,7 +2138,7 @@ async fn live_operator_route_returns_canonical_operator_contract() {
         .await
         .expect("live operator request should succeed");
 
-    server.abort();
+    server.stop().await;
 
     assert_eq!(response.status(), StatusCode::OK);
 
@@ -2238,7 +2253,7 @@ async fn live_operator_route_surfaces_cached_backlog_state() {
         .expect("second live operator request should succeed");
     assert_eq!(second.status(), StatusCode::OK);
 
-    server.abort();
+    server.stop().await;
 
     let second_body = to_bytes(second.into_body(), usize::MAX)
         .await
@@ -2478,7 +2493,7 @@ async fn logical_storage_document_route_resolves_profile_page() {
     assert_eq!(view.loaded.title, "User:Schiste/SP42/Profile");
     assert!(view.loaded.exists);
 
-    server.abort();
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -2567,7 +2582,7 @@ async fn public_storage_document_route_returns_typed_preferences() {
         crate::PublicStorageDocumentData::Preferences(_)
     ));
 
-    server.abort();
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -2629,7 +2644,7 @@ async fn bootstrap_derives_username_and_scopes_from_validated_token() {
         .await
         .expect("bootstrap request should succeed");
 
-    server.abort();
+    server.stop().await;
 
     assert_eq!(response.status(), StatusCode::OK);
 
@@ -3046,7 +3061,7 @@ async fn multi_user_coordination_flow_round_trips_across_authenticated_clients()
     let _ = alice.close(None).await;
     let _ = bob.close(None).await;
     let _ = carol.close(None).await;
-    server.abort();
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -3109,7 +3124,7 @@ async fn anonymous_multi_user_flow_preserves_actor_and_clears_presence() {
 
     let _ = alpha.close(None).await;
     let _ = beta.close(None).await;
-    server.abort();
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -3156,7 +3171,7 @@ async fn invalid_coordination_payload_is_counted_without_mutating_state() {
 
     let _ = alice.close(None).await;
     let _ = bob.close(None).await;
-    server.abort();
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -3194,7 +3209,7 @@ async fn coordination_room_persists_after_disconnect_and_reports_zero_clients() 
     assert_eq!(state.claims.len(), 1);
     assert_eq!(state.claims[0].actor, "Alice");
 
-    server.abort();
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -3267,7 +3282,7 @@ async fn reconnecting_client_resubscribes_and_room_state_persists() {
 
     let _ = alice.close(None).await;
     let _ = bob_reconnected.close(None).await;
-    server.abort();
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -3377,7 +3392,7 @@ async fn competing_claims_follow_last_writer_until_race_resolution() {
     let _ = alice.close(None).await;
     let _ = bob.close(None).await;
     let _ = carol.close(None).await;
-    server.abort();
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -3426,7 +3441,7 @@ async fn stale_presence_is_pruned_from_room_state_reports() {
 
     let _ = alice.close(None).await;
     let _ = bob.close(None).await;
-    server.abort();
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -3509,7 +3524,7 @@ async fn fresh_client_recovers_race_resolved_state_via_room_inspection() {
     let _ = alice.close(None).await;
     let _ = bob.close(None).await;
     let _ = carol.close(None).await;
-    server.abort();
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -3582,7 +3597,7 @@ async fn reconnect_storm_keeps_room_counts_and_live_delivery_consistent() {
     assert_eq!(final_state.presence[0].active_edit_count, 3);
 
     let _ = alice.close(None).await;
-    server.abort();
+    server.stop().await;
 }
 
 // Test helpers for validation and inline edit
@@ -3851,6 +3866,7 @@ fn validate_rejects_node_locator_for_citation_tagging() {
 
 // Mock wiki backend for testing node-anchored inline edits
 struct MockWikiBackend {
+    _listener: crate::tests::MockServer,
     base_url: String,
     edit_bodies: Arc<std::sync::Mutex<Vec<String>>>,
     total_requests: Arc<std::sync::atomic::AtomicUsize>,
@@ -3939,12 +3955,8 @@ async fn spawn_wiki_with_patrol_result(
     let addr = listener
         .local_addr()
         .expect("mock wiki backend should expose addr");
-    tokio::spawn(async move {
-        axum::serve(listener, app)
-            .await
-            .expect("mock wiki backend should serve");
-    });
     MockWikiBackend {
+        _listener: crate::tests::MockServer::start(listener, app),
         base_url: format!("http://{addr}"),
         edit_bodies,
         total_requests,
@@ -5074,7 +5086,7 @@ async fn ten_review_opens_queue_by_canonical_title_before_resolving_latest() {
     let sessions = state.review_sessions.read().await;
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions.values().next().expect("opened").session.rev_id, 9);
-    server.abort();
+    server.stop().await;
 }
 
 #[tokio::test]

@@ -555,6 +555,7 @@ mod tests {
     use sp42_core::{WikitextEditOutcome, WikitextEditor, WikitextEditorError, WikitextPageRef};
 
     struct MockParsoid {
+        _listener: crate::tests::MockServer,
         base_url: String,
         revision_requests: Arc<AtomicUsize>,
         transform_bodies: Arc<std::sync::Mutex<Vec<String>>>,
@@ -619,12 +620,8 @@ mod tests {
         let addr = listener
             .local_addr()
             .expect("mock parsoid should expose addr");
-        tokio::spawn(async move {
-            axum::serve(listener, app)
-                .await
-                .expect("mock parsoid should serve");
-        });
         MockParsoid {
+            _listener: crate::tests::MockServer::start(listener, app),
             base_url: format!("http://{addr}/w/rest.php"),
             revision_requests,
             transform_bodies,

@@ -97,7 +97,7 @@ pub(super) fn create_patrol_load_controller(
         artifacts: input.artifacts,
     };
 
-    let load_wiki_id = input.active_wiki_id.clone();
+    let load_wiki_id = input.active_wiki_id;
     let reads = input.artifacts.load_reads;
     let load_action = Action::new_local(move |mode: &LoadMode| {
         let ticket = reads.begin();
@@ -202,10 +202,10 @@ fn apply_loaded_view(
             )
         });
         let current = context.selected_rev_id.get_untracked();
-        let preferred = if current != selection {
-            current
-        } else {
+        let preferred = if current == selection {
             rev_id_from_hash().or(current)
+        } else {
+            current
         };
         let next = preferred
             .filter(|rev| merged.iter().any(|edit| edit.event.rev_id == *rev))

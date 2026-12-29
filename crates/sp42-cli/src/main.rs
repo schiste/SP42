@@ -7,6 +7,7 @@ use std::process::ExitCode;
 
 use bridge::{BridgeSession, bootstrap_bridge_session};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use futures::TryStreamExt;
 use futures::executor::block_on as fixture_block_on;
 use serde_json::Value;
 use sp42_citation::{render_page_verification_markdown, render_page_verification_text};
@@ -718,6 +719,12 @@ fn dispatch_bare_url(action: BareUrlAction) -> Result<String, String> {
 
 fn dispatch_preview(args: PreviewArgs) -> Result<String, String> {
     let format = args.fmt.format;
+    // The report reads only the bridge. A terminal or an open pipe may never
+    // deliver EOF for the unrelated local event queue.
+    if args.mode == Some(ShellMode::ServerReport) {
+        return render_server_report(&args.bridge_base_url, format);
+    }
+
     let mut options = CliOptions::new(format, args.bridge_base_url);
     options.shell_mode = args.mode;
     options.action_kind = args.action_kind.into();
@@ -756,9 +763,7 @@ fn dispatch_preview(args: PreviewArgs) -> Result<String, String> {
         Some(ShellMode::ScenarioReport) => {
             return render_scenario_report(&config, &ranked, &options, format);
         }
-        Some(ShellMode::ServerReport) => {
-            return render_server_report(&options.bridge_base_url, format);
-        }
+        Some(ShellMode::ServerReport) => unreachable!("handled before reading events"),
         Some(ShellMode::ActionPreview) => {
             return render_action_preview(&config, &ranked, &options, format);
         }
@@ -1087,6 +1092,7 @@ async fn run_batch(models: Option<&str>, input: &str) -> Result<String, String> 
     let fetch_client = build_fetch_client()?;
 
     let mut lines = Vec::new();
+    // serial-io: Each case can consume the full shared inference panel concurrency.
     for (index, raw) in input.lines().enumerate() {
         let raw = raw.trim();
         if raw.is_empty() {
@@ -2776,13 +2782,18 @@ async fn fetch_server_report(base_url: &str) -> Result<BTreeMap<String, Value>, 
         ),
     ];
 
-    let mut report = BTreeMap::new();
-    for (label, path) in endpoints {
-        let value = fetch_server_json(&client, base_url, &path).await?;
-        report.insert(label.to_string(), value);
-    }
-
-    Ok(report)
+    // All nine routes are read-only and fixed at compile time. Poll them together
+    // but report the first error in endpoint order, dropping later work on failure.
+    let client = &client;
+    endpoints
+        .into_iter()
+        .map(|(label, path)| async move {
+            let value = fetch_server_json(client, base_url, &path).await?;
+            Ok((label.to_owned(), value))
+        })
+        .collect::<futures::stream::FuturesOrdered<_>>()
+        .try_collect()
+        .await
 }
 
 async fn fetch_server_json(

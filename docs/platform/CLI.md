@@ -223,9 +223,10 @@ operator asks for further review.
 
 ## `preview` — dev / operator views
 
-Consumes an event payload from STDIN (or a built-in sample when STDIN is empty)
-and renders a queue view. The optional positional **mode** selects the view; omit
-it for the default ranked-queue render.
+The optional positional **mode** selects the view. Omit it for the default
+ranked queue. Most views read events from standard input and use a built-in
+sample when input is empty. `server-report` starts its diagnostic requests
+immediately and leaves standard input untouched.
 
 ```sh
 sp42-cli preview                                  # ranked queue

@@ -1,5 +1,5 @@
 use leptos::prelude::*;
-use sp42_core::{ArticleInventory, ArticleReference, MediaReference};
+use sp42_core::ArticleInventory;
 use sp42_ui::{
     Button, ButtonProps, ButtonType, CommandBar, CommandBarProps, CommandTitle, CommandTitleProps,
     DataPanel, DataPanelProps, Density, EmptyText, EmptyTextProps, Field, FieldProps,
@@ -20,7 +20,7 @@ use crate::platform::config::selected_wiki_id;
 pub fn ArticleSurface() -> impl IntoView {
     let (wiki_id, set_wiki_id) = signal(selected_wiki_id());
     let (title, set_title) = signal(String::new());
-    let inventory = RwSignal::new(LoadState::<ArticleInventory>::Idle);
+    let inventory = RwSignal::new(LoadState::<InventoryPreview>::Idle);
 
     let reads = ReadSlot::new();
     let load_action = Action::new_local(move |_: &()| {
@@ -40,7 +40,7 @@ pub fn ArticleSurface() -> impl IntoView {
                 };
                 result
             };
-            LoadState::resolve(inventory, result);
+            LoadState::resolve(inventory, result.map(InventoryPreview::from));
         }
     });
 
@@ -113,16 +113,89 @@ pub fn ArticleSurface() -> impl IntoView {
     })))
 }
 
+#[derive(Clone)]
+struct InventoryPreview {
+    wiki_id: String,
+    title: String,
+    summary: Vec<(&'static str, String)>,
+    sections: Preview<String>,
+    references: Preview<ReferencePreview>,
+    templates: Preview<String>,
+    categories: Preview<String>,
+    media: Preview<(String, String)>,
+    interwiki_links: Preview<String>,
+    notes: Vec<String>,
+}
+
+#[derive(Clone)]
+struct ReferencePreview {
+    heading: String,
+    status: &'static str,
+    counts: String,
+    preview: String,
+}
+
+#[derive(Clone)]
+struct Preview<T> {
+    count: usize,
+    visible: Box<[T]>,
+}
+
+impl<T> Preview<T> {
+    fn new<U>(all: Vec<U>, limit: usize, project: impl Fn(U) -> T) -> Self {
+        Self {
+            count: all.len(),
+            visible: all.into_iter().take(limit).map(project).collect(),
+        }
+    }
+}
+
+impl From<ArticleInventory> for InventoryPreview {
+    fn from(inventory: ArticleInventory) -> Self {
+        let compact = |items| Preview::new(items, 16, std::convert::identity);
+        Self {
+            summary: inventory_summary(&inventory),
+            wiki_id: inventory.wiki_id,
+            title: inventory.title,
+            // Older payloads can supply the section count without headings.
+            sections: Preview {
+                count: inventory.section_count,
+                ..compact(inventory.section_headings)
+            },
+            references: Preview::new(inventory.references, 12, |item| ReferencePreview {
+                heading: format!(
+                    "#{} {}",
+                    item.ordinal,
+                    item.name.as_deref().unwrap_or("unnamed")
+                ),
+                status: if item.has_content { "content" } else { "reuse" },
+                counts: format!(
+                    "{} citation template(s), {} URL(s)",
+                    item.citation_template_count,
+                    item.bare_urls.len()
+                ),
+                preview: item.preview,
+            }),
+            templates: compact(inventory.templates),
+            categories: compact(inventory.categories),
+            media: Preview::new(inventory.media_references, 12, |item| {
+                (item.display_title, item.usage_signature)
+            }),
+            interwiki_links: compact(inventory.interwiki_links),
+            notes: inventory.notes,
+        }
+    }
+}
+
 #[component]
-fn ArticleInventoryView(inventory: ArticleInventory) -> impl IntoView {
-    let summary = inventory_summary(&inventory);
+fn ArticleInventoryView(inventory: InventoryPreview) -> impl IntoView {
     InventoryShell(InventoryShellProps::new(ui_children(move || {
         view! {
             {InventoryHeader(
-                InventoryHeaderProps::new(inventory.wiki_id.clone(), inventory.title.clone())
+                InventoryHeaderProps::new(inventory.wiki_id, inventory.title)
                     .with_actions(ui_children(move || view! {
                         {StatGrid(StatGridProps::new(ui_children(move || view! {
-                            {summary
+                            {inventory.summary
                                 .into_iter()
                                 .map(|(label, value)| StatItem(StatItemProps::new(label, value)))
                                 .collect_view()}
@@ -131,23 +204,23 @@ fn ArticleInventoryView(inventory: ArticleInventory) -> impl IntoView {
             )}
 
             {PanelGrid(PanelGridProps::new(ui_children(move || view! {
-                <InventoryPanel title="Sections".to_string() count=inventory.section_count>
-                    <CompactList values=inventory.section_headings.clone() empty="No section headings detected.".to_string() />
+                <InventoryPanel title="Sections".to_string() count=inventory.sections.count>
+                    <CompactList values=inventory.sections.visible empty="No section headings detected.".to_string() />
                 </InventoryPanel>
-                <InventoryPanel title="References".to_string() count=inventory.references.len()>
-                    <ReferenceList references=inventory.references.clone() />
+                <InventoryPanel title="References".to_string() count=inventory.references.count>
+                    <ReferenceList references=inventory.references.visible />
                 </InventoryPanel>
-                <InventoryPanel title="Templates".to_string() count=inventory.templates.len()>
-                    <CompactList values=inventory.templates.clone() empty="No templates detected.".to_string() />
+                <InventoryPanel title="Templates".to_string() count=inventory.templates.count>
+                    <CompactList values=inventory.templates.visible empty="No templates detected.".to_string() />
                 </InventoryPanel>
-                <InventoryPanel title="Categories".to_string() count=inventory.categories.len()>
-                    <CompactList values=inventory.categories.clone() empty="No categories detected.".to_string() />
+                <InventoryPanel title="Categories".to_string() count=inventory.categories.count>
+                    <CompactList values=inventory.categories.visible empty="No categories detected.".to_string() />
                 </InventoryPanel>
-                <InventoryPanel title="Media".to_string() count=inventory.media_references.len()>
-                    <MediaList references=inventory.media_references.clone() />
+                <InventoryPanel title="Media".to_string() count=inventory.media.count>
+                    <MediaList references=inventory.media.visible />
                 </InventoryPanel>
-                <InventoryPanel title="Cross-project links".to_string() count=inventory.interwiki_links.len()>
-                    <CompactList values=inventory.interwiki_links.clone() empty="No interwiki or sister-project links detected.".to_string() />
+                <InventoryPanel title="Cross-project links".to_string() count=inventory.interwiki_links.count>
+                    <CompactList values=inventory.interwiki_links.visible empty="No interwiki or sister-project links detected.".to_string() />
                 </InventoryPanel>
             }.into_any())))}
 
@@ -173,7 +246,7 @@ fn InventoryPanel(title: String, count: usize, children: Children) -> impl IntoV
 }
 
 #[component]
-fn CompactList(values: Vec<String>, empty: String) -> impl IntoView {
+fn CompactList(values: Box<[String]>, empty: String) -> impl IntoView {
     if values.is_empty() {
         return EmptyText(EmptyTextProps::new(empty)).into_any();
     }
@@ -182,7 +255,6 @@ fn CompactList(values: Vec<String>, empty: String) -> impl IntoView {
         view! {
             {values
                 .into_iter()
-                .take(16)
                 .map(|value| {
                     ResultCard(ResultCardProps::new(ui_children(move || {
                         view! {
@@ -200,7 +272,7 @@ fn CompactList(values: Vec<String>, empty: String) -> impl IntoView {
 }
 
 #[component]
-fn ReferenceList(references: Vec<ArticleReference>) -> impl IntoView {
+fn ReferenceList(references: Box<[ReferencePreview]>) -> impl IntoView {
     if references.is_empty() {
         return EmptyText(EmptyTextProps::new("No <ref> tags detected.")).into_any();
     }
@@ -209,14 +281,7 @@ fn ReferenceList(references: Vec<ArticleReference>) -> impl IntoView {
         view! {
             {references
                 .into_iter()
-                .take(12)
-                .map(|reference| {
-                    let ordinal = reference.ordinal;
-                    let name = reference.name.unwrap_or_else(|| "unnamed".to_string());
-                    let status = if reference.has_content { "content" } else { "reuse" };
-                    let citation_count = reference.citation_template_count;
-                    let url_count = reference.bare_urls.len();
-                    let preview = reference.preview;
+                .map(|ReferencePreview { heading, status, counts, preview }| {
                     ResultCard(ResultCardProps::new(ui_children(move || {
                         view! {
                             {ResultCardHeader(
@@ -224,7 +289,7 @@ fn ReferenceList(references: Vec<ArticleReference>) -> impl IntoView {
                                     view! {
                                         {Text(
                                             TextProps::new(ui_children(move || {
-                                                view! { {format!("#{ordinal} {name}")} }.into_any()
+                                                view! { {heading} }.into_any()
                                             }))
                                             .with_weight(TextWeight::Bold)
                                         )}
@@ -241,7 +306,7 @@ fn ReferenceList(references: Vec<ArticleReference>) -> impl IntoView {
                             )}
                             {MetaText(MetaTextProps::new(ui_children(move || {
                                 view! {
-                                    {format!("{citation_count} citation template(s), {url_count} URL(s)")}
+                                    {counts}
                                 }
                                 .into_any()
                             })))}
@@ -263,7 +328,7 @@ fn ReferenceList(references: Vec<ArticleReference>) -> impl IntoView {
 }
 
 #[component]
-fn MediaList(references: Vec<MediaReference>) -> impl IntoView {
+fn MediaList(references: Box<[(String, String)]>) -> impl IntoView {
     if references.is_empty() {
         return EmptyText(EmptyTextProps::new(
             "No file, gallery, or template media references detected.",
@@ -275,19 +340,18 @@ fn MediaList(references: Vec<MediaReference>) -> impl IntoView {
         view! {
             {references
                 .into_iter()
-                .take(12)
-                .map(|reference| {
+                .map(|(display_title, usage_signature)| {
                     ResultCard(ResultCardProps::new(ui_children(move || {
                         view! {
                             {Text(
                                 TextProps::new(ui_children(move || {
-                                    view! { {reference.display_title} }.into_any()
+                                    view! { {display_title} }.into_any()
                                 }))
                                 .with_weight(TextWeight::Bold)
                             )}
                             {Text(
                                 TextProps::new(ui_children(move || {
-                                    view! { {reference.usage_signature} }.into_any()
+                                    view! { {usage_signature} }.into_any()
                                 }))
                                 .with_tone(Tone::Muted)
                                 .with_size(Size::Small)
@@ -318,4 +382,39 @@ fn inventory_summary(inventory: &ArticleInventory) -> Vec<(&'static str, String)
         ),
         ("Media", inventory.media_count().to_string()),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn inventory_keeps_totals_and_only_the_visible_rows_in_source_order() {
+        let mut inventory = sp42_core::build_article_inventory(
+            "enwiki",
+            "Title",
+            "<ref>https://example.org/a</ref>[[File:Example.jpg]]",
+        );
+        inventory.section_count = 35;
+        inventory.templates = (0..32).map(|i| format!("Template {i}")).collect();
+        inventory.references = vec![inventory.references[0].clone(); 24];
+        inventory.media_references = vec![inventory.media_references[0].clone(); 25];
+        let expected = inventory_summary(&inventory);
+        let preview = InventoryPreview::from(inventory);
+        assert_eq!(preview.summary, expected);
+        assert_eq!(preview.sections.count, 35);
+        assert!(preview.sections.visible.is_empty());
+        assert_eq!(preview.templates.count, 32);
+        assert_eq!(preview.templates.visible.len(), 16);
+        assert_eq!(preview.templates.visible[15], "Template 15");
+        assert_eq!(preview.references.count, 24);
+        assert_eq!(preview.references.visible.len(), 12);
+        assert_eq!(
+            preview.references.visible[0].counts,
+            "0 citation template(s), 1 URL(s)"
+        );
+        assert_eq!(preview.media.count, 25);
+        assert_eq!(preview.media.visible.len(), 12);
+    }
 }

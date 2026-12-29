@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::pages::InvalidStateTransitionError;
 use crate::pages::concurrency::{PendingReads, join_read};
-use crate::platform::citation::{apply_bare_url_proposal, fetch_bare_url_proposals};
+use crate::platform::citation::{apply_bare_url_proposal, fetch_repair_proposals};
 
 type Proposals = Arc<Vec<BareUrlProposal>>;
 
@@ -90,9 +90,7 @@ impl ProposalReads {
         let page = title.clone();
         let proposals = self
             .load(version, rev_id, async move {
-                fetch_bare_url_proposals(&wiki, &page, rev_id)
-                    .await
-                    .map(|response| response.proposals)
+                fetch_repair_proposals(&wiki, &page, rev_id).await
             })
             .await?;
         Some(proposals.map(|items| select(wiki_id, title, rev_id, source_url, &items)))

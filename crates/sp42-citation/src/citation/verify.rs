@@ -37,7 +37,7 @@ use super::citoid::{
     CitoidMetadata, build_citoid_header, build_citoid_request, parse_citoid_response,
 };
 use super::concurrency::{PageLookups, map_with_concurrency};
-use super::locate_quote::{locate_quote, locate_quote_fuzzy};
+use super::locate_quote::SourceLocator;
 use super::parsing::{ParsedVerdict, parse_repair_response, parse_verdict_response};
 use super::prompts::{ClaimContext, build_repair_prompt, build_verify_prompt};
 use super::source_fetch::{html_to_text, looks_like_html, recover_wayback_body};
@@ -538,14 +538,20 @@ where
 /// Locate a vote's supporting span in `source_text`: the original claimed quote first,
 /// then the repaired span (SP42#25 layer 3). Either way the span must string-locate — a
 /// repair is a second chance at transcription, never a bypass around the gate.
-fn locate_vote_quote(vote: &ModelVerdict, source_text: &str) -> Option<(String, usize)> {
-    let original =
-        vote.parsed.quote.as_ref().and_then(|quote| {
-            locate_quote(quote, source_text).map(|offset| (quote.clone(), offset))
-        });
+fn locate_vote_quote(
+    vote: &ModelVerdict,
+    source_text: &SourceLocator<'_>,
+) -> Option<(String, usize)> {
+    let original = vote.parsed.quote.as_ref().and_then(|quote| {
+        source_text
+            .exact(quote)
+            .map(|offset| (quote.clone(), offset))
+    });
     original.or_else(|| {
         let repaired = vote.repair.as_ref()?.quote.as_ref()?;
-        locate_quote(repaired, source_text).map(|offset| (repaired.clone(), offset))
+        source_text
+            .exact(repaired)
+            .map(|offset| (repaired.clone(), offset))
     })
 }
 
@@ -554,16 +560,16 @@ fn locate_vote_quote(vote: &ModelVerdict, source_text: &str) -> Option<(String, 
 /// winner-class vote; the returned span is the source's own text.
 fn fuzzy_locate_vote_quote(
     vote: &ModelVerdict,
-    source_text: &str,
+    source_text: &SourceLocator<'_>,
 ) -> Option<super::locate_quote::FuzzyLocate> {
     let original = vote
         .parsed
         .quote
         .as_ref()
-        .and_then(|quote| locate_quote_fuzzy(quote, source_text));
+        .and_then(|quote| source_text.fuzzy(quote));
     original.or_else(|| {
         let repaired = vote.repair.as_ref()?.quote.as_ref()?;
-        locate_quote_fuzzy(repaired, source_text)
+        source_text.fuzzy(repaired)
     })
 }
 
@@ -579,6 +585,20 @@ fn fuzzy_locate_vote_quote(
 #[must_use]
 pub fn assemble_citation_finding(
     source_text: &str,
+    provenance: &SourceProvenance,
+    votes: &[ModelVerdict],
+    use_site_ordinal: u32,
+) -> CitationFinding {
+    assemble_with_locator(
+        &SourceLocator::new(source_text),
+        provenance,
+        votes,
+        use_site_ordinal,
+    )
+}
+
+fn assemble_with_locator(
+    source_text: &SourceLocator<'_>,
     provenance: &SourceProvenance,
     votes: &[ModelVerdict],
     use_site_ordinal: u32,
@@ -689,6 +709,10 @@ pub fn is_groundable_support(finding: &CitationFinding) -> bool {
 /// locates — its located passage.
 #[must_use]
 pub fn build_model_votes(votes: &[ModelVerdict], source_text: &str) -> Vec<ModelVote> {
+    votes_with_locator(votes, &SourceLocator::new(source_text))
+}
+
+fn votes_with_locator(votes: &[ModelVerdict], source_text: &SourceLocator<'_>) -> Vec<ModelVote> {
     votes
         .iter()
         .map(|vote| {
@@ -986,7 +1010,7 @@ async fn run_repair_turn<M>(
     params: &SamplingParams,
     concurrency: usize,
     inputs: VerifyModelInputs<'_>,
-    source_text: &str,
+    source_text: &SourceLocator<'_>,
     model_verdicts: &mut [ModelVerdict],
 ) where
     M: ModelClient + ?Sized,
@@ -999,7 +1023,7 @@ async fn run_repair_turn<M>(
                 return None;
             }
             let quote = vote.parsed.quote.as_ref()?;
-            if locate_quote(quote, source_text).is_some() {
+            if source_text.exact(quote).is_some() {
                 return None;
             }
             Some((index, vote.invocation.model.clone(), quote.clone()))
@@ -1212,30 +1236,27 @@ impl<'a, C: HttpClient + ?Sized, M: ModelClient + ?Sized> Verifier<'a, C, M> {
 
         // Bounded repair turn (SP42#25 layer 3): one extra call per support-class vote whose
         // quote failed to locate. Best-effort — a failed repair call leaves the vote as-is.
+        let locator = SourceLocator::new(&fetched.text);
         if options.repair_turn {
             run_repair_turn(
                 model_client,
                 params,
                 concurrency,
                 inputs,
-                &fetched.text,
+                &locator,
                 &mut model_verdicts,
             )
             .await;
         }
 
-        let mut finding = assemble_citation_finding(
-            &fetched.text,
-            &provenance,
-            &model_verdicts,
-            use_site_ordinal,
-        );
+        let mut finding =
+            assemble_with_locator(&locator, &provenance, &model_verdicts, use_site_ordinal);
         // Attach a bounded excerpt of what the panel read (windowed on the located
         // quote) — reviewer context the surfaced finding does not otherwise carry.
         // Source metadata is attached separately by the server route (deduped + paced).
         finding.source_excerpt = build_source_excerpt(&fetched.text, finding.passage.as_ref());
         let votes = match self.projection {
-            Projection::Audit => build_model_votes(&model_verdicts, &fetched.text),
+            Projection::Audit => votes_with_locator(&model_verdicts, &locator),
             Projection::Finding => Vec::new(),
         };
         Ok(VerificationOutcome { finding, votes })

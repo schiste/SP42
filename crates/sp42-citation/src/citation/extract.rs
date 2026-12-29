@@ -137,6 +137,9 @@ pub fn extract_use_sites(
     let mut ordinal: u32 = 0;
 
     for block in blocks {
+        if block.refs.is_empty() {
+            continue;
+        }
         let sentences = segment_sentences(&block.text);
         for r in &block.refs {
             // An unresolved short cite is disclosed as a skip even when the
@@ -252,18 +255,13 @@ fn attach_index(sentences: &[Sentence], offset: usize) -> Option<usize> {
         return None;
     }
     let probe = offset.saturating_sub(1);
-    for (idx, s) in sentences.iter().enumerate() {
-        // Probe lands before this sentence starts → it's in the gap after the previous
-        // sentence (or leading whitespace). Attach to the preceding sentence.
-        if probe < s.range.start {
-            return Some(idx.saturating_sub(1));
-        }
-        // Probe lands within this sentence's range.
-        if probe < s.range.end {
-            return Some(idx);
-        }
-    }
-    Some(sentences.len() - 1)
+    // Sentence ranges are ordered and disjoint. In a gap keep the previous
+    // sentence, saturating to the first one for leading whitespace.
+    Some(
+        sentences
+            .partition_point(|s| s.range.start <= probe)
+            .saturating_sub(1),
+    )
 }
 
 #[cfg(test)]

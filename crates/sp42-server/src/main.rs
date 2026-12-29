@@ -23,6 +23,7 @@ pub(crate) mod runtime_adapters;
 mod runtime_status;
 mod security_headers;
 mod session_runtime;
+mod shutdown;
 mod state;
 mod static_assets;
 mod storage_routes;
@@ -34,7 +35,7 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::Path;
@@ -306,14 +307,25 @@ async fn wiki_storage_save_error_response(
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), std::io::Error> {
+fn main() -> io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(start());
+    // Avoid waiting indefinitely for a stuck blocking operation after a timeout.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    result
+}
+
+async fn start() -> io::Result<()> {
     init_tracing()?;
     let deployment = DeploymentConfig::load().map_err(io::Error::other)?;
     let wiki_registry = WikiRegistry::load().map_err(io::Error::other)?;
     let settings =
         config::Startup::load(wiki_registry.default_wiki_id()).map_err(io::Error::other)?;
     let local_oauth = LocalOAuthConfig::load()?;
+    let signal = shutdown::termination_signal()?;
+    let shutdown = shutdown::Shutdown::default();
     let listener = TcpListener::bind(&settings.bind_addr).await?;
     let local_addr = listener.local_addr()?;
     info!(
@@ -349,6 +361,7 @@ async fn main() -> Result<(), std::io::Error> {
         capability_targets: settings.targets,
         clock: clock.clone(),
         coordination: CoordinationRegistry::new(clock),
+        shutdown: shutdown.clone(),
         review_sessions: review_routes::new_review_session_store(),
         deployment,
         wiki_registry,
@@ -363,7 +376,10 @@ async fn main() -> Result<(), std::io::Error> {
     );
     let signal_sidecar =
         settings.signal_sidecar && state.deployment.mode == deployment::DeploymentMode::Desktop;
-    let server = axum::serve(listener, build_router(state)).into_future();
+    let mut stop_http = shutdown.listen();
+    let server = axum::serve(listener, build_router(state))
+        .with_graceful_shutdown(async move { stop_http.wait().await })
+        .into_future();
     if signal_sidecar {
         // Only the desktop parent reads this opt-in line on this child's pipe.
         // Emit after all fallible setup, binding and router construction.
@@ -372,12 +388,9 @@ async fn main() -> Result<(), std::io::Error> {
         writeln!(output, "SP42_SIDECAR_READY_V1")?;
         output.flush()?;
     }
-    tokio::pin!(server);
-    tokio::select! {
-        result = &mut server => result,
-        // Pollers are optional. A disabled or stopped set leaves on-demand reads available.
-        () = supervisors => server.await,
-    }
+    shutdown
+        .run(server, supervisors, signal, Duration::from_secs(30))
+        .await
 }
 
 async fn authenticated_wiki_context(

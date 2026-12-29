@@ -91,6 +91,7 @@ pub(crate) struct AppState {
     pub(crate) capability_targets: CapabilityProbeTargets,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) coordination: CoordinationRegistry,
+    pub(crate) shutdown: crate::shutdown::Shutdown,
     pub(crate) review_sessions: SharedReviewSessions,
     pub(crate) deployment: DeploymentConfig,
     pub(crate) wiki_registry: WikiRegistry,

@@ -1,5 +1,4 @@
 use serde::Deserialize;
-use serde_json::Value;
 use sp42_core::{
     ActionExecutionHistoryReport, ActionExecutionStatusReport, DEV_AUTH_ACTION_HISTORY_PATH,
     DEV_AUTH_ACTION_STATUS_PATH, DEV_AUTH_BOOTSTRAP_SESSION_PATH, DEV_AUTH_SESSION_PATH,
@@ -59,7 +58,7 @@ pub fn preview_browser_auth() -> BrowserAuthPreview {
     preview
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct DevAuthBootstrapStatus {
     pub bootstrap_ready: bool,
     pub oauth: sp42_core::LocalOAuthConfigStatus,
@@ -385,44 +384,34 @@ pub fn dev_auth_session_lines(status: &DevAuthSessionStatus) -> Vec<String> {
 }
 
 fn parse_bootstrap_status(bytes: &[u8]) -> Result<DevAuthBootstrapStatus, String> {
-    let value: Value = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
-    parse_bootstrap_status_value(value)
+    parse_json_object(bytes)
 }
 
-pub(crate) fn parse_bootstrap_status_value(value: Value) -> Result<DevAuthBootstrapStatus, String> {
-    let object = value
-        .as_object()
-        .ok_or_else(|| "bootstrap status response must be a JSON object".to_string())?;
+pub(super) fn parse_json_object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+    let mut decoder = serde_json::Deserializer::from_slice(bytes);
+    let status = read_object(&mut decoder).map_err(|error| error.to_string())?;
+    decoder.end().map_err(|error| error.to_string())?;
+    Ok(status)
+}
 
-    let bootstrap_ready = object
-        .get("bootstrap_ready")
-        .and_then(Value::as_bool)
-        .ok_or_else(|| "bootstrap_ready field is missing or invalid".to_string())?;
-
-    let oauth_value = object
-        .get("oauth")
-        .ok_or_else(|| "oauth field is missing".to_string())?
-        .clone();
-    let oauth = serde_json::from_value(oauth_value).map_err(|error| error.to_string())?;
-
-    let session_value = object
-        .get("session")
-        .ok_or_else(|| "session field is missing".to_string())?
-        .clone();
-    let session = serde_json::from_value(session_value).map_err(|error| error.to_string())?;
-
-    let source_path = match object.get("source_path") {
-        Some(Value::String(value)) => Some(value.clone()),
-        Some(Value::Null) | None => None,
-        Some(_) => return Err("source_path field is invalid".to_string()),
-    };
-
-    Ok(DevAuthBootstrapStatus {
-        bootstrap_ready,
-        oauth,
-        session,
-        source_path,
-    })
+// Derived structs also accept positional arrays. These endpoints require
+// objects, including the bootstrap object nested in runtime diagnostics.
+pub(super) fn read_object<'de, D, T>(decoder: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Object<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+        type Value = T;
+        fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            out.write_str("a JSON object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    decoder.deserialize_map(Object(std::marker::PhantomData))
 }
 
 #[derive(Debug, Default)]
@@ -561,8 +550,8 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
-    fn parse_bootstrap_status_value_accepts_the_server_shape() {
-        let status = super::parse_bootstrap_status_value(serde_json::json!({
+    fn parse_bootstrap_status_accepts_the_server_shape() {
+        let mut value = serde_json::json!({
             "bootstrap_ready": true,
             "oauth": {
                 "client_id_present": true,
@@ -579,8 +568,15 @@ mod tests {
                 "local_token_available": true
             },
             "source_path": ".env.wikimedia.local"
-        }))
-        .expect("bootstrap status should parse");
+        });
+        let mut bytes = serde_json::to_vec(&value).expect("fixture should serialize");
+        let status = super::parse_bootstrap_status(&bytes).expect("bootstrap status should parse");
+        bytes.push(b'1');
+        assert!(super::parse_bootstrap_status(&bytes).is_err());
+        value["source_path"] = serde_json::json!(true);
+        assert!(super::parse_bootstrap_status(value.to_string().as_bytes()).is_err());
+        let sequence = serde_json::json!([true, value["oauth"], value["session"], null]);
+        assert!(super::parse_bootstrap_status(sequence.to_string().as_bytes()).is_err());
 
         assert!(status.bootstrap_ready);
         assert_eq!(status.session.username.as_deref(), Some("Schiste"));
@@ -588,14 +584,15 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
-    fn parse_bootstrap_status_value_rejects_invalid_objects() {
-        let err = super::parse_bootstrap_status_value(serde_json::json!({
+    fn parse_bootstrap_status_rejects_invalid_objects() {
+        let value = serde_json::json!({
             "bootstrap_ready": true,
             "oauth": {},
             "session": {},
             "source_path": null
-        }))
-        .expect_err("payload should be rejected");
+        });
+        let err = super::parse_bootstrap_status(value.to_string().as_bytes())
+            .expect_err("payload should be rejected");
 
         assert!(err.contains("client_id_present") || err.contains("authenticated"));
     }

@@ -25,31 +25,28 @@ pub(super) fn create_patrol_queue_controller(
     let (group_rev_ids, set_group_rev_ids) = signal(HashMap::<u64, Vec<u64>>::new());
 
     let queue = Memo::new(move |_: Option<&Vec<QueuedEdit>>| {
-        let edits = all_edits.get();
         let current_filters = filters.get();
-        let filtered = filter_edits(edits, &current_filters);
-
-        if !current_filters.group_edits {
-            set_group_rev_ids.set(HashMap::new());
-            return filtered
-                .into_iter()
-                .take(current_filters.query.limit as usize)
-                .collect();
-        }
-
-        let (grouped, rev_map) = group_edits(filtered);
+        let limit = current_filters.query.limit as usize;
+        let (visible, rev_map) = all_edits.with(|edits| {
+            let matching = edits
+                .iter()
+                .filter(|item| live_operator_query_matches(item, &current_filters.query));
+            if current_filters.group_edits {
+                group_edits(matching, limit)
+            } else {
+                (matching.take(limit).cloned().collect(), HashMap::new())
+            }
+        });
         set_group_rev_ids.set(rev_map);
-        grouped
-            .into_iter()
-            .take(current_filters.query.limit as usize)
-            .collect()
+        visible
     });
 
     let selected_index = Memo::new(move |_| {
-        let queue = queue.get();
         let rev = selected_rev_id.get();
-        rev.and_then(|r| queue.iter().position(|edit| edit.event.rev_id == r))
-            .unwrap_or(0)
+        queue.with(|items| {
+            rev.and_then(|r| items.iter().position(|edit| edit.event.rev_id == r))
+                .unwrap_or(0)
+        })
     });
 
     PatrolQueueController {
@@ -71,14 +68,14 @@ pub(super) fn install_filter_selection_reset(
     Effect::new(move |prev_filters: Option<PatrolFilterParams>| {
         let current = filters.get();
         if prev_filters.as_ref() != Some(&current) {
-            let queue = queue.get_untracked();
-            let first_rev = queue.first().map(|edit| edit.event.rev_id);
+            let (count, first_rev) = queue
+                .with_untracked(|items| (items.len(), items.first().map(|edit| edit.event.rev_id)));
             let message = format!(
                 "[SP42] filters changed → {} visible edits{}",
-                queue.len(),
+                count,
                 first_rev.map_or_else(String::new, |rev_id| format!(", selecting rev {rev_id}"))
             );
-            if queue.is_empty() {
+            if count == 0 {
                 console::debug(&message);
             } else {
                 console::info(&message);
@@ -89,15 +86,13 @@ pub(super) fn install_filter_selection_reset(
     });
 }
 
-fn filter_edits(edits: Vec<QueuedEdit>, filters: &PatrolFilterParams) -> Vec<QueuedEdit> {
-    edits
-        .into_iter()
-        .filter(|item| live_operator_query_matches(item, &filters.query))
-        .collect()
-}
-
-fn group_edits(edits: Vec<QueuedEdit>) -> (Vec<QueuedEdit>, HashMap<u64, Vec<u64>>) {
-    let mut groups: Vec<(String, Vec<QueuedEdit>)> = Vec::new();
+// Borrow every matching member when computing groups, then clone only
+// the visible representatives. Batch actions still get every revision ID.
+fn group_edits<'a>(
+    edits: impl Iterator<Item = &'a QueuedEdit>,
+    limit: usize,
+) -> (Vec<QueuedEdit>, HashMap<u64, Vec<u64>>) {
+    let mut groups: Vec<(String, Vec<&QueuedEdit>)> = Vec::new();
     for item in edits {
         let key = format!(
             "{}|{}",
@@ -115,7 +110,9 @@ fn group_edits(edits: Vec<QueuedEdit>) -> (Vec<QueuedEdit>, HashMap<u64, Vec<u64
     let mut rev_map = HashMap::new();
     for (_key, mut members) in groups {
         if members.len() == 1 {
-            grouped.push(members.remove(0));
+            if grouped.len() < limit {
+                grouped.push(members[0].clone());
+            }
             continue;
         }
 
@@ -124,19 +121,22 @@ fn group_edits(edits: Vec<QueuedEdit>) -> (Vec<QueuedEdit>, HashMap<u64, Vec<u64
             .iter()
             .map(|edit| edit.event.rev_id)
             .collect::<Vec<_>>();
-        let oldest_old = members.first().and_then(|edit| edit.event.old_rev_id);
         let (newest, earlier) = members.split_last().expect("non-empty group");
+        rev_map.insert(newest.event.rev_id, all_revs);
+        if grouped.len() >= limit {
+            continue;
+        }
+        let oldest_old = members.first().and_then(|edit| edit.event.old_rev_id);
         let max_score = earlier
             .iter()
             .fold(newest.score.total, |best, edit| best.max(edit.score.total));
         let total_delta = members.iter().map(|edit| edit.event.byte_delta).sum();
 
-        let mut merged = newest.clone();
+        let mut merged = (*newest).clone();
         merged.event.old_rev_id = oldest_old;
         merged.event.byte_delta = total_delta;
         merged.score.total = max_score;
 
-        rev_map.insert(merged.event.rev_id, all_revs);
         grouped.push(merged);
     }
 

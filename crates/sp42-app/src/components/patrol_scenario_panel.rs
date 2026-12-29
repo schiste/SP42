@@ -18,8 +18,8 @@ pub fn PatrolScenarioPanel(report: PatrolScenarioReport) -> impl IntoView {
     let badges = scenario_badges(&report);
     let narrative_lines = scenario_storyboard_lines(&report);
     let section_cards = ordered_sections(&report);
-    let findings = report.findings.clone();
     let report_text = render_patrol_scenario_text(&report);
+    let findings = report.findings;
     let finding_count = findings.len();
     let finding_tone = finding_summary_tone(&findings);
     let section_count = report.sections.len();

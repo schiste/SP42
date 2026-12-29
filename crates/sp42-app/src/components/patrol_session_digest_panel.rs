@@ -13,7 +13,7 @@ pub fn PatrolSessionDigestPanel(report: PatrolScenarioReport) -> impl IntoView {
     let badges = session_digest_badges(&report);
     let digest_lines = session_digest_lines(&report);
     let (recommendation, recommendation_tone) = recommended_next_step(&report);
-    let findings = report.findings.clone();
+    let findings = report.findings;
     let finding_count = findings.len();
     let finding_tone = finding_summary_tone(&findings);
 

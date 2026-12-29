@@ -26,12 +26,13 @@ pub struct DevActionHistoryRecord {
     pub result: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct RuntimeDebugStatus {
     pub project: String,
     pub uptime_ms: u64,
     pub auth: DevAuthSessionStatus,
     pub oauth: LocalOAuthConfigStatus,
+    #[serde(deserialize_with = "auth::read_object")]
     pub bootstrap: auth::DevAuthBootstrapStatus,
     pub coordination: CoordinationSnapshot,
 }
@@ -189,53 +190,7 @@ pub fn dev_action_history_lines(history: &[DevActionHistoryRecord]) -> Vec<Strin
 }
 
 fn parse_runtime_debug_status(bytes: &[u8]) -> Result<RuntimeDebugStatus, String> {
-    let value: Value = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
-    let object = value
-        .as_object()
-        .ok_or_else(|| "runtime debug response must be a JSON object".to_string())?;
-
-    let project = object
-        .get("project")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "project field is missing or invalid".to_string())?
-        .to_string();
-    let uptime_ms = object
-        .get("uptime_ms")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| "uptime_ms field is missing or invalid".to_string())?;
-
-    let auth = object
-        .get("auth")
-        .ok_or_else(|| "auth field is missing".to_string())?
-        .clone();
-    let auth = serde_json::from_value(auth).map_err(|error| error.to_string())?;
-
-    let oauth = object
-        .get("oauth")
-        .ok_or_else(|| "oauth field is missing".to_string())?
-        .clone();
-    let oauth = serde_json::from_value(oauth).map_err(|error| error.to_string())?;
-
-    let bootstrap = object
-        .get("bootstrap")
-        .ok_or_else(|| "bootstrap field is missing".to_string())?
-        .clone();
-    let bootstrap = auth::parse_bootstrap_status_value(bootstrap)?;
-
-    let coordination = object
-        .get("coordination")
-        .ok_or_else(|| "coordination field is missing".to_string())?
-        .clone();
-    let coordination = serde_json::from_value(coordination).map_err(|error| error.to_string())?;
-
-    Ok(RuntimeDebugStatus {
-        project,
-        uptime_ms,
-        auth,
-        oauth,
-        bootstrap,
-        coordination,
-    })
+    auth::parse_json_object(bytes)
 }
 
 fn parse_dev_action_history(bytes: &[u8]) -> Result<Vec<DevActionHistoryRecord>, String> {
@@ -246,11 +201,12 @@ fn parse_dev_action_history(bytes: &[u8]) -> Result<Vec<DevActionHistoryRecord>,
             .into_iter()
             .map(parse_history_record)
             .collect::<Result<Vec<_>, _>>(),
-        Value::Object(object) => {
-            if let Some(history) = object.get("history") {
-                parse_history_value(history.clone())
-            } else if let Some(entries) = object.get("entries") {
-                parse_history_value(entries.clone())
+        Value::Object(mut object) => {
+            if let Some(history) = object
+                .remove("history")
+                .or_else(|| object.remove("entries"))
+            {
+                parse_history_value(history)
             } else {
                 Err(
                     "action history payload must contain a `history` or `entries` array"
@@ -377,7 +333,7 @@ mod tests {
 
     #[wasm_bindgen_test]
     fn runtime_debug_status_parse_requires_core_fields() {
-        let value = json!({
+        let mut value = json!({
             "project": "SP42",
             "uptime_ms": 99,
             "auth": {
@@ -425,6 +381,11 @@ mod tests {
         assert_eq!(parsed.project, "SP42");
         assert!(parsed.bootstrap.bootstrap_ready);
         assert_eq!(parsed.coordination.rooms.len(), 0);
+        let sequence = json!([true, value["oauth"], value["auth"], null]);
+        value["bootstrap"] = sequence;
+        assert!(parse_runtime_debug_status(value.to_string().as_bytes()).is_err());
+        value["bootstrap"] = json!({"bootstrap_ready": true});
+        assert!(parse_runtime_debug_status(value.to_string().as_bytes()).is_err());
     }
 
     #[wasm_bindgen_test]

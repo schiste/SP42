@@ -52,7 +52,7 @@ pub(crate) fn build_router(state: AppState) -> Router {
     let app_dist_dir = browser_app_dist_dir();
     let browser_shell = if app_dist_dir.join("index.html").is_file() {
         Some(
-            ServeDir::new(&app_dist_dir)
+            ServeDir::new(app_dist_dir)
                 .precompressed_gzip()
                 .not_found_service(ServeFile::new(app_dist_dir.join("index.html"))),
         )

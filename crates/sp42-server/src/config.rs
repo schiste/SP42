@@ -1,6 +1,8 @@
 //! Read and validate process settings before binding the server socket.
 
 use std::env;
+use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use crate::deployment::parse_http_url;
 use crate::wikimedia_capabilities::CapabilityProbeTargets;
@@ -72,6 +74,21 @@ impl Startup {
         })
     }
 }
+
+pub(crate) fn runtime_storage_root() -> PathBuf {
+    env::var_os("SP42_RUNTIME_DIR").map_or_else(
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.sp42-runtime"),
+        PathBuf::from,
+    )
+}
+
+// The router and the individual asset handlers must serve the same directory.
+pub(crate) static APP_DIST: LazyLock<PathBuf> = LazyLock::new(|| {
+    env::var_os("SP42_APP_DIST_DIR").map_or_else(
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/dist/sp42-app"),
+        PathBuf::from,
+    )
+});
 
 #[cfg(test)]
 mod tests {

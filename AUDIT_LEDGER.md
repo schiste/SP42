@@ -13,9 +13,9 @@ Green topics go directly to a worker. For Yellow topics, scope each turn to one 
 
 ## Wave 2 · Trust and architectural boundaries
 
-- [ ] #11 Configuration hygiene and secret isolation — Green · A–D verified locally for host and browser, Tauri CI and merge pending
+- [ ] #11 Configuration hygiene and secret isolation — Green · A–D verified locally, Tauri check passed, merge pending
 - [ ] #5 Type safety and boundary validation — Green · A–D verified locally, merge pending
-- [ ] #12 Redundant defensive checks — Green · A recorded
+- [ ] #12 Redundant defensive checks — Green · A–D verified locally, merge pending
 - [ ] #14 Architectural layer violations — Red
 
 ## Wave 3 · Domain correctness and concurrency
@@ -284,3 +284,17 @@ Paths start in `crates/`. Preserve actual optional values, guest sessions, missi
 ### B · Fallback checks
 
 The new `scripts/check-normalization.py` found 28 matches in 14 files in 0.064 s, including the selected revision and session history checks. Its self-test rejects missing required inputs while allowing optional summaries. These checks cover known Rust fallback patterns. Clippy with warnings denied provides the broader type-aware lint.
+
+### #12 C · Changes
+
+- Required fields now travel in six typed action variants. Execution keeps the original response shape, authorization, edit base revision, token order and action log. An absent literal replacement means deletion. Node edits still require an explicit replacement, which may be empty.
+- One session entry supplies the review snapshot, findings and chat. The early reopen screen and the write-locked check both remain. Invalid supervisor scoring now reaches the existing error path. Only a missing local credential file starts empty.
+- A missing textarea prevents dispatch and shows feedback. Empty text can still delete a span. The queue distinguishes initial load, completed empty, refresh and error. The parent passes a nonempty media report. A real queue item seeds the group score.
+- Both feeds share one bounded UTC parser. Weighted scoring uses a compile-time positive denominator and one saturating conversion. Check digits, voting and media parsing consume known inputs directly. CLI summaries distinguish invalid selections from absent selections and zero scores.
+
+### #12 D · Verification and review
+
+- The normalization check fell from 28 matches to zero in 0.055 s. All seven Python checks, browser dependency tree, Gitleaks, layering, design system, architecture map, links, doc consistency, forbidden patterns and formatting passed. The focused supervisor regression returns a scoring error with inconsistent bounds.
+- Review caught an error-contract change for whitespace-only selections. Tests now preserve the legacy execution error, HTTP status, token order and anchor refusal precedence, distinct from empty or missing selections. Neither selection order nor lock boundaries changed. The new shared parser rejects malformed inputs, including junk after sub-millisecond digits.
+- All 104 Wasm tests passed, including unavailable input versus explicit deletion, empty queue state, refresh and error. The optimized browser smoke build measured 1,816,503 bytes raw and 685,458 gzip. Its private-config scan passed. At 390 px and 1,440 px Chromium rendered Article, Citations and the Patrol queue error using fixtures. The subsequent ISBN conversion refinement passed targeted tests and the Wasm suite.
+- After the lint fixes the final workspace build, all 1,287 host tests including both operator integration tests and strict Clippy passed. One optional live credential test remained ignored by the repository.

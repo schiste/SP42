@@ -102,6 +102,10 @@ jobs:
         run: |
           python3 scripts/check-boundaries.py --self-test
           python3 scripts/check-boundaries.py
+      - name: Check normalized values and required inputs
+        run: |
+          python3 scripts/check-normalization.py --self-test
+          python3 scripts/check-normalization.py
       - name: Install pinned toolchain (rust-toolchain.toml)
         run: rustup show
       - name: Cache cargo + target

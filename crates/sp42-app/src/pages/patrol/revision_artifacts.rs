@@ -1,3 +1,4 @@
+use super::queue_controller::{EditQueue, VisibleQueue};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -83,11 +84,11 @@ pub(super) enum DiffAction {
 #[derive(Clone, Copy)]
 pub(super) struct RevisionArtifactEffectsInput {
     pub(super) selected_rev_id: ReadSignal<Option<u64>>,
-    pub(super) queue: Memo<Vec<QueuedEdit>>,
+    pub(super) queue: VisibleQueue,
     pub(super) selected_edit: ReadSignal<Option<QueuedEdit>>,
     pub(super) set_selected_edit: WriteSignal<Option<QueuedEdit>>,
     pub(super) writes: MutationSlot,
-    pub(super) set_all_edits: WriteSignal<Vec<QueuedEdit>>,
+    pub(super) set_all_edits: WriteSignal<EditQueue>,
     pub(super) set_action_status: WriteSignal<String>,
     pub(super) artifacts: RevisionArtifactController,
 }
@@ -251,7 +252,7 @@ pub(in crate::pages::patrol) fn rev_id_from_hash() -> Option<u64> {
 
 fn install_selected_diff_effect(
     selected_rev_id: ReadSignal<Option<u64>>,
-    queue: Memo<Vec<QueuedEdit>>,
+    queue: VisibleQueue,
     set_selected_edit: WriteSignal<Option<QueuedEdit>>,
     artifacts: RevisionArtifactController,
 ) {

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use leptos::prelude::*;
 use sp42_core::QueuedEdit;
@@ -7,13 +8,16 @@ use sp42_live::live_operator_query_matches;
 use crate::platform::console;
 use crate::platform::live::PatrolFilterParams;
 
+pub(super) type EditQueue = Vec<Arc<QueuedEdit>>;
+pub(super) type VisibleQueue = Memo<Vec<QueuedEdit>>;
+
 pub(super) struct PatrolQueueController {
     pub(super) filters: ReadSignal<PatrolFilterParams>,
     pub(super) set_filters: WriteSignal<PatrolFilterParams>,
-    pub(super) all_edits: ReadSignal<Vec<QueuedEdit>>,
-    pub(super) set_all_edits: WriteSignal<Vec<QueuedEdit>>,
+    pub(super) all_edits: ReadSignal<EditQueue>,
+    pub(super) set_all_edits: WriteSignal<EditQueue>,
     pub(super) group_rev_ids: ReadSignal<HashMap<u64, Vec<u64>>>,
-    pub(super) queue: Memo<Vec<QueuedEdit>>,
+    pub(super) queue: VisibleQueue,
     pub(super) selected_index: Memo<usize>,
 }
 
@@ -21,7 +25,7 @@ pub(super) fn create_patrol_queue_controller(
     selected_rev_id: ReadSignal<Option<u64>>,
 ) -> PatrolQueueController {
     let (filters, set_filters) = signal(PatrolFilterParams::default());
-    let (all_edits, set_all_edits) = signal(Vec::<QueuedEdit>::new());
+    let (all_edits, set_all_edits) = signal(EditQueue::new());
     let (group_rev_ids, set_group_rev_ids) = signal(HashMap::<u64, Vec<u64>>::new());
 
     let queue = Memo::new(move |_: Option<&Vec<QueuedEdit>>| {
@@ -30,6 +34,7 @@ pub(super) fn create_patrol_queue_controller(
         let (visible, rev_map) = all_edits.with(|edits| {
             let matching = edits
                 .iter()
+                .map(Arc::as_ref)
                 .filter(|item| live_operator_query_matches(item, &current_filters.query));
             if current_filters.group_edits {
                 group_edits(matching, limit)
@@ -62,7 +67,7 @@ pub(super) fn create_patrol_queue_controller(
 
 pub(super) fn install_filter_selection_reset(
     filters: ReadSignal<PatrolFilterParams>,
-    queue: Memo<Vec<QueuedEdit>>,
+    queue: VisibleQueue,
     set_selected_rev_id: WriteSignal<Option<u64>>,
 ) {
     Effect::new(move |prev_filters: Option<PatrolFilterParams>| {
@@ -92,23 +97,23 @@ fn group_edits<'a>(
     edits: impl Iterator<Item = &'a QueuedEdit>,
     limit: usize,
 ) -> (Vec<QueuedEdit>, HashMap<u64, Vec<u64>>) {
-    let mut groups: Vec<(String, Vec<&QueuedEdit>)> = Vec::new();
+    let mut positions = HashMap::new();
+    let mut groups: Vec<Vec<&QueuedEdit>> = Vec::new();
     for item in edits {
-        let key = format!(
-            "{}|{}",
-            item.event.title,
-            item.event.performer.stable_label()
+        let key = (
+            item.event.title.as_str(),
+            item.event.performer.stable_label(),
         );
-        if let Some(group) = groups.iter_mut().find(|(k, _)| k == &key) {
-            group.1.push(item);
-        } else {
-            groups.push((key, vec![item]));
-        }
+        let index = *positions.entry(key).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[index].push(item);
     }
 
     let mut grouped = Vec::new();
     let mut rev_map = HashMap::new();
-    for (_key, mut members) in groups {
+    for mut members in groups {
         if members.len() == 1 {
             if grouped.len() < limit {
                 grouped.push(members[0].clone());

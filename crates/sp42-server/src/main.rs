@@ -51,7 +51,6 @@ use tokio::net::TcpListener;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 
-use sp42_coordination::CoordinationSnapshot;
 use sp42_core::{
     DevAuthCapabilityReport, DevAuthSessionStatus, FlagState, PublicStorageDocumentData, TokenKind,
     WikiConfig, WikiStorageConfig, WikiStorageDocument, WikiStorageDocumentKind,
@@ -466,8 +465,9 @@ async fn coordination_socket(
     ws.on_upgrade(move |socket| socket::handle(socket, wiki_id, actor, state, stop))
 }
 
-async fn get_coordination_snapshot(State(state): State<AppState>) -> Json<CoordinationSnapshot> {
-    Json(state.coordination.snapshot().await)
+async fn get_coordination_snapshot(State(state): State<AppState>) -> impl IntoResponse {
+    let snapshot = state.coordination.snapshot().await;
+    cpu::json(move || snapshot).await
 }
 
 async fn get_coordination_room_state(
@@ -475,9 +475,9 @@ async fn get_coordination_room_state(
     State(state): State<AppState>,
 ) -> impl IntoResponse {
     if let Some(summary) = state.coordination.room_state_summary(&wiki_id).await {
-        Ok::<_, StatusCode>(Json(summary))
+        cpu::json(move || summary).await.into_response()
     } else {
-        Err(StatusCode::NOT_FOUND)
+        StatusCode::NOT_FOUND.into_response()
     }
 }
 
@@ -485,19 +485,15 @@ async fn get_coordination_room_inspection(
     Path(wiki_id): Path<String>,
     State(state): State<AppState>,
 ) -> impl IntoResponse {
-    Ok::<_, StatusCode>(Json(
-        room_inspection(&state.coordination, &wiki_id)
-            .await
-            .unwrap_or_else(|| empty_room_inspection(&wiki_id)),
-    ))
+    let inspection = room_inspection(&state.coordination, &wiki_id)
+        .await
+        .unwrap_or_else(|| empty_room_inspection(&wiki_id));
+    cpu::json(move || inspection).await
 }
 
-async fn get_coordination_inspections(
-    State(state): State<AppState>,
-) -> Json<RoomInspectionCollection> {
-    Json(RoomInspectionCollection {
-        rooms: state.coordination.room_inspections().await,
-    })
+async fn get_coordination_inspections(State(state): State<AppState>) -> impl IntoResponse {
+    let rooms = state.coordination.room_inspections().await;
+    cpu::json(move || RoomInspectionCollection { rooms }).await
 }
 
 #[derive(Debug, serde::Deserialize)]

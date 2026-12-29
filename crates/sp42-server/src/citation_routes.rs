@@ -24,6 +24,7 @@ use axum::{
     response::IntoResponse,
 };
 
+use crate::cpu;
 use crate::page_reads::{page_target, read_page};
 use crate::wiki_reads::{Citoid, CitoidLookup};
 
@@ -120,9 +121,17 @@ pub(crate) async fn collect_bare_url_proposals(
         .await
         .map_err(|error| action_error_from_editor(&error))?;
 
+    let references = cpu::run(move || bare_url_references(&descriptors))
+        .await
+        .map_err(|message| ActionError::Execution {
+            message: message.to_owned(),
+            code: None,
+            http_status: None,
+            retryable: false,
+        })?;
     let mut response = BareUrlProposalsResponse::default();
     let mut outcomes = HashMap::new();
-    for reference in bare_url_references(&descriptors) {
+    for reference in references {
         let first = outcomes.is_empty();
         let outcome = match outcomes.entry(reference.url.clone()) {
             Entry::Occupied(entry) => entry.into_mut(),
@@ -191,7 +200,7 @@ pub(crate) async fn post_bare_url_proposals(
     )
     .await
     .map_err(|error| action_error_response(&error))?;
-    Ok(Json(response))
+    cpu::json(move || response).await
 }
 
 /// `POST /dev/citation/verify-page` — read-only page-level citation verification.
@@ -221,18 +230,20 @@ pub(crate) async fn post_verify_page(
         .map_err(|error| action_error_response(&error))?;
     payload.title = page.title;
     payload.rev_id = page.rev_id;
-    let extract = extract_use_sites(&blocks, &payload);
-
-    // Distinct live source URLs for deduped Citoid metadata lookups.
-    let metadata_urls: Vec<String> = {
+    let (payload, extract, metadata_urls) = cpu::run(move || {
+        let extract = extract_use_sites(&blocks, &payload);
+        // Keep first-use order for the paced Citoid sidecar.
         let mut seen = std::collections::HashSet::new();
-        extract
+        let urls = extract
             .use_sites
             .iter()
-            .map(|use_site| use_site.request.source_url.to_string())
+            .map(|site| site.request.source_url.to_string())
             .filter(|url| seen.insert(url.clone()))
-            .collect()
-    };
+            .collect::<Vec<_>>();
+        (payload, extract, urls)
+    })
+    .await
+    .map_err(cpu::internal_error)?;
 
     // Verify the page and fetch source metadata concurrently. Metadata is a display
     // sidecar (never grounded); it is fetched deduped + paced (CITOID_PACE) so a
@@ -259,13 +270,15 @@ pub(crate) async fn post_verify_page(
         std::collections::HashMap::new()
     });
 
-    for finding in &mut report.findings {
-        if let Some(meta) = metadata_by_url.get(&finding.provenance.url.to_string()) {
-            finding.metadata = Some(meta.clone());
+    cpu::json(move || {
+        for finding in &mut report.findings {
+            if let Some(meta) = metadata_by_url.get(finding.provenance.url.as_str()) {
+                finding.metadata = Some(meta.clone());
+            }
         }
-    }
-
-    Ok(Json(report))
+        report
+    })
+    .await
 }
 
 fn verification_clients(
@@ -319,7 +332,9 @@ pub(crate) async fn post_citation_reverify(
         title: page.title,
         rev_id: page.rev_id,
     };
-    let extract = extract_use_sites(&blocks, &page_request);
+    let extract = cpu::run(move || extract_use_sites(&blocks, &page_request))
+        .await
+        .map_err(cpu::internal_error)?;
     // Select by the stable `(ref_id, source_url)` key so re-verify targets the citation the
     // operator selected even though it runs against the latest revision, where the page-global
     // ordinal has shifted if any earlier citation changed (falls back to ordinal, then first ref).
@@ -372,12 +387,13 @@ pub(crate) async fn post_citation_reverify(
         }
     };
 
-    Ok(Json(sp42_core::ReverifyFindingResponse {
+    cpu::json(move || sp42_core::ReverifyFindingResponse {
         wiki_id: payload.wiki_id,
         rev_id: payload.rev_id,
         title: payload.title,
         finding,
-    }))
+    })
+    .await
 }
 
 /// Replay one proposal verbatim: gate → CSRF token → node-anchored replace

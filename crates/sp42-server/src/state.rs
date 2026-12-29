@@ -1,8 +1,8 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Instant;
 
 use sp42_core::{
@@ -12,7 +12,7 @@ use sp42_core::{
 use sp42_live::{LiveIngestionSupervisorStatus, RecentChangesBatch};
 use sp42_types::{Clock, cache::BoundedCache};
 use sp42_wiki::WikiRegistry;
-use tokio::sync::{Mutex, Notify, OnceCell, RwLock};
+use tokio::sync::{Notify, RwLock};
 
 use crate::coordination::CoordinationRegistry;
 use crate::deployment::DeploymentConfig;
@@ -163,6 +163,7 @@ pub(crate) struct RevisionKey {
 }
 
 pub(crate) struct RevisionAccess {
+    permission_epoch: u64,
     pub(crate) token: String,
     pub(crate) owner: Option<Arc<SessionCache>>,
 }
@@ -170,14 +171,43 @@ pub(crate) struct RevisionAccess {
 impl RevisionAccess {
     pub(crate) fn resolve(state: &AppState, session: Option<&SessionSnapshot>) -> Option<Self> {
         match session {
-            Some(session) => Some(Self {
-                token: session.access_token.clone(),
-                owner: Some(Arc::clone(&session.capability_cache)),
-            }),
+            Some(session) => {
+                session
+                    .capability_cache
+                    .revisions
+                    .get_or_init(|| Arc::downgrade(&state.revisions));
+                Some(Self {
+                    permission_epoch: session
+                        .capability_cache
+                        .permission_epoch
+                        .load(Ordering::Acquire),
+                    token: session.access_token.clone(),
+                    owner: Some(Arc::clone(&session.capability_cache)),
+                })
+            }
             None => state.shared_local_access_token().map(|token| Self {
+                permission_epoch: 0,
                 token: token.to_owned(),
                 owner: None,
             }),
+        }
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.owner.as_ref().is_none_or(|owner| {
+            owner.active()
+                && owner.permission_epoch.load(Ordering::Acquire) == self.permission_epoch
+        })
+    }
+
+    pub(crate) async fn check(&self, state: &AppState) -> Result<(), String> {
+        if self.owner.is_some() {
+            state.sessions.write().await.expire(state.clock.now_ms());
+        }
+        if self.active() {
+            Ok(())
+        } else {
+            Err("revision access expired".into())
         }
     }
 
@@ -200,16 +230,53 @@ impl RevisionAccess {
     #[cfg(test)]
     pub(crate) fn fixture() -> Self {
         Self {
+            permission_epoch: 0,
             token: "fixture".into(),
             owner: None,
         }
     }
 }
 
-pub(crate) type SharedRevisionArtifactCache =
-    Arc<RwLock<HashMap<RevisionKey, Arc<CachedRevisionArtifacts>>>>;
-pub(crate) type SharedRenderedHunkCache =
-    Arc<RwLock<HashMap<RevisionKey, CachedRenderedHunkPreview>>>;
+pub(crate) struct RevisionStore {
+    pub(crate) pairs: RevisionBucket<CachedRevisionArtifacts>,
+    pub(crate) hunks: RevisionBucket<RenderedHunkPreview>,
+}
+
+pub(crate) struct RevisionBucket<T> {
+    pub(crate) entries: std::sync::Mutex<BoundedCache<RevisionKey, Arc<T>>>,
+    pub(crate) fills: Flights<RevisionKey, Result<Option<Arc<T>>, String>>,
+}
+
+impl<T> RevisionBucket<T> {
+    fn new(count: usize, bytes: usize) -> Self {
+        Self {
+            entries: std::sync::Mutex::new(BoundedCache::new(count, bytes, 5 * 60_000)),
+            fills: Flights::default(),
+        }
+    }
+
+    fn purge(&self, generation: u64, wiki: Option<&str>) {
+        let matches = |key: &RevisionKey| {
+            key.generation == generation && wiki.is_none_or(|wiki| key.wiki_id == wiki)
+        };
+        self.fills.invalidate_matching(matches, || {
+            self.entries
+                .lock()
+                .expect("revision cache")
+                .retain(|key, _| !matches(key));
+        });
+    }
+}
+
+impl Default for RevisionStore {
+    fn default() -> Self {
+        // One budget for the entire server, independent of session count.
+        Self {
+            pairs: RevisionBucket::new(96, 48 * 1024 * 1024),
+            hunks: RevisionBucket::new(128, 16 * 1024 * 1024),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct IngestionSupervisorSnapshot {
@@ -243,24 +310,20 @@ pub(crate) struct RevisionArtifacts {
     pub(crate) media_diff: Option<Arc<sp42_core::MediaDiffReport>>,
 }
 
-#[derive(Debug)]
 pub(crate) struct CachedRevisionArtifacts {
-    pub(crate) fetched_at_ms: i64,
     pub(crate) artifacts: RevisionArtifacts,
     pub(crate) entity: Option<CachedEntity>,
 }
 
-/// Retain only the rendered report once the content endpoint requests it.
-#[derive(Debug)]
 pub(crate) struct CachedEntity {
-    pub(crate) pending: Mutex<Option<Arc<EntityDiff>>>,
-    pub(crate) report: OnceCell<Arc<EntityDiffReport>>,
+    pub(crate) value: std::sync::Mutex<EntityValue>,
+    pub(crate) fills: Flights<(), Result<Arc<EntityDiffReport>, String>>,
+    pub(crate) budget: usize,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct CachedRenderedHunkPreview {
-    pub(crate) fetched_at_ms: i64,
-    pub(crate) preview: Arc<RenderedHunkPreview>,
+pub(crate) enum EntityValue {
+    Pending(Arc<EntityDiff>),
+    Ready(Arc<EntityDiffReport>),
 }
 
 #[derive(Clone)]
@@ -270,8 +333,7 @@ pub(crate) struct AppState {
     pub(crate) capability_cache: SharedCapabilityCache,
     pub(crate) sessions: SharedSessions,
     pub(crate) pending_oauth_logins: SharedPendingOAuthLogins,
-    pub(crate) revision_artifacts: SharedRevisionArtifactCache,
-    pub(crate) rendered_hunks: SharedRenderedHunkCache,
+    pub(crate) revisions: Arc<RevisionStore>,
     pub(crate) http_client: reqwest::Client,
     pub(crate) local_oauth: LocalOAuthConfig,
     pub(crate) runtime_storage_root: PathBuf,
@@ -318,6 +380,8 @@ pub(crate) struct CachedCapabilityReport {
 /// A fresh owner for each sign-in. Snapshots can outlive a logout, but
 /// cannot repopulate the retired owner's reports.
 pub(crate) struct SessionCache {
+    permission_epoch: AtomicU64,
+    revisions: OnceLock<Weak<RevisionStore>>,
     generation: u64,
     pub(crate) probes: Flights<String, DevAuthCapabilityReport>,
     active: AtomicBool,
@@ -329,6 +393,8 @@ impl Default for SessionCache {
         static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
         Self {
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
+            permission_epoch: AtomicU64::new(0),
+            revisions: OnceLock::new(),
             active: AtomicBool::new(true),
             probes: Flights::default(),
             reports: std::sync::Mutex::new(BoundedCache::new(
@@ -356,6 +422,7 @@ impl SessionCache {
     fn retire(&self) {
         self.active.store(false, Ordering::Release);
         self.probes.clear();
+        self.purge_revisions(None);
         self.reports.lock().expect("reports").clear();
     }
 
@@ -363,9 +430,19 @@ impl SessionCache {
         self.active.load(Ordering::Acquire)
     }
 
+    fn purge_revisions(&self, wiki: Option<&str>) {
+        if let Some(store) = self.revisions.get().and_then(Weak::upgrade) {
+            store.pairs.purge(self.generation, wiki);
+            store.hunks.purge(self.generation, wiki);
+        }
+    }
+
     pub(crate) fn invalidate(&self, wiki_id: &str) {
+        self.purge_revisions(Some(wiki_id));
         self.probes
             .invalidate(&wiki_id.to_owned(), || self.evict(wiki_id));
+        // Fence responses already in progress, even after a warm pair hit.
+        self.permission_epoch.fetch_add(1, Ordering::Release);
     }
 
     pub(crate) fn evict(&self, wiki_id: &str) {

@@ -15,11 +15,28 @@ pub struct BrowserBootstrapSnapshot {
 
 #[cfg(target_arch = "wasm32")]
 pub async fn collect_browser_bootstrap_snapshot() -> BrowserBootstrapSnapshot {
+    // Keep all five operations inside the root read ticket. A failed endpoint
+    // must not cancel independent diagnostics or change their display order.
+    let (pwa, auth, coordination, runtime, server) = futures::join!(
+        pwa::initialize_pwa(),
+        auth::fetch_dev_auth_bootstrap_status(),
+        coordination::fetch_coordination_snapshot(),
+        debug::fetch_runtime_debug_status(),
+        debug::fetch_server_debug_summary(),
+    );
+    assemble_snapshot(pwa, auth, coordination, runtime, server)
+}
+
+fn assemble_snapshot(
+    pwa: pwa::PwaEnvironmentStatus,
+    auth: Result<auth::DevAuthBootstrapStatus, String>,
+    coordination: Result<CoordinationSnapshot, String>,
+    runtime: Result<debug::RuntimeDebugStatus, String>,
+    server: Result<ServerDebugSummary, String>,
+) -> BrowserBootstrapSnapshot {
     let mut errors = Vec::new();
 
-    let pwa = pwa::initialize_pwa().await;
-
-    let dev_auth_bootstrap = match auth::fetch_dev_auth_bootstrap_status().await {
+    let dev_auth_bootstrap = match auth {
         Ok(status) => status,
         Err(error) => {
             errors.push(format!("dev auth bootstrap: {error}"));
@@ -27,7 +44,7 @@ pub async fn collect_browser_bootstrap_snapshot() -> BrowserBootstrapSnapshot {
         }
     };
 
-    let coordination = match coordination::fetch_coordination_snapshot().await {
+    let coordination = match coordination {
         Ok(snapshot) => snapshot,
         Err(error) => {
             errors.push(format!("coordination snapshot: {error}"));
@@ -35,7 +52,7 @@ pub async fn collect_browser_bootstrap_snapshot() -> BrowserBootstrapSnapshot {
         }
     };
 
-    let runtime = match debug::fetch_runtime_debug_status().await {
+    let runtime = match runtime {
         Ok(status) => status,
         Err(error) => {
             errors.push(format!("runtime debug: {error}"));
@@ -43,7 +60,7 @@ pub async fn collect_browser_bootstrap_snapshot() -> BrowserBootstrapSnapshot {
         }
     };
 
-    let server_debug = match debug::fetch_server_debug_summary().await {
+    let server_debug = match server {
         Ok(summary) => summary,
         Err(error) => {
             errors.push(format!("server debug summary: {error}"));
@@ -133,6 +150,28 @@ mod tests {
     };
     use sp42_reporting::ServerDebugSummary;
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn diagnostic_failures_keep_endpoint_order_and_successful_siblings() {
+        let mut runtime = super::debug::preview_runtime_debug_status();
+        runtime.uptime_ms = 123;
+        let snapshot = super::assemble_snapshot(
+            super::pwa::preview_pwa_environment(),
+            Err("A".into()),
+            Err("B".into()),
+            Ok(runtime),
+            Err("D".into()),
+        );
+        assert_eq!(snapshot.runtime.uptime_ms, 123);
+        assert_eq!(
+            snapshot.errors,
+            [
+                "dev auth bootstrap: A",
+                "coordination snapshot: B",
+                "server debug summary: D",
+            ]
+        );
+    }
 
     #[wasm_bindgen_test]
     fn bootstrap_error_lines_prefix_error() {

@@ -35,7 +35,7 @@ use crate::components::{on_text_input, ui_children};
 use crate::platform::auth::{
     bootstrap_local_session, execute_dev_auth_action, fetch_dev_auth_session_status,
 };
-use crate::platform::citation::{fetch_bare_url_proposals, fetch_page_report, reverify_finding};
+use crate::platform::citation::{fetch_page_report, reverify_finding};
 use crate::platform::config::{is_local_deployment, selected_wiki_id};
 use actions::{Command, OpenPanel, Operation, Row};
 use repair::RepairState;
@@ -208,6 +208,7 @@ pub fn CitationSurface() -> impl IntoView {
 
 #[component]
 fn PageReportView(loaded: LoadedReport, state: RwSignal<LoadState<LoadedReport>>) -> impl IntoView {
+    provide_context(repair::ProposalReads::new());
     let identity = loaded.identity.clone();
     provide_context(ReverifyApply(Callback::new(
         move |(ref_id, ordinal, fresh): ReverifyTarget| {
@@ -728,8 +729,12 @@ fn FindingActionRow(
                             .into_any()
                     }
                     OpenPanel::FixCitation => {
+                        // Read in the reactive branch, before the component's
+                        // untracked setup. A sibling save replaces this preview.
+                        let generation = row.proposals.generation();
                         view! {
                             <FixCitationPanel
+                                generation=generation
                                 finding=finding
                                 wiki_id=wiki_id.clone()
                                 title=title.clone()
@@ -865,6 +870,7 @@ fn FindingActionRow(
 /// informatively rather than hiding the button.
 #[component]
 fn FixCitationPanel(
+    generation: u64,
     finding: RwSignal<CitationFinding>,
     wiki_id: String,
     title: String,
@@ -920,12 +926,15 @@ fn FixCitationPanel(
             let proposal = RwSignal::new(RepairState::Loading);
             let source_url = actions::source_url(&finding.get_untracked());
             leptos::task::spawn_local_scoped_with_cancellation(async move {
-                let result = fetch_bare_url_proposals(&wiki_id, &title, rev_id).await
-                    .map(|response| repair::select(wiki_id, title, rev_id, &source_url, response.proposals));
-                proposal.maybe_update(|state| state.loaded(result).is_ok());
+                if let Some(result) = row.proposals.for_source(generation, wiki_id, title, rev_id, &source_url).await {
+                    proposal.maybe_update(|state| state.loaded(result).is_ok());
+                }
             });
 
             let confirm_replace = move |_: leptos::ev::MouseEvent| {
+                if !row.proposals.current(generation) {
+                    return;
+                }
                 let Some(Ok(repair)) = proposal.try_maybe_update(|state| {
                     let started = state.start(|| row.send(Command::Start(Operation::Repair)));
                     (started.is_ok(), started)

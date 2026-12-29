@@ -234,6 +234,7 @@ pub fn render_stream_preview_lines(
             .map_err(|error| error.to_string())?;
         let mut seen = Vec::new();
 
+        // serial-io: Each fixture step advances the same cursor.
         for _ in 0..request.steps {
             match runtime
                 .next_actionable_event()

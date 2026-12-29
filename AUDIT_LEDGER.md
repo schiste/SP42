@@ -20,7 +20,7 @@ Green topics go directly to a worker. For Yellow topics, scope each turn to one 
 
 ## Wave 3 · Domain correctness and concurrency
 
-- [ ] #1 Implicit state machines and lifecycle flags — Red
+- [ ] #1 Implicit state machines and lifecycle flags — Red · A recorded
 - [ ] #7 Error swallowing and silent failures — Green
 - [ ] #8 Races and concurrency hazards — Red
 - [ ] #9 Duplicate business logic and semantic drift — Red
@@ -339,3 +339,27 @@ The architecture gate reported 69 violations in 0.221 s. Those comprise 54 cycli
 - Review traced the moved records, public imports, Serde derives, constructors and default policy references. The supervisor read still takes one read lock and clones its snapshot. The route and timing of capability checks, CSRF, base revision, sanitizer, metadata timeout and Citoid pacing are unchanged. Metadata remains best effort. Authenticated read errors retain the retry decision and propagate to callers.
 - Independent diff review found one more constructor in the citation view. The extended gate caught that site and two matching payloads at `sp42-app/src/{app.rs:204,pages/citation.rs:121,pages/patrol/load_controller.rs:75}`. Local bootstrap input could diverge between surfaces. One private auth helper now supplies the original empty username, empty scopes and absent expiry. Local deployment checks and result handling remain at each call site. The three additional findings fell to zero.
 - All eight static gates, strict rustdoc, formatting, Gitleaks, forbidden-pattern, architecture and documentation checks passed. The final adapter change passed 108 Wasm tests again. Optimized Wasm measured 1,814,428 bytes raw and 684,991 gzip. Private-config scan and Chromium with local fixtures passed at both widths.
+
+## #1 · State machines and lifecycle flags
+
+### A · Manifest and transition design at 6f935b1
+
+Paths below start at `crates/<crate>/src/`. Private states drive transitions. Preserve public DTOs, error variants, routes, timestamps, labels and serialization. A failed transition must not commit a side effect. Keep already independent UI switches, DOM booleans, historical success timestamps and platform capability flags. No step-index wizard, payment webhook, persistent order columns or terminal ordering contract for race corrections surfaced.
+
+| Location | Defect and risk | Approved transitions |
+|---|---|---|
+| `sp42-server/action_routes.rs:162–195,378–400`, `citation_routes.rs:448–465,503–539`, `sp42-platform/action_executor.rs:326–329,431–443` | Successful HTTP transport can still report no change. Both edit paths patrol anyway and session history drops the refusal. | Saving + error → failed. No change → unchanged, local history for session actions, no patrol or public audit. Confirmed change → saved with existing follow-up actions. |
+| `sp42-server/auth_routes.rs:157–176`, `session_runtime.rs:282–301,319–330,359–369`, `runtime_status.rs:164` | Idle expiry can outlast an upstream deadline until touch. | Create, observe or touch → earliest idle, absolute and token deadline. Only touch advances last use. Expired → inactive. |
+| `sp42-platform/review_session.rs:228–249,295–359,652–658`, `sp42-server/review_routes.rs:493–511` | An agent can end a session with pending feedback, but instructions claim the operator closed it. Missing closer can bypass the gate. | Open + queue → feedback. End → ended by first closer. Drain once before returning ended. Missing closer on ended → operator. Reopen by invitation for operator, otherwise normal resume. |
+| `sp42-coordination/client.rs:158–182`, `runtime.rs:33,71,290–299` | Status reports closed while reads and sends still mutate state. | Open + close or EOF → closed. Closed read → EOF. Closed write → existing transport error without I/O. |
+| `sp42-live/stream_runtime.rs:86–104,173–193` | A failed drain can advance the cursor past edits it never returns. | Stage edits and counts. Limit or EOF → commit once. Failure → retain checkpoint and counts for reconnect. |
+| `sp42-app/pages/article.rs:22–48,90–118`, `pages/citation.rs:50–148,203–231`, `app.rs:29–63,261–303,344–372` | Stale actionable results during loading, stale setup feedback and successful identity changes ignored. | Idle, ready or failed + submit → loading. Only loading may resolve to ready or failed. Authenticated identity/scope change → refresh workspace. Preserve stable probes and transient failure behavior. |
+| `sp42-app/pages/citation.rs:239–244,322–328,386–391,567–679,771–791,980–1074` | An applied repair remains actionable. Group changes drop the reverified revision. | Idle panel + action → working → close on success or retry on refusal. Prepared repair → applying → applied or back to ready. Reject duplicate dispatch, close or switch while working. Bind per-finding revision to the loaded report and original use site. |
+| `sp42-app/pages/patrol/revision_artifacts.rs:17–31,130–159,243–363,477–498`, `load_controller.rs:84,103,129–153`, `view_components.rs:421–479` | A missing selection can leave a spinner running. Cached, stale and fresh text/entity results compete with separate loading flags. | Select → cached ready, pending or empty. Matching completion → text, entity, empty or failed. Clear → empty. Ignore obsolete completions. Media has an independent load state. |
+| `sp42-app/components/rendered_hunk_preview.rs:25–133`, `components/diff_viewer.rs:619–654`, `pages/patrol/action_controller.rs:36–40,95–153` | Separate loading, data and error maps allow stale preview errors. A manual pending flag can disagree with the dispatched action. | Absent or failed preview + expand → pending → ready or failed. Collapse only changes visibility. Dispatch patrol only from idle and derive busy state from the active action. |
+
+**Planner review.** Approved the table before edits. In Rust, use exhaustive matches and typed refusal results on illegal commands. A stale completion is a discarded event, never a second write. Existing public errors remain the boundary mapping. Prefer private enums over new persisted fields.
+
+### #1 B · Lifecycle check
+
+The checker rejected 15 sites in 0.297 s, including the related local session constructor at `sp42-server/auth_routes.rs:325`. Its empty upstream deadline is intentional. Both constructors can use the same deadline calculation. Synthetic tests exercise three lifecycle flags, distinct scopes, independent form attributes, manual loading flags and eager stream checkpoints. The Rust compiler checks enum matches for exhaustiveness. Transition tests exercise the allowed events and rejected operations.

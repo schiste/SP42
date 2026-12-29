@@ -307,7 +307,7 @@ async fn queue_state_from_recentchanges(
     backlog_runtime
         .initialize()
         .await
-        .map_err(|error| format!("backlog runtime init failed: {error}"))?;
+        .map_err(|_| "backlog runtime init failed".to_owned())?;
     let uses_custom_filters = query.rccontinue.is_some()
         || query.unpatrolled_only.is_enabled()
         || !query.include_minor.is_enabled()
@@ -338,13 +338,20 @@ async fn queue_state_from_recentchanges(
         backlog_runtime
             .apply_batch(&batch)
             .await
-            .map_err(|error| format!("backlog runtime apply failed: {error}"))?;
+            .map_err(|_| "backlog runtime apply failed".to_owned())?;
         batch
     } else {
         backlog_runtime
             .poll(client)
             .await
-            .map_err(|error| format!("recentchanges fetch failed: {error}"))?
+            .map_err(|error| match error {
+                sp42_core::BacklogRuntimeError::Storage(_) => {
+                    "backlog runtime apply failed".to_owned()
+                }
+                sp42_core::BacklogRuntimeError::RecentChanges(reason) => {
+                    format!("recentchanges fetch failed: {reason}")
+                }
+            })?
     };
     let backlog_status = backlog_runtime.status();
     let queue = filter_live_operator_queue(
@@ -390,6 +397,35 @@ pub(crate) async fn load_live_queue_state(
     queue_state_from_recentchanges(state, wiki_id, query, config, client, public_context).await
 }
 
+async fn selected_liftwing_risk(
+    state: &AppState,
+    config: &WikiConfig,
+    access_token: &str,
+    selected: Option<&QueuedEdit>,
+) -> Option<f32> {
+    let item = selected?;
+    // Entity content and unconfigured wikis intentionally omit this signal (ADR-0016).
+    if config.liftwing_url.is_none()
+        || !sp42_core::derive_content_model_capabilities(item.event.content_model.as_deref())
+            .revertrisk_scoring
+    {
+        return None;
+    }
+    let rev_id = item.event.rev_id;
+    if let Ok(risk) = execute_liftwing_score(
+        &BearerHttpClient::new(state.http_client.clone(), access_token.to_string()),
+        config,
+        &LiftWingRequest { rev_id },
+    )
+    .await
+    {
+        Some(risk)
+    } else {
+        tracing::warn!(wiki_id = %config.wiki_id, rev_id, "LiftWing unavailable, omitting risk signal");
+        None
+    }
+}
+
 pub(crate) async fn load_selected_review_state(
     state: &AppState,
     headers: &HeaderMap,
@@ -405,24 +441,7 @@ pub(crate) async fn load_selected_review_state(
             liftwing_probability: None,
         })
     });
-    // Revertrisk is Wikipedia-trained; for entity content no LiftWing
-    // request is built and no score is synthesized (ADR-0016 Decision 7).
-    let liftwing_risk = if let Some(item) = selected
-        && sp42_core::derive_content_model_capabilities(item.event.content_model.as_deref())
-            .revertrisk_scoring
-    {
-        execute_liftwing_score(
-            &BearerHttpClient::new(state.http_client.clone(), access_token.to_string()),
-            config,
-            &LiftWingRequest {
-                rev_id: item.event.rev_id,
-            },
-        )
-        .await
-        .ok()
-    } else {
-        None
-    };
+    let liftwing_risk = selected_liftwing_risk(state, config, access_token, selected).await;
     if let Some(probability) = liftwing_risk
         && let Some(context) = &mut scoring_context
     {
@@ -463,9 +482,9 @@ pub(crate) async fn load_selected_review_state(
     }
     let selected_score = selected
         .zip(scoring_context.as_ref())
-        .and_then(|(item, context)| {
-            score_edit_with_context(&item.event, &config.scoring, context).ok()
-        });
+        .map(|(item, context)| score_edit_with_context(&item.event, &config.scoring, context))
+        .transpose()
+        .map_err(|error| format!("selected edit scoring failed: {error}"))?;
     let readiness = server_readiness(state, headers).await;
     let coordination_state = state.coordination.room_state_summary(wiki_id).await;
     let coordination_room = state
@@ -476,14 +495,22 @@ pub(crate) async fn load_selected_review_state(
         .into_iter()
         .find(|room| room.wiki_id == wiki_id);
     let review_workbench = selected.and_then(|item| {
-        build_review_workbench(
+        if let Ok(workbench) = build_review_workbench(
             config,
             item,
             "SP42_REDACTED_TOKEN",
             auth.username.as_deref().unwrap_or("SP42"),
             Some("Generated from live operator state"),
-        )
-        .ok()
+        ) {
+            Some(workbench)
+        } else {
+            tracing::warn!(
+                wiki_id,
+                rev_id = item.event.rev_id,
+                "review workbench unavailable, omitting preview"
+            );
+            None
+        }
     });
 
     Ok(SelectedReviewState {

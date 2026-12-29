@@ -292,13 +292,13 @@ pub(crate) async fn operator_runtime_inspection(
     backlog
         .initialize()
         .await
-        .map_err(|error| format!("backlog runtime init failed: {error}"))?;
+        .map_err(|_| "backlog runtime init failed".to_owned())?;
     let backlog_status = backlog.status();
     let stream_checkpoint_key = format!("stream.last_event_id.{wiki_id}");
     let stream_last_event_id = storage
         .get(&stream_checkpoint_key)
         .await
-        .map_err(|error| format!("stream checkpoint read failed: {error}"))?
+        .map_err(|_| "stream checkpoint read failed".to_owned())?
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         .filter(|value| !value.trim().is_empty());
 
@@ -331,7 +331,7 @@ pub(crate) async fn persisted_stream_status(
     let last_event_id = storage
         .get(&checkpoint_key)
         .await
-        .map_err(|error| format!("stream checkpoint read failed: {error}"))?
+        .map_err(|_| "stream checkpoint read failed".to_owned())?
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         .filter(|value| !value.trim().is_empty());
 

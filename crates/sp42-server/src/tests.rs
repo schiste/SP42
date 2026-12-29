@@ -1934,6 +1934,49 @@ async fn live_operator_route_surfaces_cached_backlog_state() {
 }
 
 #[tokio::test]
+async fn operator_runtime_failures_do_not_reveal_storage_paths() {
+    let state = test_state();
+    let file = state.runtime_storage_root.clone();
+    std::fs::write(&file, "not a directory").expect("fixture");
+    let result = crate::runtime_status::operator_runtime_inspection(&state, "frwiki").await;
+    std::fs::remove_file(file).expect("remove fixture");
+    assert_eq!(
+        result.expect_err("bad checkpoint path"),
+        "backlog runtime init failed"
+    );
+}
+
+#[tokio::test]
+async fn selected_scoring_failure_is_not_an_absent_score() {
+    let state = test_state();
+    let mut config = state.wiki_registry.default_config();
+    config.liftwing_url = None;
+    let mut event = sp42_live::StreamIngestor::from_config(&config)
+        .ingest(include_str!(
+            "../../../fixtures/frwiki_recentchange_edit.json"
+        ))
+        .expect("valid event")
+        .expect("unfiltered event");
+    event.old_rev_id = None;
+    let queue = sp42_core::build_ranked_queue([event], &config.scoring).expect("valid score");
+    config.scoring.base_score = 10;
+    config.scoring.max_score = 9;
+    let headers = axum::http::HeaderMap::new();
+    let auth = crate::session_runtime::current_status(&state, &headers, false).await;
+    let result = crate::live_queue::load_selected_review_state(
+        &state,
+        &headers,
+        &config.wiki_id,
+        &config,
+        "fixture",
+        &auth,
+        queue.first(),
+    )
+    .await;
+    assert!(matches!(result, Err(error) if error.starts_with("selected edit scoring failed")));
+}
+
+#[tokio::test]
 async fn operator_runtime_route_reports_persisted_checkpoints() {
     let state = test_state();
     let runtime_root = state.runtime_storage_root.clone();

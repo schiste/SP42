@@ -19,7 +19,6 @@ SHORTCUTS = [
     ("sp42-coordination/src/runtime.rs", r"(?m)^\s*stream_closed:\s*bool", "duplicate close state"),
     ("stream_runtime.rs", r"match self\.next_actionable_event\(\)\.await\?", "per-event commit in batch drain"),
     ("auth_routes.rs", r"expires_at_ms:\s*Some\(current_ms \+ SESSION_IDLE_TIMEOUT_MS\)", "unbounded token deadline"),
-    ("sp42-server/src/", r"patrol_original_edit_if_possible\(client, config, (?:page|payload)\.rev_id\)", "patrol without validated save outcome"),
 ]
 
 
@@ -29,6 +28,11 @@ def findings(path, code):
     for start, end in zip(scopes, scopes[1:]):
         if len(set(FLAGS.findall(code[start:end]))) >= 3:
             yield code.count("\n", 0, start) + 1, "three or more lifecycle booleans"
+    if "sp42-server/src/" in path:
+        for call in re.finditer(r"\bpatrol_original_edit_if_possible\s*\(", code):
+            before = code[max(0, call.start() - 150):call.start()]
+            if not re.search(r"(?:\bfn\s+|SaveOutcome::Saved\s*\{[^}]*\}\s*=>\s*\{?\s*)$", before):
+                yield code.count("\n", 0, call.start()) + 1, "patrol without validated save outcome"
     for area, pattern, message in SHORTCUTS:
         if area in path:
             for match in re.finditer(pattern, code):
@@ -42,6 +46,10 @@ def main():
         assert not list(findings("x.rs", "fn a(pending: bool, failed: bool) {}\nfn b(saved: bool) {}"))
         assert list(findings("sp42-app/src/pages/x.rs", "let (loading, set_loading) = signal(false);"))
         assert list(findings("stream_runtime.rs", "match self.next_actionable_event().await? {"))
+        path = "sp42-server/src/example.rs"
+        call = "patrol_original_edit_if_possible(client, wiki, revision).await"
+        assert list(findings(path, call))
+        assert not list(findings(path, "SaveOutcome::Saved { .. } => " + call))
         print("Lifecycle self-test passed")
         return 0
     count = 0

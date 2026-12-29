@@ -20,7 +20,7 @@ Green topics go directly to a worker. For Yellow topics, scope each turn to one 
 
 ## Wave 3 · Domain correctness and concurrency
 
-- [ ] #1 Implicit state machines and lifecycle flags — Red · A recorded
+- [ ] #1 Implicit state machines and lifecycle flags — Red · A–D verified locally, merge pending
 - [ ] #7 Error swallowing and silent failures — Green
 - [ ] #8 Races and concurrency hazards — Red
 - [ ] #9 Duplicate business logic and semantic drift — Red
@@ -363,3 +363,20 @@ Paths below start at `crates/<crate>/src/`. Private states drive transitions. Pr
 ### #1 B · Lifecycle check
 
 The checker rejected 15 sites in 0.297 s, including the related local session constructor at `sp42-server/auth_routes.rs:325`. Its empty upstream deadline is intentional. Both constructors can use the same deadline calculation. Synthetic tests exercise three lifecycle flags, distinct scopes, independent form attributes, manual loading flags and eager stream checkpoints. The Rust compiler checks enum matches for exhaustiveness. Transition tests exercise the allowed events and rejected operations.
+
+### #1 C · Nine implementation batches
+
+1. Wiki saves require a successful edit and a nonzero new revision before patrol. A no-change response records local history without a patrol or public audit.
+2. Session constructors and touches share a deadline calculation. Reads enforce expiry without extending the session.
+3. Review closure keeps the first actor, including when a final batch of feedback is waiting.
+4. A closed coordination transport cannot send or apply more messages.
+5. The stream runtime stages a batch until its checkpoint succeeds. Smaller reads commit only the delivered prefix. Reconnecting can replay already staged edits and filters.
+6. Article, citation and setup requests use a single load state. Session probes distinguish a changed identity or scope from an unchanged session.
+7. Citation actions bind to the reviewed revision and keep successful repairs terminal across regrouping.
+8. Patrol artifacts use the wiki and revision pair, and accept a completion only for the active request.
+9. Preview failures can retry on expansion. Pending patrol status comes from the action itself.
+
+### #1 D · Verification and review
+
+- All 15 findings cleared. The lifecycle gate took 0.63 s. The workspace build, 1,302 host tests, 116 Wasm tests and strict Clippy passed. One live test remained ignored. The optimized Wasm measured 1,812,020 bytes raw and 688,417 gzip. The distribution scan passed. Local Chromium fixtures checked both themes, all three workspaces and malformed session → retry → ready.
+- Review traced the session and save response shapes, final feedback ownership, idempotent close, stale UI completions and interrupted stream writes. Replaying a filtered prefix could rewind the cursor after a smaller retry. A regression test now covers that sequence. Staged data lives in memory until commit. Recovery after process loss still depends on upstream replay and storage durability. No public route, event, storage key or response type changed.

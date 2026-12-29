@@ -16,7 +16,7 @@ Green topics go directly to a worker. For Yellow topics, scope each turn to one 
 - [ ] #11 Configuration hygiene and secret isolation — Green · A–D verified locally, Tauri check passed, merge pending
 - [ ] #5 Type safety and boundary validation — Green · A–D verified locally, merge pending
 - [ ] #12 Redundant defensive checks — Green · A–D verified locally, merge pending
-- [ ] #14 Architectural layer violations — Red
+- [ ] #14 Architectural layer violations — Red · A recorded
 
 ## Wave 3 · Domain correctness and concurrency
 
@@ -298,3 +298,30 @@ The new `scripts/check-normalization.py` found 28 matches in 14 files in 0.064 s
 - Review caught an error-contract change for whitespace-only selections. Tests now preserve the legacy execution error, HTTP status, token order and anchor refusal precedence, distinct from empty or missing selections. Neither selection order nor lock boundaries changed. The new shared parser rejects malformed inputs, including junk after sub-millisecond digits.
 - All 104 Wasm tests passed, including unavailable input versus explicit deletion, empty queue state, refresh and error. The optimized browser smoke build measured 1,816,503 bytes raw and 685,458 gzip. Its private-config scan passed. At 390 px and 1,440 px Chromium rendered Article, Citations and the Patrol queue error using fixtures. The subsequent ISBN conversion refinement passed targeted tests and the Wasm suite.
 - After the lint fixes the final workspace build, all 1,287 host tests including both operator integration tests and strict Clippy passed. One optional live credential test remained ignored by the repository.
+
+## #14 · Architectural layer boundaries
+
+### A · Manifest and interface review at 2f2c8b1
+
+The existing Cargo metadata layer check passes. A separate read-only traversal of explicit Rust imports found 54 edges participating in cycles, all inside crates. Paths below start at `crates/<crate>/src/` except the gate itself. Lines describe the discovery snapshot. Grouped lines identify one side of each edge.
+
+| Location | Defect and risk | Proposed boundary |
+|---|---|---|
+| `scripts/check-layering.sh:95–122`, `sp42-ui/Cargo.toml:11–13` | Untyped external dependencies escape layer checks. A concrete network or ORM dependency could enter domain crates. Shared UI currently has only Leptos and web-sys. | Keep the ADR-0013 map and enforce concrete transport exclusions and shared UI isolation. Check cycles in normal dependency edges separately from test dependencies. |
+| `sp42-platform/types.rs:10,142,164,182,205,228,478`, `action_contracts.rs:10–11`, `wikitext_editor.rs:16`, `scoring_policy.rs:9` | Contracts depend on types that import the contracts and policy. | Move concern data into a private module and policy-backed defaults alongside policy construction. Re-export existing names at the same paths. |
+| `sp42-patrol/operator_summary.rs:8`, `patrol_session_digest.rs:5,17–36` | Summary and digest own one another's inputs. | Share three data types via a private module. |
+| `sp42-citation/citation/{extract.rs:4,page.rs:5,42,enrich.rs:28,openlibrary.rs:29,36}` | Page extraction and lookup adapters depend on their callers' contracts. | Move request and candidate data to a private contract module, retaining exports. |
+| `sp42-server/config.rs:7–8`, `deployment.rs:79`, `state.rs:14,19,31`, `wikimedia_capabilities.rs:15`, `oauth_runtime.rs:9,210` | Config and auth transport couple lower-level startup state back to sessions. | Put URL parsing with config and the authenticated response reader with runtime adapters. |
+| `sp42-server/state.rs:15,17–18`, `review_routes.rs:39,54–59`, `revision_artifacts.rs:18,27–46`, `live_queue.rs:27,34,93,163`, `ingestion_supervisor.rs:10,208`, `session_runtime.rs:13`, `runtime_status.rs:21–22,27,263` | App state imports the handlers using it. Status, queue and session code form feedback loops. | State owns cache records, review entries and supervisor snapshots. Bootstrap status belongs with session state. |
+| `sp42-server/action_routes.rs:31,147`, `storage_routes.rs:17,19,714,737`, `live_queue.rs:26,41–55` | Action feedback and context data couple three handlers in both directions. | Extract pure feedback and give storage ownership of public context inputs. |
+| `sp42-server/citation_routes.rs:80–103,129,215`, `review_routes.rs:34`, `revision_artifacts.rs:370,404,456,482,516,582,616–686` | Two route modules own concrete SDK calls. Review imports a citation handler for page lookup. | Use separate anonymous Citoid and authenticated wiki read interfaces, share latest-revision lookup and preserve transport retry policy. |
+| `sp42-app/platform/live.rs:4,10–15`, `components/filter_bar.rs:14,30–43`, `components/rendered_hunk_preview.rs:6,107` | The platform imports a widget for its query encoder, while widgets depend on the platform. | The live adapter owns the query and wire tests. Keep view callbacks typed. |
+| `sp42-app/pages/citation.rs:660,766,898,1043–1091` | Leaf event closures construct action DTOs and select mutation targets. | Move request construction and locator selection to private actions and repair modules. Preserve revision binding, source text, legacy ordinal fallback and ambiguity refusal. |
+
+**Planner decision.** Approved the above private interfaces before implementation. Keep the existing public paths, trait implementations and Serde attributes. The Citoid interface returns optional metadata by contract and carries no bearer token. Wiki reads retain their fallible byte response and the caller's token. Handlers retain sequence, pacing, authorization and error mapping. State extraction must move existing locks and data together without adding lock acquisitions. The browser shared layer remains presentation-only.
+
+**Exclusions.** Cargo rejects ordinary crate cycles. The explicit import graph complements this for production files outside composition roots, without claiming macro expansion or dynamic dispatch coverage. ADR-0013 retains the migration facade. ADR-0024 explicitly uses injected HTTP ports. No direct SQL/ORM, shared UI network client, concrete SDK import in domain code or deep cross-feature import was found. Dedicated HTTP implementations and route registration are intentional.
+
+### #14 B · Boundary checks
+
+The architecture gate reported 69 violations in 0.221 s. Those comprise 54 cyclic file edges, ten direct client references across two routes, four wire request constructors and one widget dependency. Self-tests cover grouped imports, acyclic chains, a three-node cycle and transport, presentation and DTO regressions. The extended Cargo metadata gate passed in 0.197 s. Synthetic manifests failed when shared UI imported workspace types or a domain imported reqwest.

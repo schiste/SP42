@@ -22,6 +22,7 @@ pub mod patrol_scenario_report;
 pub mod patrol_session_digest;
 pub mod scoring_evaluation;
 pub mod shell_state;
+mod summary_types;
 
 pub use live_operator_view::LiveOperatorView;
 pub use operator_summary::{

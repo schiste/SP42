@@ -6,34 +6,15 @@ use crate::operator_summary::{
     PatrolOperatorSummary, PatrolOperatorSummaryInputs, build_patrol_operator_summary,
 };
 use crate::patrol_scenario_report::{
-    PatrolScenarioFinding, PatrolScenarioReadiness, PatrolScenarioReport, ReportSeverity,
+    PatrolScenarioFinding, PatrolScenarioReadiness, PatrolScenarioReport,
 };
 use crate::report_document::{
     ReportDocument, ReportSection, render_report_document_markdown, render_report_document_text,
 };
+pub use crate::summary_types::{
+    PatrolSessionSelectedSummary, PatrolSessionSeverityCount, PatrolSessionWorkbenchSummary,
+};
 use sp42_platform::review_workbench::ReviewWorkbench;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PatrolSessionSeverityCount {
-    pub severity: ReportSeverity,
-    pub count: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PatrolSessionSelectedSummary {
-    pub rev_id: u64,
-    pub title: String,
-    pub score: i32,
-    pub signals: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PatrolSessionWorkbenchSummary {
-    pub rev_id: u64,
-    pub title: String,
-    pub request_labels: Vec<String>,
-    pub training_rows: usize,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PatrolSessionSectionSummary {

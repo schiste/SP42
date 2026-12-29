@@ -22,7 +22,7 @@ Green topics go directly to a worker. For Yellow topics, scope each turn to one 
 
 - [ ] #1 Implicit state machines and lifecycle flags — Red · A–D verified locally, merge pending
 - [ ] #7 Error swallowing and silent failures — Green · A–D verified locally, merge pending
-- [ ] #8 Races and concurrency hazards — Red · A recorded
+- [ ] #8 Races and concurrency hazards — Red · A–D verified locally, merge pending
 - [ ] #9 Duplicate business logic and semantic drift — Red
 
 ## Wave 4 · Latency, CPU and memory
@@ -453,3 +453,12 @@ Paths omit `crates/` and each Rust crate's `src/`. SP42 has file and MediaWiki p
 ### #8 B · Concurrency checks
 
 The static check rejected 22 sites in 0.12 s. These include the unscoped wiki-suggestion effect at `sp42-app/app.rs:470` and all three write credential lookups. Self-tests reject an asynchronous find followed by an unguarded update, late guard acquisition, an unscoped effect setter and a nonexclusive temporary file. Dynamic tests must verify exclusion and cancellation because syntax alone cannot establish those properties.
+
+### #8 C–D · Concurrency and startup
+
+- Checkpoint writers use exclusive same-directory temporary files. File locks span credential updates and shared wiki cursor polls. The stable lock files stay in place to avoid races between opens. Filtered polling keeps independent state. Local credential setup now refuses to overwrite a symlink or nonregular file. The desktop waits for its own child to confirm the bind before showing the window.
+- Review opens serialize before fetching revisions. The server rejects overlapping identical writes for a session, pins the verified credentials and orders audit appends by wiki and title. Only explicit revision conflicts allow up to two renewed merge attempts. No retry follows an ambiguous failure. This does not provide durable or cross-replica idempotency.
+- Reads cancel on replacement and view disposal. Session probes, queue filters, selection changes, recent arrivals and prefetches guard publication. A shared synchronous claim covers toolbar, shortcut, inline, tag and repair submissions. Only submitted rows and unchanged inputs are cleared.
+- The regular release initially measured 1,842,971 raw bytes. Binaryen function merging with reference types and Wasm GC reduced it to 1,751,030 raw and 704,218 gzip within unchanged ceilings. Tested current Chromium and Node 24. Older WebViews without Wasm GC support may reject this output. No change to HTTP routes, public schemas or persisted formats.
+- All 1,331 host and 128 Wasm tests passed, with one live test ignored. Each ten-request action and repair race produced one upstream save and nine conflicts. Ten concurrent ledger appends preserved an outside edit. Ten filtered polls left the shared checkpoint intact. Real bind success, occupied port, cancellation and two readiness unit tests passed. A Chromium fixture saw nine aborts, one logout for ten clicks, no stale identity and no recursive 401. Retry, light mobile and dark desktop smoke checks passed.
+- Locked build, strict Clippy, formatting, static checks (22 to zero for concurrency, 0.11 s), release configuration and diff review passed. Review checked cancellation while waiting, credential changes and error propagation. Full GTK packaging and lead review remain separate checks.

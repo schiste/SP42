@@ -32,10 +32,9 @@ use tracing::{info, warn};
 use crate::coordination::CoordinationEnvelope;
 
 use crate::config_for_state_wiki;
-use crate::runtime_adapters::BearerHttpClient;
+use crate::page_reads::{page_target, read_page};
 use crate::session_runtime::require_session_csrf;
 use crate::state::{AppState, ReviewSessionEntry, SharedReviewSessions};
-use crate::wiki_reads::fetch_latest_revid;
 
 /// Default server-side wait when a poll request does not bound it.
 pub(crate) const POLL_WAIT_DEFAULT_MS: u64 = 25_000;
@@ -93,42 +92,18 @@ fn missing_session_error(wiki_id: &str, title: &str) -> RouteError {
     )
 }
 
-/// Resolve the open target: unwrap pasted URLs, pin `rev_id == 0` to the
-/// current revision (so the outline and the session record agree on what
-/// was reviewed), and decompose the page into outline blocks.
+/// Pin the review outline and the session to the same revision.
 async fn resolve_open_target(
     state: &AppState,
     session: &crate::state::SessionSnapshot,
-    payload: &ReviewOpenRequest,
+    wiki_id: &str,
+    target: WikitextPageRef,
 ) -> Result<(String, u64, Vec<ReviewBlockOutline>), RouteError> {
-    let config = config_for_state_wiki(state, &payload.wiki_id)?;
-    let target = sp42_core::parse_page_target(&payload.target);
-    let mut rev_id = if payload.rev_id == 0 {
-        target.rev_id
-    } else {
-        payload.rev_id
-    };
-    if rev_id == 0 {
-        let wiki_client =
-            BearerHttpClient::new(state.http_client.clone(), session.access_token.clone());
-        rev_id = fetch_latest_revid(&wiki_client, &config, &target.title)
-            .await
-            .map_err(|error| crate::action_routes::action_error_response(&error))?;
-    }
-    let page_ref = WikitextPageRef {
-        title: target.title.clone(),
-        rev_id,
-    };
-    let blocks = state
-        .wikitext_editor
-        .extract_blocks(&config, &page_ref)
+    let config = config_for_state_wiki(state, wiki_id)?;
+    let (page, blocks) = read_page(state, session, &config, target)
         .await
-        .map_err(|error| {
-            crate::action_routes::action_error_response(
-                &crate::action_routes::action_error_from_editor(&error),
-            )
-        })?;
-    Ok((target.title, rev_id, build_article_outline(&blocks)))
+        .map_err(|error| crate::action_routes::action_error_response(&error))?;
+    Ok((page.title, page.rev_id, build_article_outline(&blocks)))
 }
 
 /// The 409 etiquette response when a plain open hits a session the operator
@@ -169,19 +144,20 @@ pub(crate) async fn post_review_open(
     // stored session alone, not depend on (or pay for) revision/Parsoid
     // lookups. The key from the locally parsed title matches the one built
     // after resolution. Re-gated under the write lock below for the race.
-    let parsed_title = sp42_core::parse_page_target(&payload.target).title;
-    let key = ReviewSession::canonical_key(&payload.wiki_id, &parsed_title);
+    let target = page_target(&payload.target, payload.rev_id);
+    let key = ReviewSession::canonical_key(&payload.wiki_id, &target.title);
     // Keep opens in request order, including an intentional return to a historical
     // revision. End and feedback are still free to commit during the remote read.
     let _turn = state.operations.lock_open(key.clone()).await;
     {
         let store = state.review_sessions.read().await;
         if let Some(entry) = store.get(&key) {
-            reopen_gate_error(&entry.session, payload.reopen, &parsed_title)?;
+            reopen_gate_error(&entry.session, payload.reopen, &target.title)?;
         }
     }
 
-    let (title, rev_id, outline) = resolve_open_target(&state, &session, &payload).await?;
+    let (title, rev_id, outline) =
+        resolve_open_target(&state, &session, &payload.wiki_id, target).await?;
     let mut store = state.review_sessions.write().await;
     let now_ms = state.clock.now_ms();
     let entry = match store.entry(key) {

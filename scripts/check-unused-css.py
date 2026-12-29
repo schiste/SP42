@@ -31,6 +31,8 @@ def literals(path, source):
             if path.name == "tests.rs" or "tests" in path.parts:
                 return
             source = TEST_MODULE.sub("", source)
+            # Leptos also accepts unquoted reactive class directives.
+            yield from re.findall(r"\bclass:(sp42-[\w-]+)\s*=", RUST.sub("", source))
         pattern = JS if path.suffix == ".js" else RUST
         for match in pattern.finditer(source):
             if match.lastindex:
@@ -68,10 +70,10 @@ def self_test():
     */
     .sp42-input:focus-visible, .sp42-gone:hover { content: ".sp42-string"; }
     @media (max-width: 500px) { .sp42-input-lg.sp42-active .sp42-gone {} }
-    .sp42-shell, .sp42-test-only {}"""
+    .sp42-shell, .sp42-test-only, .sp42-live {}"""
     sources = [
         (Path("index.html"), '<main class="sp42-shell">'),
-        (Path("ui.rs"), '''"sp42-input-lg sp42-active" // "sp42-gone"
+        (Path("ui.rs"), '''"sp42-input-lg sp42-active" class:sp42-live=active // class:sp42-gone=hidden
 #[cfg(test)]
 mod tests {
     const SAMPLE: &str = "sp42-test-only";

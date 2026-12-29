@@ -136,6 +136,8 @@ jobs:
           python3 scripts/check-fetching.py
           python3 scripts/check-payloads.py --self-test
           python3 scripts/check-payloads.py
+          python3 scripts/check-hotpaths.py --self-test
+          python3 scripts/check-hotpaths.py
       - name: Check resource ownership and sidecar termination
         run: |
           python3 scripts/check-resources.py --self-test
@@ -220,6 +222,8 @@ jobs:
         run: ./scripts/check-wasm-size.sh
       - name: Verify overlapping bootstrap reads in Chrome
         run: python3 scripts/test-bootstrap-overlap.py
+      - name: Check report render counts and draft retention in Chrome
+        run: python3 scripts/test-bootstrap-overlap.py --render
 
   desktop:
     name: desktop build-check

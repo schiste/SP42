@@ -433,7 +433,7 @@ pub(crate) struct SessionCache {
     grants: std::sync::Mutex<BoundedCache<String, RegisteredGrant>>,
     revisions: OnceLock<Weak<RevisionStore>>,
     generation: u64,
-    pub(crate) probes: Flights<String, DevAuthCapabilityReport>,
+    pub(crate) probes: Flights<(String, u64), DevAuthCapabilityReport>,
     active: AtomicBool,
     reports: std::sync::Mutex<Reports>,
 }
@@ -527,7 +527,7 @@ impl SessionCache {
         let mut grants = self.grants.lock().expect("grants");
         drop(grants.remove(&wiki_id.to_owned()));
         self.probes
-            .invalidate(&wiki_id.to_owned(), || self.evict(wiki_id));
+            .invalidate_matching(|(wiki, _)| wiki == wiki_id, || self.evict(wiki_id));
         self.purge_revisions(Some(wiki_id));
     }
 

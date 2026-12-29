@@ -6,7 +6,12 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::OnceCell;
 
 pub(crate) struct Flights<K, V> {
-    slots: Mutex<HashMap<K, Arc<Slot<V>>>>,
+    slots: Mutex<HashMap<K, Registration<V>>>,
+}
+
+struct Registration<V> {
+    slot: Arc<Slot<V>>,
+    waiters: usize,
 }
 
 struct Slot<V> {
@@ -33,17 +38,24 @@ impl<K: Eq + Hash + Clone, V> Flights<K, V> {
         let mut slots = self.slots.lock().expect("flight registry");
         // A refresh supersedes a regular probe, while simultaneous explicit
         // refreshes share the same fresh read.
-        let slot = if let Some(slot) = slots.get(&key)
-            && !slot.value.initialized()
-            && (!force || slot.forced)
+        let slot = if let Some(current) = slots.get_mut(&key)
+            && !current.slot.value.initialized()
+            && (!force || current.slot.forced)
         {
-            Arc::clone(slot)
+            current.waiters += 1;
+            Arc::clone(&current.slot)
         } else {
             let slot = Arc::new(Slot {
                 forced: force,
                 value: OnceCell::new(),
             });
-            slots.insert(key.clone(), Arc::clone(&slot));
+            slots.insert(
+                key.clone(),
+                Registration {
+                    slot: Arc::clone(&slot),
+                    waiters: 1,
+                },
+            );
             slot
         };
         Ticket {
@@ -51,12 +63,6 @@ impl<K: Eq + Hash + Clone, V> Flights<K, V> {
             key,
             slot,
         }
-    }
-
-    pub(crate) fn invalidate(&self, key: &K, evict: impl FnOnce()) {
-        let mut slots = self.slots.lock().expect("flight registry");
-        slots.remove(key);
-        evict();
     }
 
     pub(crate) fn invalidate_matching(&self, matches: impl Fn(&K) -> bool, evict: impl FnOnce()) {
@@ -85,7 +91,7 @@ impl<K: Eq + Hash, V: Clone> Ticket<'_, K, V> {
         let slots = self.owner.slots.lock().expect("flight registry");
         if !slots
             .get(&self.key)
-            .is_some_and(|slot| Arc::ptr_eq(slot, &self.slot))
+            .is_some_and(|current| Arc::ptr_eq(&current.slot, &self.slot))
         {
             return false;
         }
@@ -97,13 +103,15 @@ impl<K: Eq + Hash, V: Clone> Ticket<'_, K, V> {
 impl<K: Eq + Hash, V> Drop for Ticket<'_, K, V> {
     fn drop(&mut self) {
         let mut slots = self.owner.slots.lock().expect("flight registry");
-        // The registry and this ticket are the only possible remaining owners.
-        if (self.slot.value.initialized() || Arc::strong_count(&self.slot) == 2)
-            && slots
-                .get(&self.key)
-                .is_some_and(|slot| Arc::ptr_eq(slot, &self.slot))
+        // A ticket's Arc is released after Drop unlocks the registry. Count
+        // live waiters here so two cancellations cannot both defer cleanup.
+        if let Some(current) = slots.get_mut(&self.key)
+            && Arc::ptr_eq(&current.slot, &self.slot)
         {
-            slots.remove(&self.key);
+            current.waiters -= 1;
+            if current.waiters == 0 {
+                slots.remove(&self.key);
+            }
         }
     }
 }
@@ -136,6 +144,34 @@ mod tests {
         assert!(flights.slots.lock().unwrap().is_empty());
     }
 
+    #[tokio::test]
+    async fn simultaneous_cancellations_release_the_key_before_slot_destruction() {
+        let flights = Flights::<u8, ()>::default();
+        let first = flights.enter(1, false);
+        let second = flights.enter(1, false);
+        // Keep the allocation alive to reproduce the interval between a
+        // cancelling ticket unlocking the registry and dropping its Arc.
+        let prior = Arc::clone(&first.slot);
+        assert!(Arc::ptr_eq(&prior, &second.slot));
+        let mut leader = Box::pin(async move { first.result(std::future::pending()).await });
+        let mut follower = Box::pin(async move { second.result(std::future::pending()).await });
+        assert!(futures::poll!(&mut leader).is_pending());
+        assert!(futures::poll!(&mut follower).is_pending());
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                drop(leader);
+            });
+            barrier.wait();
+            drop(follower);
+        });
+        assert!(flights.slots.lock().unwrap().is_empty());
+        let replacement = flights.enter(1, false);
+        assert!(!Arc::ptr_eq(&prior, &replacement.slot));
+        assert!(replacement.commit(|| ()));
+    }
+
     #[test]
     fn refreshed_and_invalidated_probes_fence_late_writes() {
         let flights = Flights::<u8, ()>::default();
@@ -143,8 +179,9 @@ mod tests {
         let fresh = flights.enter(1, true);
         let joined = flights.enter(1, true);
         assert!(!regular.commit(|| panic!("superseded")));
+        drop(regular);
         assert!(fresh.commit(|| ()));
-        flights.invalidate(&1, || ());
+        flights.invalidate_matching(|key| *key == 1, || ());
         assert!(!joined.commit(|| panic!("invalidated")));
     }
 }

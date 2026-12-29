@@ -98,6 +98,10 @@ jobs:
           export PATH="$RUNNER_TEMP:$PATH"
           scripts/check-secrets.sh --self-test
           scripts/check-secrets.sh
+      - name: Validate typed input boundaries
+        run: |
+          python3 scripts/check-boundaries.py --self-test
+          python3 scripts/check-boundaries.py
       - name: Install pinned toolchain (rust-toolchain.toml)
         run: rustup show
       - name: Cache cargo + target

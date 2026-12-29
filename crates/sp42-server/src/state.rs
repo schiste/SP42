@@ -129,7 +129,6 @@ pub(crate) struct CachedCapabilityReport {
 pub(crate) struct StoredSession {
     pub(crate) username: String,
     pub(crate) scopes: Vec<String>,
-    pub(crate) expires_at_ms: Option<i64>,
     pub(crate) access_token: String,
     pub(crate) refresh_token: Option<String>,
     pub(crate) upstream_access_expires_at_ms: Option<i64>,
@@ -139,6 +138,25 @@ pub(crate) struct StoredSession {
     pub(crate) last_seen_at_ms: i64,
     pub(crate) capability_cache: HashMap<String, CachedCapabilityReport>,
     pub(crate) action_history: Vec<ActionExecutionLogEntry>,
+}
+
+impl StoredSession {
+    pub(crate) const ABSOLUTE_TIMEOUT_MS: i64 = 8 * 60 * 60 * 1000;
+    const IDLE_TIMEOUT_MS: i64 = 30 * 60 * 1000;
+
+    // Derive the deadline on creation, observation and touch. Even a fresh
+    // session cannot outlive the upstream bearer (no refresh, ADR-0014).
+    pub(crate) fn expires_at_ms(&self) -> i64 {
+        let idle = self.last_seen_at_ms.saturating_add(Self::IDLE_TIMEOUT_MS);
+        let absolute = self.created_at_ms.saturating_add(Self::ABSOLUTE_TIMEOUT_MS);
+        let local = idle.min(absolute);
+        self.upstream_access_expires_at_ms
+            .map_or(local, |token| local.min(token))
+    }
+
+    pub(crate) fn is_expired(&self, now_ms: i64) -> bool {
+        now_ms >= self.expires_at_ms()
+    }
 }
 
 #[derive(Clone)]
@@ -156,7 +174,7 @@ pub(crate) struct SessionSnapshot {
     pub(crate) session_id: String,
     pub(crate) username: String,
     pub(crate) scopes: Vec<String>,
-    pub(crate) expires_at_ms: Option<i64>,
+    pub(crate) expires_at_ms: i64,
     pub(crate) access_token: String,
     pub(crate) bridge_mode: String,
     pub(crate) csrf_token: String,
@@ -165,7 +183,7 @@ pub(crate) struct SessionSnapshot {
 impl fmt::Debug for StoredSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StoredSession")
-            .field("expires_at_ms", &self.expires_at_ms)
+            .field("expires_at_ms", &self.expires_at_ms())
             .finish_non_exhaustive()
     }
 }
@@ -198,7 +216,6 @@ mod tests {
         let stored = StoredSession {
             username: marker.into(),
             scopes: vec![marker.into()],
-            expires_at_ms: Some(42),
             access_token: marker.into(),
             refresh_token: Some(marker.into()),
             upstream_access_expires_at_ms: None,
@@ -221,7 +238,7 @@ mod tests {
             session_id: marker.into(),
             username: marker.into(),
             scopes: vec![marker.into()],
-            expires_at_ms: Some(42),
+            expires_at_ms: 42,
             access_token: marker.into(),
             bridge_mode: marker.into(),
             csrf_token: marker.into(),

@@ -10,20 +10,18 @@ use sp42_core::{
     routes::{AUTH_LOGIN_PATH, AUTH_LOGOUT_PATH},
 };
 
-use crate::http_errors::{forbidden_error, unauthorized_error};
+use crate::http_errors::{forbidden_error, invalid_payload, unauthorized_error};
 use crate::state::{AppState, PendingOAuthLogin, SessionSnapshot, StoredSession};
 
 pub(crate) const SESSION_COOKIE_NAME: &str = "sp42_dev_session";
 pub(crate) use sp42_core::routes::CSRF_HEADER_NAME;
-pub(crate) const SESSION_IDLE_TIMEOUT_MS: i64 = 30 * 60 * 1000;
-const SESSION_ABSOLUTE_TIMEOUT_MS: i64 = 8 * 60 * 60 * 1000;
 // The cookie must live as long as the session possibly can — the absolute
 // timeout, not the (sliding) idle timeout. Pinning it to the idle window expired
 // the browser cookie 30 min after login even for an active user whose session
 // the server keeps alive via touches, bouncing them to login. The server still
 // enforces the finer sliding-idle policy; an idle-expired session just yields a
 // cookie the server rejects. Codex review #90.
-const SESSION_COOKIE_MAX_AGE_SECONDS: i64 = SESSION_ABSOLUTE_TIMEOUT_MS / 1000;
+const SESSION_COOKIE_MAX_AGE_SECONDS: i64 = StoredSession::ABSOLUTE_TIMEOUT_MS / 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct DevAuthBootstrapStatus {
@@ -126,7 +124,7 @@ pub(crate) async fn auth_session_view(
             authenticated: FlagState::Enabled,
             username: Some(session.username),
             scopes: session.scopes,
-            expires_at_ms: session.expires_at_ms,
+            expires_at_ms: Some(session.expires_at_ms),
             upstream_access_expires_at_ms: sessions_upstream_access_expiry(state, headers).await,
             refresh_available: FlagState::from(sessions_refresh_available(state, headers).await),
             bridge_mode: session.bridge_mode,
@@ -166,16 +164,21 @@ pub(crate) async fn install_session(
     state: &AppState,
     prior_session_id: Option<String>,
     stored: StoredSession,
-    current_ms: i64,
-) -> String {
+) -> Result<String, (StatusCode, Json<serde_json::Value>)> {
     let session_id = next_session_id();
     let mut sessions = state.sessions.write().await;
+    let current_ms = state.clock.now_ms();
+    if stored.is_expired(current_ms) {
+        return Err(invalid_payload(
+            "The session expired before sign-in completed.",
+        ));
+    }
     prune_expired_sessions(&mut sessions, current_ms);
     if let Some(prior_session_id) = prior_session_id {
         sessions.remove(&prior_session_id);
     }
     sessions.insert(session_id.clone(), stored);
-    session_id
+    Ok(session_id)
 }
 
 pub(crate) fn to_status(
@@ -183,11 +186,12 @@ pub(crate) fn to_status(
     local_token_available: bool,
     now_ms: i64,
 ) -> DevAuthSessionStatus {
+    let session = session.filter(|item| !item.is_expired(now_ms));
     DevAuthSessionStatus {
         authenticated: session.is_some(),
         username: session.map(|entry| entry.username.clone()),
         scopes: session.map_or_else(Vec::new, |entry| entry.scopes.clone()),
-        expires_at_ms: session.map(|entry| session_expires_at_ms(entry, now_ms)),
+        expires_at_ms: session.map(StoredSession::expires_at_ms),
         token_present: session.is_some_and(|entry| !entry.access_token.is_empty()),
         bridge_mode: session
             .map_or_else(|| "inactive".to_string(), |entry| entry.bridge_mode.clone()),
@@ -279,33 +283,11 @@ fn session_cookie_header_value(
     .ok()
 }
 
-pub(crate) fn session_expires_at_ms(session: &StoredSession, current_time_ms: i64) -> i64 {
-    let idle_deadline = session
-        .last_seen_at_ms
-        .saturating_add(SESSION_IDLE_TIMEOUT_MS);
-    let absolute_deadline = session
-        .created_at_ms
-        .saturating_add(SESSION_ABSOLUTE_TIMEOUT_MS);
-    let mut deadline = idle_deadline.min(absolute_deadline);
-    // The session cannot outlive the upstream OAuth access token: once it
-    // expires, every wiki API call fails with an expired bearer while the user
-    // still looks authenticated. Cap the session at that deadline so it re-gates
-    // instead (token refresh is out of scope, ADR-0014). Codex review #90.
-    if let Some(upstream) = session.upstream_access_expires_at_ms {
-        deadline = deadline.min(upstream);
-    }
-    deadline.max(current_time_ms)
-}
-
-pub(crate) fn session_is_expired(session: &StoredSession, current_time_ms: i64) -> bool {
-    current_time_ms >= session_expires_at_ms(session, current_time_ms)
-}
-
 pub(crate) fn prune_expired_sessions(
     sessions: &mut HashMap<String, StoredSession>,
     current_time_ms: i64,
 ) {
-    sessions.retain(|_, session| !session_is_expired(session, current_time_ms));
+    sessions.retain(|_, session| !session.is_expired(current_time_ms));
 }
 
 pub(crate) async fn current_session_snapshot(
@@ -320,14 +302,13 @@ pub(crate) async fn current_session_snapshot(
     let session = sessions.get_mut(&session_id)?;
     if touch {
         session.last_seen_at_ms = current_time_ms;
-        session.expires_at_ms = Some(session_expires_at_ms(session, current_time_ms));
     }
 
     Some(SessionSnapshot {
         session_id,
         username: session.username.clone(),
         scopes: session.scopes.clone(),
-        expires_at_ms: session.expires_at_ms,
+        expires_at_ms: session.expires_at_ms(),
         access_token: session.access_token.clone(),
         bridge_mode: session.bridge_mode.clone(),
         csrf_token: session.csrf_token.clone(),
@@ -366,7 +347,7 @@ pub(crate) async fn current_status(
             authenticated: true,
             username: Some(session.username),
             scopes: session.scopes,
-            expires_at_ms: session.expires_at_ms,
+            expires_at_ms: Some(session.expires_at_ms),
             token_present: true,
             bridge_mode: session.bridge_mode,
             csrf_token: Some(session.csrf_token),

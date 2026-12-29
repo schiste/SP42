@@ -32,8 +32,7 @@ use crate::runtime_status::{
 };
 use crate::session_runtime::{
     CSRF_HEADER_NAME, SESSION_COOKIE_NAME, install_session,
-    session_cookie_header as runtime_session_cookie_header, session_expires_at_ms,
-    session_is_expired, to_status,
+    session_cookie_header as runtime_session_cookie_header, to_status,
 };
 use crate::state::{AppState, StoredSession};
 use crate::wikimedia_capabilities::CapabilityProbeTargets;
@@ -397,7 +396,6 @@ fn test_session(username: &str, access_token: &str, created_at_ms: i64) -> Store
     StoredSession {
         username: username.to_string(),
         scopes: vec!["patrol".to_string()],
-        expires_at_ms: None,
         access_token: access_token.to_string(),
         refresh_token: None,
         upstream_access_expires_at_ms: None,
@@ -419,11 +417,76 @@ fn session_expiry_is_capped_by_upstream_token_deadline() {
     session.upstream_access_expires_at_ms = Some(upstream);
 
     // the session deadline is capped at the upstream token deadline
-    assert_eq!(session_expires_at_ms(&session, created), upstream);
+    assert_eq!(session.expires_at_ms(), upstream);
     // still valid just before the token expires
-    assert!(!session_is_expired(&session, created + 4 * 60 * 1000));
+    assert!(!session.is_expired(created + 4 * 60 * 1000));
     // expired once the token deadline passes, despite idle/absolute remaining
-    assert!(session_is_expired(&session, created + 6 * 60 * 1000));
+    assert!(session.is_expired(created + 6 * 60 * 1000));
+}
+
+#[tokio::test]
+async fn session_observe_touch_and_expire_use_the_same_upstream_deadline() {
+    let mut state = test_state();
+    let created = 1_000_000;
+    let upstream = created + 300_000;
+    state.clock = Arc::new(sp42_types::FixedClock::new(created));
+    let mut session = test_session("Reviewer", "test-token", created);
+    session.upstream_access_expires_at_ms = Some(upstream);
+    let id = install_session(&state, None, session)
+        .await
+        .expect("fresh token");
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        axum::http::header::COOKIE,
+        format!("{SESSION_COOKIE_NAME}={id}")
+            .parse()
+            .expect("cookie"),
+    );
+    state.clock = Arc::new(sp42_types::FixedClock::new(created + 1_000));
+    let observed = crate::session_runtime::current_status(&state, &headers, false).await;
+    assert_eq!(observed.expires_at_ms, Some(upstream));
+    assert_eq!(state.sessions.read().await[&id].last_seen_at_ms, created);
+    let touched = crate::session_runtime::current_status(&state, &headers, true).await;
+    assert_eq!(touched.expires_at_ms, Some(upstream));
+    assert_eq!(
+        state.sessions.read().await[&id].last_seen_at_ms,
+        created + 1_000
+    );
+    state.clock = Arc::new(sp42_types::FixedClock::new(upstream));
+    let expired = crate::session_runtime::current_status(&state, &headers, true).await;
+    assert!(!expired.authenticated);
+    assert_eq!(expired.expires_at_ms, None);
+    assert!(!state.sessions.read().await.contains_key(&id));
+}
+
+#[tokio::test]
+async fn expired_login_cannot_replace_an_active_local_session() {
+    let mut state = test_state();
+    let now = 1_000_000;
+    state.clock = Arc::new(sp42_types::FixedClock::new(now));
+    let session = test_session("Reviewer", "test-token", now);
+    assert_eq!(session.expires_at_ms(), now + 30 * 60 * 1000);
+    let prior = install_session(&state, None, session)
+        .await
+        .expect("fresh session");
+    let mut expired = test_session("Reviewer", "expired", now);
+    expired.upstream_access_expires_at_ms = Some(now);
+    assert!(
+        install_session(&state, Some(prior.clone()), expired)
+            .await
+            .is_err()
+    );
+    let sessions = state.sessions.read().await;
+    assert_eq!(sessions.len(), 1);
+    assert!(sessions.contains_key(&prior));
+}
+
+#[test]
+fn active_session_cannot_extend_past_the_absolute_deadline() {
+    let mut session = test_session("Reviewer", "test-token", 0);
+    session.last_seen_at_ms = StoredSession::ABSOLUTE_TIMEOUT_MS - 1;
+    assert_eq!(session.expires_at_ms(), StoredSession::ABSOLUTE_TIMEOUT_MS);
+    assert!(session.is_expired(StoredSession::ABSOLUTE_TIMEOUT_MS));
 }
 
 fn assert_claim_actor(
@@ -498,7 +561,6 @@ fn to_status_hides_token_value() {
         Some(&StoredSession {
             username: "Example".to_string(),
             scopes: vec!["rollback".to_string()],
-            expires_at_ms: Some(42),
             access_token: "secret".to_string(),
             refresh_token: None,
             upstream_access_expires_at_ms: None,
@@ -510,7 +572,7 @@ fn to_status_hides_token_value() {
             action_history: Vec::new(),
         }),
         false,
-        now_ms(),
+        0,
     );
 
     assert!(status.authenticated);
@@ -1448,7 +1510,6 @@ async fn action_history_route_returns_recorded_entries() {
         StoredSession {
             username: "Example".to_string(),
             scopes: vec!["patrol".to_string()],
-            expires_at_ms: None,
             access_token: "secret".to_string(),
             refresh_token: None,
             upstream_access_expires_at_ms: None,
@@ -1534,7 +1595,6 @@ async fn action_status_route_returns_shell_feedback() {
         StoredSession {
             username: "Example".to_string(),
             scopes: vec!["rollback".to_string()],
-            expires_at_ms: None,
             access_token: "secret".to_string(),
             refresh_token: None,
             upstream_access_expires_at_ms: None,
@@ -1992,7 +2052,6 @@ async fn logical_storage_document_route_resolves_profile_page() {
         StoredSession {
             username: "Schiste".to_string(),
             scopes: vec!["basic".to_string(), "patrol".to_string()],
-            expires_at_ms: Some(current_ms + 60_000),
             access_token: "token-value".to_string(),
             refresh_token: None,
             upstream_access_expires_at_ms: Some(current_ms + 60_000),
@@ -2003,9 +2062,9 @@ async fn logical_storage_document_route_resolves_profile_page() {
             capability_cache: HashMap::new(),
             action_history: Vec::new(),
         },
-        current_ms,
     )
-    .await;
+    .await
+    .expect("install fresh session");
 
     let router = build_router(state);
     let response = router
@@ -2077,7 +2136,6 @@ async fn public_storage_document_route_returns_typed_preferences() {
         StoredSession {
             username: "Schiste".to_string(),
             scopes: vec!["basic".to_string(), "patrol".to_string()],
-            expires_at_ms: Some(current_ms + 60_000),
             access_token: "token-value".to_string(),
             refresh_token: None,
             upstream_access_expires_at_ms: Some(current_ms + 60_000),
@@ -2088,9 +2146,9 @@ async fn public_storage_document_route_returns_typed_preferences() {
             capability_cache: HashMap::new(),
             action_history: Vec::new(),
         },
-        current_ms,
     )
-    .await;
+    .await
+    .expect("install fresh session");
 
     let router = build_router(state);
     let response = router
@@ -3511,7 +3569,9 @@ async fn unchanged_inline_edit_records_local_history_without_patrol_or_public_au
             report: capability_report_allowing_edit(),
         },
     );
-    let id = install_session(&state, None, session, now).await;
+    let id = install_session(&state, None, session)
+        .await
+        .expect("fresh session");
     let payload = inline_edit_request(None, Some("word".into()), Some("word".into()));
     let response = build_router(state.clone())
         .oneshot(

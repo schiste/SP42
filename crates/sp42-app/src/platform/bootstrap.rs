@@ -1,7 +1,7 @@
 use sp42_coordination::CoordinationSnapshot;
 use sp42_reporting::ServerDebugSummary;
 
-use super::{auth, coordination, debug, pwa};
+use super::{auth, coordination, debug, http, pwa};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserBootstrapSnapshot {
@@ -65,12 +65,16 @@ pub async fn collect_browser_bootstrap_snapshot() -> BrowserBootstrapSnapshot {
 pub fn bootstrap_status_sections(
     snapshot: &BrowserBootstrapSnapshot,
 ) -> Vec<(&'static str, Vec<String>)> {
+    // These are window globals. Keep the error count and configuration
+    // presence flags, but omit raw browser errors and local filesystem paths.
+    let mut pwa_lines = pwa::pwa_status_lines(&snapshot.pwa);
+    pwa_lines.retain(|line| !line.starts_with("  error: "));
+    let mut auth_lines = auth::bootstrap_status_lines(&snapshot.dev_auth_bootstrap);
+    auth_lines.retain(|line| !line.starts_with("source_path="));
+
     let mut sections = vec![
-        ("__SP42_PWA_STATUS__", pwa::pwa_status_lines(&snapshot.pwa)),
-        (
-            "__SP42_DEV_AUTH_BOOTSTRAP__",
-            auth::bootstrap_status_lines(&snapshot.dev_auth_bootstrap),
-        ),
+        ("__SP42_PWA_STATUS__", pwa_lines),
+        ("__SP42_DEV_AUTH_BOOTSTRAP__", auth_lines),
         (
             "__SP42_COORDINATION_ROOMS__",
             coordination::coordination_snapshot_lines(&snapshot.coordination),
@@ -86,15 +90,37 @@ pub fn bootstrap_status_sections(
     ];
 
     if !snapshot.errors.is_empty() {
-        sections.push(("__SP42_BOOTSTRAP_ERRORS__", snapshot.errors.clone()));
+        let diagnostics = snapshot
+            .errors
+            .iter()
+            .map(|error| public_bootstrap_error(error))
+            .collect();
+        sections.push(("__SP42_BOOTSTRAP_ERRORS__", diagnostics));
     }
 
     sections
 }
 
+fn public_bootstrap_error(error: &str) -> String {
+    let operation = match error.split_once(": ") {
+        Some((
+            name @ ("dev auth bootstrap"
+            | "coordination snapshot"
+            | "runtime debug"
+            | "server debug summary"),
+            _,
+        )) => name,
+        _ => "bootstrap",
+    };
+    match http::diagnostic_status(error) {
+        Some(status) => format!("{operation}: HTTP {status}"),
+        None => format!("{operation}: unavailable"),
+    }
+}
+
 #[must_use]
 pub fn bootstrap_error_lines(error: &str) -> Vec<String> {
-    vec![format!("error={error}")]
+    vec![format!("error={}", public_bootstrap_error(error))]
 }
 
 #[cfg(test)]
@@ -112,7 +138,7 @@ mod tests {
     fn bootstrap_error_lines_prefix_error() {
         assert_eq!(
             bootstrap_error_lines("localhost unavailable"),
-            vec!["error=localhost unavailable".to_string()]
+            vec!["error=bootstrap: unavailable".to_string()]
         );
     }
 
@@ -136,7 +162,7 @@ mod tests {
                     ios_device: false,
                     browser_label: Some("Chromium".to_string()),
                 },
-                errors: vec![],
+                errors: vec!["private-canary".to_string()],
             },
             dev_auth_bootstrap: super::auth::DevAuthBootstrapStatus {
                 bootstrap_ready: true,
@@ -151,7 +177,7 @@ mod tests {
                     csrf_token: None,
                     local_token_available: false,
                 },
-                source_path: None,
+                source_path: Some("private-canary".to_string()),
             },
             coordination: CoordinationSnapshot::default(),
             runtime: super::debug::RuntimeDebugStatus {
@@ -220,7 +246,10 @@ mod tests {
                 },
                 coordination: CoordinationSnapshot::default(),
             },
-            errors: vec!["runtime debug: localhost unavailable".to_string()],
+            errors: vec![
+                "runtime debug: fetch runtime debug status: HTTP 403: private-canary".to_string(),
+                "private-canary: transport error".to_string(),
+            ],
         };
 
         let sections = bootstrap_status_sections(&snapshot);
@@ -228,12 +257,17 @@ mod tests {
         assert!(
             sections
                 .iter()
-                .any(|(key, _)| *key == "__SP42_PWA_STATUS__")
+                .all(|(_, lines)| lines.iter().all(|line| !line.contains("private-canary")))
         );
+        let section = |name: &str| &sections.iter().find(|(key, _)| *key == name).unwrap().1;
         assert!(
-            sections
+            section("__SP42_PWA_STATUS__")
                 .iter()
-                .any(|(key, _)| *key == "__SP42_BOOTSTRAP_ERRORS__")
+                .any(|line| line == "errors=1")
+        );
+        assert_eq!(
+            section("__SP42_BOOTSTRAP_ERRORS__").as_slice(),
+            ["runtime debug: HTTP 403", "bootstrap: unavailable"]
         );
     }
 }

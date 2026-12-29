@@ -30,9 +30,7 @@ impl DesktopBackendMode {
         match raw.trim() {
             "" | "sidecar" | "local" => Ok(Self::Sidecar),
             "remote" | "vps" => Ok(Self::Remote),
-            other => Err(format!(
-                "SP42_DESKTOP_BACKEND_MODE must be sidecar or remote; got `{other}`"
-            )),
+            _ => Err("SP42_DESKTOP_BACKEND_MODE must be sidecar or remote".to_string()),
         }
     }
 
@@ -82,7 +80,7 @@ impl DesktopBackendConfig {
 
         Ok(Self {
             mode,
-            api_base_url: normalize_base_url(&api_base_url),
+            api_base_url: normalize_base_url(&api_base_url)?,
             default_wiki_id,
             sidecar_bind_addr,
             runtime_dir,
@@ -206,8 +204,24 @@ fn runtime_config_script(config: &DesktopBackendConfig) -> SetupResult<String> {
     ))
 }
 
-fn normalize_base_url(value: &str) -> String {
-    value.trim().trim_end_matches('/').to_string()
+// This value is injected into the webview and passed to the sidecar.
+fn normalize_base_url(value: &str) -> SetupResult<String> {
+    let invalid = || {
+        setup_error(
+            "Desktop backend URL must be an absolute HTTP or HTTPS URL without credentials, query, or fragment",
+        )
+    };
+    let url = tauri::Url::parse(value.trim()).map_err(|_| invalid())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid());
+    }
+    Ok(url.as_str().trim_end_matches('/').to_string())
 }
 
 fn setup_error(message: impl Into<String>) -> Box<dyn Error> {
@@ -227,9 +241,36 @@ mod tests {
     #[test]
     fn normalizes_api_base_url() {
         assert_eq!(
-            normalize_base_url(" https://sp42.example.org/// "),
+            normalize_base_url(" https://sp42.example.org/// ").unwrap(),
             "https://sp42.example.org"
         );
+    }
+
+    #[test]
+    fn preserves_base_paths_and_loopback_ports() {
+        for base in [
+            "https://example.org/api/v1",
+            "http://127.0.0.1:8788",
+            "http://[::1]:8788",
+        ] {
+            assert_eq!(normalize_base_url(&format!("{base}/")).unwrap(), base);
+        }
+    }
+
+    #[test]
+    fn rejects_private_or_invalid_urls_without_echoing_them() {
+        for value in [
+            "",
+            "/private-canary",
+            "file:///private-canary",
+            "https://private-canary@example.org",
+            "https://user:private-canary@example.org",
+            "https://example.org/?private-canary",
+            "https://example.org/#private-canary",
+        ] {
+            let error = normalize_base_url(value).unwrap_err();
+            assert!(!error.to_string().contains("private-canary"));
+        }
     }
 
     #[test]

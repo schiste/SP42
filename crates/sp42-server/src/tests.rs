@@ -426,6 +426,49 @@ fn session_expiry_is_capped_by_upstream_token_deadline() {
 }
 
 #[tokio::test]
+async fn rejected_bridge_posts_do_not_extend_idle_lifetime() {
+    use sp42_core::routes::{
+        DEV_ACTION_EXECUTE_PATH, DEV_CITATION_BARE_URL_APPLY_PATH, DEV_CITATION_REVERIFY_PATH,
+        DEV_CITATION_VERIFY_PAGE_PATH, DEV_REVIEW_OPEN_PATH,
+    };
+    let mut state = test_state();
+    let created = 1_000_000;
+    state.clock = Arc::new(sp42_types::FixedClock::new(created + 1_000));
+    let mut session = test_session("Reviewer", "fixture", created);
+    session.csrf_token = "another-session-token".into();
+    state.sessions.write().await.insert("agent".into(), session);
+    let router = build_router(state.clone());
+    let cookie = session_cookie_header("agent");
+    let page = serde_json::json!({"wiki_id":"frwiki","title":"Exemple","rev_id":42});
+    let action = inline_edit_request(None, Some("word".into()), Some("updated".into()));
+    for (path, body) in [
+        (DEV_ACTION_EXECUTE_PATH, serde_json::json!(action)),
+        (
+            DEV_CITATION_BARE_URL_APPLY_PATH,
+            serde_json::json!(bare_url_apply_payload(None)),
+        ),
+        (DEV_CITATION_VERIFY_PAGE_PATH, page),
+        (
+            DEV_CITATION_REVERIFY_PATH,
+            serde_json::json!({"wiki_id":"frwiki","title":"Exemple","rev_id":42,"ref_id":"test"}),
+        ),
+        (
+            DEV_REVIEW_OPEN_PATH,
+            serde_json::json!({"wiki_id":"frwiki","target":"Exemple","rev_id":42}),
+        ),
+    ] {
+        let (status, response) = post_review_json(router.clone(), &cookie, path, &body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(response["error"], "Invalid CSRF token header.");
+        assert_eq!(
+            state.sessions.read().await["agent"].last_seen_at_ms,
+            created,
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn session_observe_touch_and_expire_use_the_same_upstream_deadline() {
     let mut state = test_state();
     let created = 1_000_000;

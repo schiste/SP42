@@ -32,9 +32,8 @@ use tracing::{info, warn};
 use crate::coordination::CoordinationEnvelope;
 
 use crate::config_for_state_wiki;
-use crate::http_errors::unauthorized_error;
 use crate::runtime_adapters::BearerHttpClient;
-use crate::session_runtime::{current_session_snapshot, validate_csrf_header};
+use crate::session_runtime::require_session_csrf;
 use crate::state::{AppState, ReviewSessionEntry, SharedReviewSessions};
 use crate::wiki_reads::fetch_latest_revid;
 
@@ -82,21 +81,6 @@ async fn publish_review_signal(state: &AppState, session: &sp42_core::ReviewSess
         }
         Err(error) => warn!(%error, "review signal failed to encode"),
     }
-}
-
-/// Require an authenticated bridge session with a valid CSRF header —
-/// the shared gate for every review POST route.
-async fn require_review_session(
-    state: &AppState,
-    headers: &HeaderMap,
-) -> Result<crate::state::SessionSnapshot, RouteError> {
-    let Some(session) = current_session_snapshot(state, headers, true).await else {
-        return Err(unauthorized_error(
-            "No authenticated bridge session is active.",
-        ));
-    };
-    validate_csrf_header(headers, &session)?;
-    Ok(session)
 }
 
 fn missing_session_error(wiki_id: &str, title: &str) -> RouteError {
@@ -178,7 +162,7 @@ pub(crate) async fn post_review_open(
     headers: HeaderMap,
     Json(payload): Json<ReviewOpenRequest>,
 ) -> Result<impl IntoResponse, RouteError> {
-    let session = require_review_session(&state, &headers).await?;
+    let session = require_session_csrf(&state, &headers).await?;
 
     // Check the reopen gate before any remote read: a plain reopen of an
     // operator-ended session must get the 409 etiquette response from the
@@ -259,7 +243,7 @@ pub(crate) async fn post_review_prompts(
     headers: HeaderMap,
     Json(payload): Json<ReviewQueueRequest>,
 ) -> Result<impl IntoResponse, RouteError> {
-    require_review_session(&state, &headers).await?;
+    require_session_csrf(&state, &headers).await?;
     let key = ReviewSession::canonical_key(&payload.wiki_id, &payload.title);
     let now_ms = state.clock.now_ms();
 
@@ -315,7 +299,7 @@ pub(crate) async fn post_review_findings(
     headers: HeaderMap,
     Json(payload): Json<ReviewFindingsRequest>,
 ) -> Result<impl IntoResponse, RouteError> {
-    require_review_session(&state, &headers).await?;
+    require_session_csrf(&state, &headers).await?;
     let key = ReviewSession::canonical_key(&payload.wiki_id, &payload.title);
     let now_ms = state.clock.now_ms();
     let mut store = state.review_sessions.write().await;
@@ -413,7 +397,7 @@ pub(crate) async fn post_review_poll(
     headers: HeaderMap,
     Json(payload): Json<ReviewPollRequest>,
 ) -> Result<impl IntoResponse, RouteError> {
-    require_review_session(&state, &headers).await?;
+    require_session_csrf(&state, &headers).await?;
     let key = ReviewSession::canonical_key(&payload.wiki_id, &payload.title);
     let Some((take, notify, title)) = drain_feedback(&state, &key).await else {
         return Ok(Json(missing_poll_response()));
@@ -466,7 +450,7 @@ pub(crate) async fn post_review_reply(
     headers: HeaderMap,
     Json(payload): Json<sp42_core::ReviewReplyRequest>,
 ) -> Result<impl IntoResponse, RouteError> {
-    require_review_session(&state, &headers).await?;
+    require_session_csrf(&state, &headers).await?;
     let key = ReviewSession::canonical_key(&payload.wiki_id, &payload.title);
     let now_ms = state.clock.now_ms();
     let mut store = state.review_sessions.write().await;
@@ -490,7 +474,7 @@ pub(crate) async fn post_review_end(
     headers: HeaderMap,
     Json(payload): Json<ReviewEndRequest>,
 ) -> Result<impl IntoResponse, RouteError> {
-    require_review_session(&state, &headers).await?;
+    require_session_csrf(&state, &headers).await?;
     let key = ReviewSession::canonical_key(&payload.wiki_id, &payload.title);
     let now_ms = state.clock.now_ms();
     let mut store = state.review_sessions.write().await;

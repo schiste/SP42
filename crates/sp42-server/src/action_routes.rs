@@ -23,10 +23,10 @@ pub(crate) use validated::validate_action_request;
 use validated::{InlineTarget, PageEdit, SelectedText, ValidatedAction};
 
 use crate::action_feedback::action_feedback_for_entry;
-use crate::http_errors::{forbidden_error, unauthorized_error};
+use crate::http_errors::forbidden_error;
 use crate::runtime_adapters::BearerHttpClient;
 use crate::session_runtime::{
-    current_session_snapshot, prune_expired_sessions, validate_csrf_header,
+    current_session_snapshot, prune_expired_sessions, require_session_csrf,
 };
 use crate::state::{AppState, SessionSnapshot};
 use crate::wiki_reads::truncate_response_body;
@@ -59,12 +59,7 @@ pub(crate) async fn post_execute_action(
     headers: HeaderMap,
     Json(payload): Json<SessionActionExecutionRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let Some(session) = current_session_snapshot(&state, &headers, true).await else {
-        return Err(unauthorized_error(
-            "No authenticated bridge session is active.",
-        ));
-    };
-    validate_csrf_header(&headers, &session)?;
+    let session = require_session_csrf(&state, &headers).await?;
     let action = validate_action_request(&payload)?;
     let _reservation = state
         .operations

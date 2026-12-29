@@ -1,5 +1,5 @@
 use super::queue_controller::{EditQueue, VisibleQueue};
-use super::revision_artifacts::SelectedEdit;
+use super::revision_artifacts::{RevisionArtifactController, SelectedEdit, invalidate_after_write};
 use std::collections::HashMap;
 
 use crate::components::action_bar::action_available;
@@ -25,6 +25,7 @@ pub(super) struct PatrolActionController {
 #[derive(Clone, Copy)]
 pub(super) struct PatrolActionControllerInput {
     pub(super) writes: MutationSlot,
+    pub(super) artifacts: RevisionArtifactController,
     pub(super) view_data: ReadSignal<Option<PatrolView>>,
     pub(super) selected_edit: SelectedEdit,
     pub(super) review_note: ReadSignal<String>,
@@ -270,6 +271,12 @@ fn remove_accepted_edit(
             .set_review_note
             .update(|note| clear_submitted_note(note, submitted_note));
     }
+    invalidate_after_write(
+        input.selected_edit,
+        input.artifacts,
+        &request.wiki_id,
+        submitted,
+    );
 }
 
 fn clear_submitted_note(note: &mut String, submitted: &str) {

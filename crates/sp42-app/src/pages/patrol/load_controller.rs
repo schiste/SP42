@@ -7,7 +7,7 @@ use sp42_patrol::{LiveOperatorView, PatrolScenarioReport, ShellStateModel};
 use std::collections::HashSet;
 
 use super::revision_artifacts::{
-    RevisionArtifactController, cache_initial_artifacts, prefetch_queue_diffs, rev_id_from_hash,
+    InitialArtifacts, RevisionArtifactController, prefetch_queue_diffs, rev_id_from_hash,
 };
 use crate::platform::auth::bootstrap_local_session;
 use crate::platform::console;
@@ -186,8 +186,10 @@ fn apply_loaded_view(
     let queue_count = view.queue.len();
     let has_diff = view.diff.is_some();
     context.set_next_continue.set(view.next_continue.take());
-    cache_initial_artifacts(&mut view, context.artifacts);
+    // A post-write refresh updates status only. Its server selection may
+    // still reference an accepted edit that is gone from the local queue.
     if mode == LoadMode::Replace {
+        let initial = InitialArtifacts::take(&mut view);
         console::info(&format!(
             "[SP42] server load: {queue_count} edits, diff={has_diff}"
         ));
@@ -210,6 +212,15 @@ fn apply_loaded_view(
             .or_else(|| merged.first().map(|edit| edit.event.rev_id));
         context.set_all_edits.set(merged);
         context.set_selected_rev_id.set(next);
+        if let Some(initial) = initial {
+            let selected = context.queue.with_untracked(|queue| {
+                queue
+                    .iter()
+                    .find(|edit| Some(edit.event.rev_id) == next)
+                    .cloned()
+            });
+            initial.apply(context.artifacts, selected.as_deref());
+        }
     }
     // Grouping may change the old revision. Prefetch the exact pairs the
     // foreground will request, excluding hidden and already removed rows.

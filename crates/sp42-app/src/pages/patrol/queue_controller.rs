@@ -125,12 +125,10 @@ fn group_edits(edits: Vec<QueuedEdit>) -> (Vec<QueuedEdit>, HashMap<u64, Vec<u64
             .map(|edit| edit.event.rev_id)
             .collect::<Vec<_>>();
         let oldest_old = members.first().and_then(|edit| edit.event.old_rev_id);
-        let newest = members.last().expect("non-empty group");
-        let max_score = members
+        let (newest, earlier) = members.split_last().expect("non-empty group");
+        let max_score = earlier
             .iter()
-            .map(|edit| edit.score.total)
-            .max()
-            .unwrap_or(0);
+            .fold(newest.score.total, |best, edit| best.max(edit.score.total));
         let total_delta = members.iter().map(|edit| edit.event.byte_delta).sum();
 
         let mut merged = newest.clone();

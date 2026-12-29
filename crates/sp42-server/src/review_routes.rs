@@ -315,6 +315,17 @@ pub(crate) async fn post_review_findings(
     }))
 }
 
+// Wake on shutdown even for a 55-second poll. The normal recheck below
+// delivers queued feedback, or returns Waiting without consuming a prompt.
+async fn wait_for_feedback(shutdown: &crate::shutdown::Shutdown, notify: &Notify, wait_ms: u64) {
+    let mut stop = shutdown.listen();
+    tokio::select! {
+        () = stop.wait() => (),
+        () = notify.notified() => (),
+        () = tokio::time::sleep(Duration::from_millis(wait_ms)) => (),
+    }
+}
+
 /// Drain one session's feedback; `None` when the session does not exist.
 async fn drain_feedback(
     state: &AppState,
@@ -385,7 +396,7 @@ pub(crate) async fn post_review_poll(
         .wait_ms
         .map_or(POLL_WAIT_DEFAULT_MS, |ms| ms.min(POLL_WAIT_MAX_MS));
     let take = if take == ReviewFeedbackTake::Waiting && wait_ms > 0 {
-        let _ = tokio::time::timeout(Duration::from_millis(wait_ms), notify.notified()).await;
+        wait_for_feedback(&state.shutdown, &notify, wait_ms).await;
         match drain_feedback(&state, &key).await {
             Some((take, _, _)) => take,
             None => return Ok(Json(missing_poll_response())),
@@ -565,6 +576,20 @@ mod tests {
         };
         assert_eq!(prompts.len(), 1);
         assert_eq!(prompts[0].prompt, "wake up");
+    }
+
+    #[tokio::test]
+    async fn maximum_poll_does_not_hold_up_shutdown() {
+        let shutdown = crate::shutdown::Shutdown::default();
+        let notify = Notify::new();
+        let request = async {
+            super::wait_for_feedback(&shutdown, &notify, super::POLL_WAIT_MAX_MS).await;
+            Ok(())
+        };
+        shutdown
+            .run(request, async {}, async { Ok(()) }, Duration::from_secs(2))
+            .await
+            .expect("stopping must release the request before the deadline");
     }
 
     #[tokio::test]

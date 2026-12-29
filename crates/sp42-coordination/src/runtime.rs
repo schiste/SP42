@@ -104,7 +104,7 @@ where
         if !applied {
             warn!(
                 wiki_id,
-                rev_id, actor, "claim edit message was rejected by local coordination state"
+                rev_id, "claim edit message was rejected by local coordination state"
             );
         }
         Ok(())
@@ -138,7 +138,7 @@ where
         if !applied {
             warn!(
                 wiki_id,
-                rev_id, actor, "action broadcast was rejected by local coordination state"
+                rev_id, "action broadcast was rejected by local coordination state"
             );
         }
         Ok(())
@@ -172,7 +172,7 @@ where
         if !applied {
             warn!(
                 wiki_id,
-                rev_id, delta, reason, "score delta was rejected by local coordination state"
+                rev_id, delta, "score delta was rejected by local coordination state"
             );
         }
         Ok(())
@@ -205,9 +205,7 @@ where
         if !applied {
             warn!(
                 wiki_id,
-                actor,
-                active_edit_count,
-                "presence heartbeat was rejected by local coordination state"
+                active_edit_count, "presence heartbeat was rejected by local coordination state"
             );
         }
         Ok(())
@@ -241,7 +239,7 @@ where
         if !applied {
             warn!(
                 wiki_id,
-                rev_id, score, reason, "flagged edit was rejected by local coordination state"
+                rev_id, score, "flagged edit was rejected by local coordination state"
             );
         }
         Ok(())
@@ -273,7 +271,7 @@ where
         if !applied {
             warn!(
                 wiki_id,
-                rev_id, winning_actor, "race resolution was rejected by local coordination state"
+                rev_id, "race resolution was rejected by local coordination state"
             );
         }
         Ok(())
@@ -292,7 +290,7 @@ where
         if let Some(message) = self.client.receive_message().await? {
             self.incoming_messages = self.incoming_messages.saturating_add(1);
             if !self.state.apply(message.clone()) {
-                warn!(message = ?message, "incoming coordination message was rejected by local coordination state");
+                warn!("incoming coordination message was rejected by local coordination state");
             }
             Ok(Some(message))
         } else {

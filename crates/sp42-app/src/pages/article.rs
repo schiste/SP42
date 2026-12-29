@@ -11,7 +11,7 @@ use sp42_ui::{
     TextWeight, Tone, Width,
 };
 
-use super::LoadState;
+use super::{LoadState, concurrency::ReadSlot};
 use crate::components::ui_children;
 use crate::platform::article::fetch_article_inventory;
 use crate::platform::config::selected_wiki_id;
@@ -22,7 +22,9 @@ pub fn ArticleSurface() -> impl IntoView {
     let (title, set_title) = signal(String::new());
     let inventory = RwSignal::new(LoadState::<ArticleInventory>::Idle);
 
+    let reads = ReadSlot::new();
     let load_action = Action::new_local(move |_: &()| {
+        let ticket = reads.begin();
         let wiki = wiki_id.get_untracked();
         let article_title = title.get_untracked();
         async move {
@@ -30,7 +32,13 @@ pub fn ArticleSurface() -> impl IntoView {
             let result = if trimmed_title.is_empty() {
                 Err("Enter an article title before loading inventory.".to_string())
             } else {
-                fetch_article_inventory(&wiki, &trimmed_title).await
+                let Some(result) = ticket
+                    .run(fetch_article_inventory(&wiki, &trimmed_title))
+                    .await
+                else {
+                    return;
+                };
+                result
             };
             LoadState::resolve(inventory, result);
         }

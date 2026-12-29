@@ -26,7 +26,10 @@ use sp42_ui::{
     TextInput, TextInputProps, TextProps, TextWeight, Tone, Width,
 };
 
-use super::LoadState;
+use super::{
+    LoadState,
+    concurrency::{MutationSlot, ReadSlot, ReadTicket},
+};
 use crate::components::style::wiki_base_url;
 use crate::components::ui_children;
 use crate::platform::auth::{
@@ -49,6 +52,7 @@ type ReverifyTarget = (String, u32, ReverifyFindingResponse);
 struct ReverifyApply(Callback<ReverifyTarget>);
 
 async fn verify_page(
+    ticket: &ReadTicket,
     wiki: &str,
     article_title: &str,
     rev_input: &str,
@@ -71,20 +75,24 @@ async fn verify_page(
 
     // The local bootstrap endpoint is forbidden on VPS and desktop. There the
     // verify request itself will 401 and the global session gate handles it.
-    if is_local_deployment()
-        && !matches!(
-            fetch_dev_auth_session_status().await,
-            Ok(status) if status.authenticated
-        )
-    {
-        let status = bootstrap_local_session()
+    if is_local_deployment() {
+        let session = ticket
+            .run(fetch_dev_auth_session_status())
             .await
-            .map_err(|error| format!("Auth bootstrap failed: {error}"))?;
-        if !status.authenticated {
-            return Err("Could not start an authenticated session — check the local Wikimedia token (.env.wikimedia.local).".to_string());
+            .ok_or("Verification cancelled")??;
+        if !session.authenticated {
+            let status = bootstrap_local_session()
+                .await
+                .map_err(|error| format!("Auth bootstrap failed: {error}"))?;
+            if !status.authenticated {
+                return Err("Could not start an authenticated session — check the local Wikimedia token (.env.wikimedia.local).".to_string());
+            }
         }
     }
-    fetch_page_report(wiki, &target.title, rev_id).await
+    ticket
+        .run(fetch_page_report(wiki, &target.title, rev_id))
+        .await
+        .ok_or_else(|| "Verification cancelled".to_string())?
 }
 
 #[component]
@@ -94,13 +102,23 @@ pub fn CitationSurface() -> impl IntoView {
     let (rev, set_rev) = signal(String::new());
     let report = RwSignal::new(LoadState::<LoadedReport>::Idle);
 
+    let operations = MutationSlot::new();
+    provide_context(operations);
+    let reads = ReadSlot::new();
     let load_action = Action::new_local(move |_: &()| {
+        let ticket = reads.begin();
+        let permit = operations.claim();
         let wiki = wiki_id.get_untracked();
         let article_title = title.get_untracked();
         let rev_input = rev.get_untracked();
         async move {
-            let result = verify_page(&wiki, &article_title, &rev_input).await;
-            LoadState::resolve(report, result.map(LoadedReport::new));
+            let Some(_permit) = permit else {
+                return;
+            };
+            let result = verify_page(&ticket, &wiki, &article_title, &rev_input).await;
+            if ticket.is_current() {
+                LoadState::resolve(report, result.map(LoadedReport::new));
+            }
         }
     });
 
@@ -155,12 +173,14 @@ pub fn CitationSurface() -> impl IntoView {
                             .with_type(ButtonType::Submit)
                             .with_tone(Tone::Success)
                             .with_density(Density::Compact)
-                            .with_disabled(Signal::derive(move || report.with(LoadState::is_loading)))
+                            .with_disabled(Signal::derive(move || report.with(LoadState::is_loading) || operations.pending()))
                     )}
                 }.into_any()))
                 .on_submit(move |ev| {
                     ev.prevent_default();
-                    LoadState::dispatch(report, load_action);
+                    if !operations.pending_untracked() {
+                        LoadState::dispatch(report, load_action);
+                    }
                 })
             )}
 
@@ -516,6 +536,7 @@ fn FindingActionRow(
     rev_id: u64,
 ) -> impl IntoView {
     let row = Row::new();
+    let reverify = ReadSlot::new();
     // Pending and rejected actions keep the panel mounted, preserving user input.
     let open = Memo::new(move |_| row.panel());
     // Present when rendered inside the page (always, in practice); absent only in an isolated
@@ -590,8 +611,10 @@ fn FindingActionRow(
                                     if !row.send(Command::Start(Operation::Reverify)) {
                                         return;
                                     }
+                                    let ticket = reverify.begin();
                                     wasm_bindgen_futures::spawn_local(async move {
-                                        match reverify_finding(&request).await {
+                                        let Some(result) = ticket.run(reverify_finding(&request)).await else { return; };
+                                        match result {
                                             Ok(response) => {
                                                 if !row.send(Command::Finish(Operation::Reverify, Ok("Re-verified.".into()))) {
                                                     return;
@@ -896,7 +919,7 @@ fn FixCitationPanel(
         FixCitationRoute::Replace => {
             let proposal = RwSignal::new(RepairState::Loading);
             let source_url = actions::source_url(&finding.get_untracked());
-            wasm_bindgen_futures::spawn_local(async move {
+            leptos::task::spawn_local_scoped_with_cancellation(async move {
                 let result = fetch_bare_url_proposals(&wiki_id, &title, rev_id).await
                     .map(|response| repair::select(wiki_id, title, rev_id, &source_url, response.proposals));
                 proposal.maybe_update(|state| state.loaded(result).is_ok());

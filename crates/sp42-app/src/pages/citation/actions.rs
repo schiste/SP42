@@ -1,6 +1,9 @@
 //! Map operator choices to citation wire requests.
 
-use crate::pages::InvalidStateTransitionError;
+use crate::pages::{
+    InvalidStateTransitionError,
+    concurrency::{MutationSlot, Permit},
+};
 use leptos::prelude::*;
 use sp42_core::{
     CitationConcernKind, CitationFinding, ReverifyFindingRequest, SessionActionExecutionRequest,
@@ -164,35 +167,60 @@ impl Phase {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Row(RwSignal<Phase>);
+pub(super) struct Row {
+    phase: RwSignal<Phase>,
+    operations: MutationSlot,
+    permit: StoredValue<Option<Permit>>,
+}
 
 impl Row {
     pub(super) fn new() -> Self {
-        Self(RwSignal::new(Phase::Idle(OpenPanel::None, String::new())))
+        let permit = StoredValue::new(None);
+        // Release while signals are still usable, before arena node teardown
+        // takes the write lock. Dropping a permit updates the shared busy flag.
+        on_cleanup(move || permit.set_value(None));
+        Self {
+            phase: RwSignal::new(Phase::Idle(OpenPanel::None, String::new())),
+            operations: use_context::<MutationSlot>().unwrap_or_else(MutationSlot::new),
+            permit,
+        }
     }
 
     pub(super) fn panel(self) -> OpenPanel {
-        self.0.with(|phase| match phase {
+        self.phase.with(|phase| match phase {
             Phase::Idle(panel, _) | Phase::Working(panel, _) => *panel,
         })
     }
 
     pub(super) fn status(self) -> String {
-        self.0.with(|phase| match phase {
+        self.phase.with(|phase| match phase {
             Phase::Idle(_, message) => message.clone(),
             Phase::Working(_, op) => op.label().to_string(),
         })
     }
 
     pub(super) fn working(self) -> bool {
-        self.0.with(|phase| matches!(phase, Phase::Working(..)))
+        self.operations.pending()
     }
 
     pub(super) fn send(self, command: Command) -> bool {
-        self.0.try_maybe_update(|phase| {
+        let finished = matches!(command, Command::Finish(..));
+        let permit = if matches!(command, Command::Start(_)) {
+            let Some(permit) = self.operations.claim() else {
+                return false;
+            };
+            Some(permit)
+        } else {
+            None
+        };
+        let changed = self.phase.try_maybe_update(|phase| {
             let accepted = phase.transition(command).is_ok();
             (accepted, accepted)
-        }) == Some(true)
+        }) == Some(true);
+        if changed && (finished || permit.is_some()) {
+            self.permit.set_value(permit);
+        }
+        changed
     }
 }
 
@@ -200,6 +228,37 @@ impl Row {
 mod tests {
     use super::*;
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn leaving_a_reverify_row_releases_the_shared_slot() {
+        let page = Owner::new();
+        page.with(|| {
+            let operations = MutationSlot::new();
+            provide_context(operations);
+            let owner = Owner::new();
+            let row = owner.with(Row::new);
+            assert!(row.send(Command::Start(Operation::Reverify)));
+            assert!(operations.pending_untracked());
+            owner.cleanup();
+            assert!(!operations.pending_untracked());
+        });
+    }
+
+    #[wasm_bindgen_test]
+    fn sibling_reverify_cannot_regroup_a_pending_editor() {
+        let owner = Owner::new();
+        owner.with(|| {
+            provide_context(MutationSlot::new());
+            let editor = Row::new();
+            let sibling = Row::new();
+            assert!(editor.send(Command::Toggle(OpenPanel::EditText)));
+            assert!(editor.send(Command::Start(Operation::Edit)));
+            assert!(!sibling.send(Command::Start(Operation::Reverify)));
+            assert!(editor.send(Command::Finish(Operation::Edit, Err("retry".into()))));
+            assert!(sibling.send(Command::Start(Operation::Reverify)));
+            assert!(sibling.send(Command::Finish(Operation::Reverify, Ok("done".into()))));
+        });
+    }
 
     #[wasm_bindgen_test]
     fn row_blocks_switch_close_duplicate_and_wrong_completions_while_working() {

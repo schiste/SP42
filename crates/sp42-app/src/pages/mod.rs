@@ -2,6 +2,7 @@
 
 pub(crate) mod article;
 pub(crate) mod citation;
+pub(crate) mod concurrency;
 pub(crate) mod patrol;
 
 use leptos::prelude::*;

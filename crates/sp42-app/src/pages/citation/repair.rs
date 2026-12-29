@@ -1,9 +1,103 @@
 //! Select the repair the operator can preview and apply.
 
+use leptos::prelude::*;
 use sp42_core::{BareUrlApplyRequest, BareUrlApplyResponse, BareUrlProposal};
+use std::sync::Arc;
 
 use crate::pages::InvalidStateTransitionError;
-use crate::platform::citation::apply_bare_url_proposal;
+use crate::pages::concurrency::{PendingReads, join_read};
+use crate::platform::citation::{apply_bare_url_proposal, fetch_bare_url_proposals};
+
+type Proposals = Arc<Vec<BareUrlProposal>>;
+
+/// One instance per rendered page report (fixed wiki and title). A reverified
+/// row can have a different action revision from its siblings.
+#[derive(Clone, Copy)]
+pub(super) struct ProposalReads {
+    generation: RwSignal<u64>,
+    pending: PendingReads<u64, Result<Proposals, String>>,
+    ready: StoredValue<Vec<(u64, Proposals)>>,
+}
+
+impl ProposalReads {
+    pub(super) fn new() -> Self {
+        Self {
+            generation: RwSignal::new(0),
+            pending: StoredValue::new_local(Vec::new()),
+            ready: StoredValue::new(Vec::new()),
+        }
+    }
+
+    pub(super) fn generation(self) -> u64 {
+        self.generation.get()
+    }
+
+    pub(super) fn current(self, version: u64) -> bool {
+        self.generation.try_get_untracked() == Some(version)
+    }
+
+    pub(super) fn invalidate(self) {
+        self.pending.update_value(Vec::clear);
+        self.ready.update_value(Vec::clear);
+        self.generation.try_update(|version| *version += 1);
+    }
+
+    async fn load(
+        self,
+        version: u64,
+        rev_id: u64,
+        request: impl Future<Output = Result<Vec<BareUrlProposal>, String>> + 'static,
+    ) -> Option<Result<Proposals, String>> {
+        if !self.current(version) {
+            return None;
+        }
+        if let Some(items) = self.ready.with_value(|cache| {
+            cache
+                .iter()
+                .find(|(rev, _)| *rev == rev_id)
+                .map(|(_, items)| items.clone())
+        }) {
+            return Some(Ok(items));
+        }
+        let result = join_read(
+            self.pending,
+            rev_id,
+            async move { request.await.map(Arc::new) },
+        )?
+        .await;
+        if !self.current(version) {
+            return None;
+        }
+        if let Ok(items) = &result {
+            self.ready.update_value(|cache| {
+                if !cache.iter().any(|(rev, _)| *rev == rev_id) {
+                    cache.push((rev_id, items.clone()));
+                }
+            });
+        }
+        Some(result)
+    }
+
+    pub(super) async fn for_source(
+        self,
+        version: u64,
+        wiki_id: String,
+        title: String,
+        rev_id: u64,
+        source_url: &str,
+    ) -> Option<Result<Selection, String>> {
+        let wiki = wiki_id.clone();
+        let page = title.clone();
+        let proposals = self
+            .load(version, rev_id, async move {
+                fetch_bare_url_proposals(&wiki, &page, rev_id)
+                    .await
+                    .map(|response| response.proposals)
+            })
+            .await?;
+        Some(proposals.map(|items| select(wiki_id, title, rev_id, source_url, &items)))
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct PreparedRepair {
@@ -30,14 +124,14 @@ pub(super) enum Selection {
     Unique(PreparedRepair),
 }
 
-pub(super) fn select(
+fn select(
     wiki_id: String,
     title: String,
     rev_id: u64,
     source_url: &str,
-    proposals: Vec<BareUrlProposal>,
+    proposals: &[BareUrlProposal],
 ) -> Selection {
-    let mut matching = proposals.into_iter().filter(|item| item.url == source_url);
+    let mut matching = proposals.iter().filter(|item| item.url == source_url);
     let Some(found) = matching.next() else {
         return Selection::Missing;
     };
@@ -47,13 +141,13 @@ pub(super) fn select(
         return Selection::Ambiguous;
     }
     Selection::Unique(PreparedRepair {
-        current_anchor: found.current_anchor,
+        current_anchor: found.current_anchor.clone(),
         request: BareUrlApplyRequest {
             wiki_id,
             title,
             rev_id,
-            locator: found.locator,
-            replacement_wikitext: found.replacement_wikitext,
+            locator: found.locator.clone(),
+            replacement_wikitext: found.replacement_wikitext.clone(),
             summary: None,
         },
     })
@@ -139,6 +233,74 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
+    async fn sibling_proposal_reads_share_pending_and_ready_values_only_for_their_revision() {
+        let owner = Owner::new();
+        let reads = owner.with(ProposalReads::new);
+        let (send, receive) = futures::channel::oneshot::channel();
+        let first = reads.load(0, 7, async { Ok(receive.await.unwrap()) });
+        let sibling = reads.load(0, 7, async { panic!("duplicate request") });
+        futures::pin_mut!(first, sibling);
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut sibling).is_pending());
+        let target = proposal("https://example.org/a", 4);
+        send.send(vec![target.clone()]).unwrap();
+        let data = first.await.unwrap().unwrap();
+        assert!(Arc::ptr_eq(&data, &sibling.await.unwrap().unwrap()));
+        let cached = reads
+            .load(0, 7, async { panic!("already loaded") })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&data, &cached));
+        let other = reads
+            .load(0, 8, async { Ok(Vec::new()) })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(other.is_empty());
+        assert_eq!(data.as_slice(), &[target]);
+    }
+
+    #[wasm_bindgen_test]
+    async fn failed_proposal_reads_retry_and_a_save_discards_late_completions() {
+        let owner = Owner::new();
+        let reads = owner.with(ProposalReads::new);
+        assert!(
+            reads
+                .load(0, 7, async { Err("offline".into()) })
+                .await
+                .unwrap()
+                .is_err()
+        );
+        let (send, receive) = futures::channel::oneshot::channel();
+        let retry = reads.load(0, 7, async { Ok(receive.await.unwrap()) });
+        futures::pin_mut!(retry);
+        assert!(futures::poll!(&mut retry).is_pending());
+        reads.invalidate();
+        let fresh = reads
+            .load(1, 7, async { Ok(Vec::new()) })
+            .await
+            .unwrap()
+            .unwrap();
+        send.send(vec![proposal("stale", 1)]).unwrap();
+        assert!(retry.await.is_none());
+        let cached = reads
+            .load(1, 7, async { panic!("already loaded") })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&fresh, &cached));
+        reads.invalidate();
+        assert!(
+            reads
+                .load(2, 7, async { Err("offline".into()) })
+                .await
+                .unwrap()
+                .is_err()
+        );
+    }
+
+    #[wasm_bindgen_test]
     fn repair_retries_refusal_and_never_replays_an_accepted_proposal() {
         let url = "https://example.org/a";
         let pick = select(
@@ -146,7 +308,7 @@ mod tests {
             "Title".into(),
             76,
             url,
-            vec![proposal(url, 4)],
+            &[proposal(url, 4)],
         );
         let mut state = RepairState::Loading;
         assert!(state.start(|| true).is_err());
@@ -168,7 +330,7 @@ mod tests {
         let url = "https://example.org/a";
         let target = proposal(url, 4);
         let other = proposal("https://example.org/b", 2);
-        let pick = |items| select("enwiki".into(), "Title".into(), 76, url, items);
+        let pick = |items: Vec<_>| select("enwiki".into(), "Title".into(), 76, url, &items);
         assert!(matches!(pick(vec![other.clone()]), Selection::Missing));
         assert!(matches!(
             pick(vec![target.clone(), proposal(url, 8)]),

@@ -1,5 +1,6 @@
 //! Map operator choices to citation wire requests.
 
+use super::repair::ProposalReads;
 use crate::pages::{
     InvalidStateTransitionError,
     concurrency::{MutationSlot, Permit},
@@ -168,6 +169,7 @@ impl Phase {
 
 #[derive(Clone, Copy)]
 pub(super) struct Row {
+    pub(super) proposals: ProposalReads,
     phase: RwSignal<Phase>,
     operations: MutationSlot,
     permit: StoredValue<Option<Permit>>,
@@ -180,6 +182,7 @@ impl Row {
         // takes the write lock. Dropping a permit updates the shared busy flag.
         on_cleanup(move || permit.set_value(None));
         Self {
+            proposals: use_context::<ProposalReads>().unwrap_or_else(ProposalReads::new),
             phase: RwSignal::new(Phase::Idle(OpenPanel::None, String::new())),
             operations: use_context::<MutationSlot>().unwrap_or_else(MutationSlot::new),
             permit,
@@ -205,6 +208,10 @@ impl Row {
 
     pub(super) fn send(self, command: Command) -> bool {
         let finished = matches!(command, Command::Finish(..));
+        let saved = matches!(
+            &command,
+            Command::Finish(Operation::Edit | Operation::Flag | Operation::Repair, Ok(_))
+        );
         let permit = if matches!(command, Command::Start(_)) {
             let Some(permit) = self.operations.claim() else {
                 return false;
@@ -217,6 +224,9 @@ impl Row {
             let accepted = phase.transition(command).is_ok();
             (accepted, accepted)
         }) == Some(true);
+        if changed && saved {
+            self.proposals.invalidate();
+        }
         if changed && (finished || permit.is_some()) {
             self.permit.set_value(permit);
         }
@@ -228,6 +238,33 @@ impl Row {
 mod tests {
     use super::*;
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn only_accepted_writes_invalidate_open_sibling_repair_panels() {
+        let owner = Owner::new();
+        owner.with(|| {
+            provide_context(ProposalReads::new());
+            let writer = Row::new();
+            let sibling = Row::new();
+            assert!(writer.send(Command::Start(Operation::Reverify)));
+            assert!(writer.send(Command::Finish(Operation::Reverify, Ok(String::new()))));
+            assert!(sibling.proposals.current(0));
+            for (panel, op, version) in [
+                (OpenPanel::EditText, Operation::Edit, 0),
+                (OpenPanel::FlagCitation, Operation::Flag, 1),
+                (OpenPanel::FixCitation, Operation::Repair, 2),
+            ] {
+                assert!(writer.send(Command::Toggle(panel)));
+                assert!(writer.send(Command::Start(op)));
+                assert!(writer.send(Command::Finish(op, Err("retry".into()))));
+                assert!(sibling.proposals.current(version));
+                assert!(writer.send(Command::Start(op)));
+                assert!(writer.send(Command::Finish(op, Ok(String::new()))));
+                assert!(!sibling.proposals.current(version));
+                assert!(sibling.proposals.current(version + 1));
+            }
+        });
+    }
 
     #[wasm_bindgen_test]
     fn leaving_a_reverify_row_releases_the_shared_slot() {

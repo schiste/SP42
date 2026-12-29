@@ -1,26 +1,26 @@
+mod bridge;
 mod heartbeat;
 
 use std::convert::TryFrom;
 use std::io::{self, Read};
 use std::process::ExitCode;
 
+use bridge::{BridgeSession, bootstrap_bridge_session};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use futures::executor::block_on;
-use reqwest::header::COOKIE;
+use futures::executor::block_on as fixture_block_on;
 use serde_json::Value;
 use sp42_citation::{render_page_verification_markdown, render_page_verification_text};
 use sp42_core::routes as route_contracts;
 use sp42_core::{
     CitationFinding, CitationVerificationRequest, CitoidMetadata, ClaimContext,
-    DevAuthBootstrapRequest, DevAuthSessionStatus, FetchedSource, GroundingStatus,
-    PageVerificationReport, PageVerificationRequest, QueuedEdit, ReviewAckResponse, ReviewAnchor,
-    ReviewEndRequest, ReviewFindingsRequest, ReviewFindingsResponse, ReviewOpenRequest,
-    ReviewOpenResponse, ReviewPollRequest, ReviewPollResponse, ReviewPollStatus, ReviewPrompt,
-    ReviewPromptKind, ReviewQueueRequest, ReviewQueueResponse, ReviewReplyRequest,
-    ReviewSessionSnapshot, ReviewSessionsResponse, SessionActionExecutionRequest,
-    SessionActionExecutionResponse, SessionActionKind, SystemClock, VerificationOutcome,
-    VerifyOptions as CoreVerifyOptions, build_dev_auth_bootstrap_request, locate_quote,
-    locate_quote_fuzzy, parse_dev_auth_status, review_finding_markers, verify_citation_use_site,
+    DevAuthSessionStatus, FetchedSource, GroundingStatus, PageVerificationReport,
+    PageVerificationRequest, QueuedEdit, ReviewAckResponse, ReviewAnchor, ReviewEndRequest,
+    ReviewFindingsRequest, ReviewFindingsResponse, ReviewOpenRequest, ReviewOpenResponse,
+    ReviewPollRequest, ReviewPollResponse, ReviewPollStatus, ReviewPrompt, ReviewPromptKind,
+    ReviewQueueRequest, ReviewQueueResponse, ReviewReplyRequest, ReviewSessionSnapshot,
+    ReviewSessionsResponse, SessionActionExecutionRequest, SessionActionExecutionResponse,
+    SessionActionKind, SystemClock, VerificationOutcome, VerifyOptions as CoreVerifyOptions,
+    locate_quote, locate_quote_fuzzy, review_finding_markers, verify_citation_use_site,
 };
 use sp42_devtools::{
     DEV_PREVIEW_SAMPLE_EVENTS, DEV_PREVIEW_WIKI_ID, DevContextOptions, DevWorkbenchOptions,
@@ -34,7 +34,7 @@ use sp42_patrol::{
     build_shell_state_model, render_patrol_scenario_markdown, render_patrol_scenario_text,
     render_shell_state_markdown, render_shell_state_text,
 };
-use sp42_types::{Clock, HttpMethod, HttpRequest, HttpResponse, ModelRef};
+use sp42_types::{Clock, HttpRequest, ModelRef};
 use std::collections::BTreeMap;
 
 const LOCAL_SERVER_BASE_URL: &str = sp42_core::DEV_AUTH_DEFAULT_BASE_URL;
@@ -625,6 +625,12 @@ struct PreviewArgs {
     fmt: FormatArg,
 }
 
+/// Network clients need a Tokio reactor even for a single loopback request.
+fn network_runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Runtime::new()
+        .map_err(|error| format!("failed to start async runtime: {error}"))
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(summary) => {
@@ -837,10 +843,7 @@ fn render_verify(
     format: OutputFormat,
     verdict_only: bool,
 ) -> Result<String, String> {
-    // genai (and reqwest) require a Tokio reactor, so the verify path runs on its own
-    // runtime rather than the futures executor the dev-preview paths use.
-    let runtime = tokio::runtime::Runtime::new()
-        .map_err(|error| format!("failed to start async runtime: {error}"))?;
+    let runtime = network_runtime()?;
     let outcome = runtime.block_on(run_verify(options))?;
     // --debug-votes emits the full outcome (finding + per-model votes incl. the raw claimed
     // quotes) so the offline locate-replay harness can capture model outputs once (SP42#25).
@@ -1072,8 +1075,7 @@ fn render_batch(batch: &BatchOptions) -> Result<String, String> {
             .map_err(|error| format!("failed to read --file {path:?}: {error}"))?,
         None => read_stdin().map_err(|error| error.to_string())?,
     };
-    let runtime = tokio::runtime::Runtime::new()
-        .map_err(|error| format!("failed to start async runtime: {error}"))?;
+    let runtime = network_runtime()?;
     runtime.block_on(run_batch(batch.models.as_deref(), &input))
 }
 
@@ -1730,7 +1732,7 @@ fn render_bare_url_mode(
 ) -> Result<String, String> {
     match bare_url.mode {
         BareUrlCliMode::Preview => {
-            let response = block_on(fetch_bare_url_proposals(
+            let response = network_runtime()?.block_on(fetch_bare_url_proposals(
                 &options.bridge_base_url,
                 &bare_url_proposals_request(bare_url),
             ))?;
@@ -1738,7 +1740,7 @@ fn render_bare_url_mode(
         }
         BareUrlCliMode::Execute { ordinal } => {
             let note = action_note(options);
-            let report = block_on(execute_bare_url_via_bridge(
+            let report = network_runtime()?.block_on(execute_bare_url_via_bridge(
                 &options.bridge_base_url,
                 bare_url,
                 ordinal,
@@ -2031,7 +2033,7 @@ fn render_stream_preview(
     payload: &str,
     format: OutputFormat,
 ) -> Result<String, String> {
-    let preview = block_on(build_dev_stream_preview(config, payload, "fixture"))
+    let preview = fixture_block_on(build_dev_stream_preview(config, payload, "fixture"))
         .map_err(|error| error.to_string())?;
     let edits = preview.edits;
     let status = preview.status;
@@ -2095,7 +2097,8 @@ fn render_backlog_preview(
     config: &sp42_core::WikiConfig,
     format: OutputFormat,
 ) -> Result<String, String> {
-    let preview = block_on(build_dev_backlog_preview(config)).map_err(|error| error.to_string())?;
+    let preview =
+        fixture_block_on(build_dev_backlog_preview(config)).map_err(|error| error.to_string())?;
     let request = preview.request;
     let batch = preview.batch;
     let status = preview.status;
@@ -2616,7 +2619,8 @@ fn render_action_execute(
         .find(|request| request.kind == options.action_kind)
         .cloned()
         .ok_or_else(|| "Requested action kind was not prepared.".to_string())?;
-    let report = block_on(execute_bridge_action(&options.bridge_base_url, &request))?;
+    let report =
+        network_runtime()?.block_on(execute_bridge_action(&options.bridge_base_url, &request))?;
 
     match format {
         OutputFormat::Text => Ok([
@@ -2707,7 +2711,7 @@ fn render_action_execute(
 }
 
 fn render_server_report(base_url: &str, format: OutputFormat) -> Result<String, String> {
-    let report = block_on(fetch_server_report(base_url))?;
+    let report = network_runtime()?.block_on(fetch_server_report(base_url))?;
 
     match format {
         OutputFormat::Text => Ok(server_report_lines(&report).join("\n")),
@@ -2850,27 +2854,9 @@ async fn execute_bridge_action(
     base_url: &str,
     request: &SessionActionExecutionRequest,
 ) -> Result<LocalBridgeActionExecutionReport, String> {
-    let client = reqwest::Client::builder()
-        .user_agent(sp42_core::branding::USER_AGENT)
-        .build()
-        .map_err(|error| format!("bridge client failed to build: {}", error.without_url()))?;
-
-    let bootstrap_request =
-        build_dev_auth_bootstrap_request(base_url, &DevAuthBootstrapRequest::default())
-            .map_err(|error| error.to_string())?;
-    let bootstrap_response = execute_local_http_request(&client, bootstrap_request).await?;
-    let bootstrap =
-        parse_dev_auth_status(&bootstrap_response.body).map_err(|error| error.to_string())?;
-    if !bootstrap.authenticated {
-        return Err("bridge bootstrap did not produce an authenticated session".to_string());
-    }
-
-    let session_cookie = session_cookie_from_headers(&bootstrap_response.headers)
-        .ok_or_else(|| "bridge bootstrap did not set a session cookie".to_string())?;
-    let request_url = format!("{base_url}{}", route_contracts::DEV_ACTION_EXECUTE_PATH);
-    let response = client
-        .post(&request_url)
-        .header(COOKIE, session_cookie.as_str())
+    let bridge = bootstrap_bridge_session(base_url).await?;
+    let response = bridge
+        .post(route_contracts::DEV_ACTION_EXECUTE_PATH)
         .json(request)
         .send()
         .await
@@ -2885,8 +2871,8 @@ async fn execute_bridge_action(
 
     Ok(LocalBridgeActionExecutionReport {
         bridge_base_url: base_url.to_string(),
-        bootstrap,
-        session_cookie_present: !session_cookie.is_empty(),
+        bootstrap: bridge.status,
+        session_cookie_present: true,
         request: request.clone(),
         response: action_response,
     })
@@ -2936,10 +2922,7 @@ fn render_verify_page(
     bridge_base_url: &str,
     format: PageReportFormat,
 ) -> Result<String, String> {
-    // `reqwest` needs a Tokio reactor; drive the bridge calls on a real runtime
-    // (mirrors `run_verify`), not `futures::executor::block_on`.
-    let runtime = tokio::runtime::Runtime::new()
-        .map_err(|error| format!("failed to start async runtime: {error}"))?;
+    let runtime = network_runtime()?;
     let report = runtime.block_on(heartbeat::with_heartbeat(
         &options.title,
         fetch_page_report_via_bridge(bridge_base_url, options),
@@ -2990,39 +2973,14 @@ async fn fetch_page_report_via_bridge(
     bridge_base_url: &str,
     options: &VerifyPageCliOptions,
 ) -> Result<PageVerificationReport, String> {
-    let client = reqwest::Client::builder()
-        .user_agent(sp42_core::branding::USER_AGENT)
-        .build()
-        .map_err(|error| format!("bridge client failed to build: {}", error.without_url()))?;
-    let bootstrap_request =
-        build_dev_auth_bootstrap_request(bridge_base_url, &DevAuthBootstrapRequest::default())
-            .map_err(|error| error.to_string())?;
-    let bootstrap_response = execute_local_http_request(&client, bootstrap_request).await?;
-    let bootstrap =
-        parse_dev_auth_status(&bootstrap_response.body).map_err(|error| error.to_string())?;
-    if !bootstrap.authenticated {
-        return Err("bridge bootstrap did not produce an authenticated session".to_string());
-    }
-    let session_cookie = session_cookie_from_headers(&bootstrap_response.headers)
-        .ok_or_else(|| "bridge bootstrap did not set a session cookie".to_string())?;
-    let csrf_token = bootstrap
-        .csrf_token
-        .clone()
-        .ok_or_else(|| "bridge bootstrap did not return a CSRF token".to_string())?;
-
+    let bridge = bootstrap_bridge_session(bridge_base_url).await?;
     let request = PageVerificationRequest {
         wiki_id: options.wiki_id.clone(),
         title: options.title.clone(),
         rev_id: options.rev_id,
     };
-    let request_url = format!(
-        "{bridge_base_url}{}",
-        route_contracts::DEV_CITATION_VERIFY_PAGE_PATH
-    );
-    let response = client
-        .post(&request_url)
-        .header(COOKIE, session_cookie.as_str())
-        .header(route_contracts::CSRF_HEADER_NAME, csrf_token.as_str())
+    let response = bridge
+        .post(route_contracts::DEV_CITATION_VERIFY_PAGE_PATH)
         .json(&request)
         .send()
         .await
@@ -3075,26 +3033,7 @@ async fn execute_bare_url_via_bridge(
     .await?;
     let proposal = select_bare_url_proposal(&proposals, ordinal)?;
 
-    let client = reqwest::Client::builder()
-        .user_agent(sp42_core::branding::USER_AGENT)
-        .build()
-        .map_err(|error| format!("bridge client failed to build: {}", error.without_url()))?;
-    let bootstrap_request =
-        build_dev_auth_bootstrap_request(bridge_base_url, &DevAuthBootstrapRequest::default())
-            .map_err(|error| error.to_string())?;
-    let bootstrap_response = execute_local_http_request(&client, bootstrap_request).await?;
-    let bootstrap =
-        parse_dev_auth_status(&bootstrap_response.body).map_err(|error| error.to_string())?;
-    if !bootstrap.authenticated {
-        return Err("bridge bootstrap did not produce an authenticated session".to_string());
-    }
-    let session_cookie = session_cookie_from_headers(&bootstrap_response.headers)
-        .ok_or_else(|| "bridge bootstrap did not set a session cookie".to_string())?;
-    let csrf_token = bootstrap
-        .csrf_token
-        .clone()
-        .ok_or_else(|| "bridge bootstrap did not return a CSRF token".to_string())?;
-
+    let bridge = bootstrap_bridge_session(bridge_base_url).await?;
     let apply_request = sp42_core::BareUrlApplyRequest {
         wiki_id: bare_url_options.wiki_id.clone(),
         title: bare_url_options.title.clone(),
@@ -3103,14 +3042,8 @@ async fn execute_bare_url_via_bridge(
         replacement_wikitext: proposal.replacement_wikitext.clone(),
         summary: note.map(ToString::to_string),
     };
-    let request_url = format!(
-        "{bridge_base_url}{}",
-        route_contracts::DEV_CITATION_BARE_URL_APPLY_PATH
-    );
-    let response = client
-        .post(&request_url)
-        .header(COOKIE, session_cookie.as_str())
-        .header(route_contracts::CSRF_HEADER_NAME, csrf_token.as_str())
+    let response = bridge
+        .post(route_contracts::DEV_CITATION_BARE_URL_APPLY_PATH)
         .json(&apply_request)
         .send()
         .await
@@ -3138,42 +3071,6 @@ async fn execute_bare_url_via_bridge(
     })
 }
 
-/// An authenticated bridge session: the reqwest client plus the cookie and
-/// CSRF token every gated review request must carry (ADR-0002).
-struct BridgeSession {
-    client: reqwest::Client,
-    cookie: String,
-    csrf_token: String,
-}
-
-/// Bootstrap the local dev-auth bridge and capture the session cookie and
-/// CSRF token — the shared preamble of every gated bridge call.
-async fn bootstrap_bridge_session(base_url: &str) -> Result<BridgeSession, String> {
-    let client = reqwest::Client::builder()
-        .user_agent(sp42_core::branding::USER_AGENT)
-        .build()
-        .map_err(|error| format!("bridge client failed to build: {}", error.without_url()))?;
-    let bootstrap_request =
-        build_dev_auth_bootstrap_request(base_url, &DevAuthBootstrapRequest::default())
-            .map_err(|error| error.to_string())?;
-    let bootstrap_response = execute_local_http_request(&client, bootstrap_request).await?;
-    let bootstrap =
-        parse_dev_auth_status(&bootstrap_response.body).map_err(|error| error.to_string())?;
-    if !bootstrap.authenticated {
-        return Err("bridge bootstrap did not produce an authenticated session".to_string());
-    }
-    let cookie = session_cookie_from_headers(&bootstrap_response.headers)
-        .ok_or_else(|| "bridge bootstrap did not set a session cookie".to_string())?;
-    let csrf_token = bootstrap
-        .csrf_token
-        .ok_or_else(|| "bridge bootstrap did not return a CSRF token".to_string())?;
-    Ok(BridgeSession {
-        client,
-        cookie,
-        csrf_token,
-    })
-}
-
 // The response may contain upstream details, titles, or credentials. Only
 // display recognized refusal codes with local guidance.
 fn review_refusal(code: &str) -> &'static str {
@@ -3195,7 +3092,6 @@ fn review_refusal(code: &str) -> &'static str {
 /// POST a JSON body to a gated review route and parse the JSON response.
 async fn post_review_route<Request, Response>(
     bridge: &BridgeSession,
-    base_url: &str,
     path: &str,
     request: &Request,
 ) -> Result<Response, String>
@@ -3204,13 +3100,7 @@ where
     Response: serde::de::DeserializeOwned,
 {
     let response = bridge
-        .client
-        .post(format!("{base_url}{path}"))
-        .header(COOKIE, bridge.cookie.as_str())
-        .header(
-            route_contracts::CSRF_HEADER_NAME,
-            bridge.csrf_token.as_str(),
-        )
+        .post(path)
         .json(request)
         .send()
         .await
@@ -3240,8 +3130,7 @@ where
 /// Route a `review` subcommand to its runner on a fresh Tokio runtime
 /// (`reqwest` needs a reactor; mirrors `render_verify_page`).
 fn dispatch_review(action: ReviewAction) -> Result<String, String> {
-    let runtime = tokio::runtime::Runtime::new()
-        .map_err(|error| format!("failed to start async runtime: {error}"))?;
+    let runtime = network_runtime()?;
     match action {
         ReviewAction::Open(args) => {
             let format = args.fmt.format;
@@ -3307,13 +3196,7 @@ async fn run_review_open(args: &ReviewOpenArgs) -> Result<ReviewOpenResponse, St
         rev_id: args.rev.unwrap_or(0),
         reopen: args.reopen,
     };
-    post_review_route(
-        &bridge,
-        &args.bridge_base_url,
-        route_contracts::DEV_REVIEW_OPEN_PATH,
-        &request,
-    )
-    .await
+    post_review_route(&bridge, route_contracts::DEV_REVIEW_OPEN_PATH, &request).await
 }
 
 /// Wait for operator feedback. Each request is a bounded server-side wait;
@@ -3329,13 +3212,8 @@ async fn run_review_poll(args: &ReviewPollArgs) -> Result<ReviewPollResponse, St
             title: title.clone(),
             text: reply.clone(),
         };
-        let _: ReviewAckResponse = post_review_route(
-            &bridge,
-            &args.bridge_base_url,
-            route_contracts::DEV_REVIEW_REPLY_PATH,
-            &request,
-        )
-        .await?;
+        let _: ReviewAckResponse =
+            post_review_route(&bridge, route_contracts::DEV_REVIEW_REPLY_PATH, &request).await?;
     }
     let request = ReviewPollRequest {
         wiki_id: args.wiki.clone(),
@@ -3345,13 +3223,8 @@ async fn run_review_poll(args: &ReviewPollArgs) -> Result<ReviewPollResponse, St
         wait_ms: None,
     };
     loop {
-        let response: ReviewPollResponse = post_review_route(
-            &bridge,
-            &args.bridge_base_url,
-            route_contracts::DEV_REVIEW_POLL_PATH,
-            &request,
-        )
-        .await?;
+        let response: ReviewPollResponse =
+            post_review_route(&bridge, route_contracts::DEV_REVIEW_POLL_PATH, &request).await?;
         if args.once || response.status != ReviewPollStatus::Waiting {
             return Ok(response);
         }
@@ -3401,13 +3274,7 @@ async fn run_review_queue(args: &ReviewQueueArgs) -> Result<ReviewQueueResponse,
         prompts: vec![build_review_queue_prompt(args)?],
         end_session: args.end,
     };
-    post_review_route(
-        &bridge,
-        &args.bridge_base_url,
-        route_contracts::DEV_REVIEW_PROMPTS_PATH,
-        &request,
-    )
-    .await
+    post_review_route(&bridge, route_contracts::DEV_REVIEW_PROMPTS_PATH, &request).await
 }
 
 /// Read a `verify-page --format json` report from a file or stdin (`-`).
@@ -3460,13 +3327,7 @@ async fn run_review_findings(args: &ReviewFindingsArgs) -> Result<ReviewFindings
         rev_id: report.rev_id,
         findings: review_finding_markers(&report),
     };
-    post_review_route(
-        &bridge,
-        &args.bridge_base_url,
-        route_contracts::DEV_REVIEW_FINDINGS_PATH,
-        &request,
-    )
-    .await
+    post_review_route(&bridge, route_contracts::DEV_REVIEW_FINDINGS_PATH, &request).await
 }
 
 async fn run_review_reply(args: &ReviewReplyArgs) -> Result<ReviewAckResponse, String> {
@@ -3476,13 +3337,7 @@ async fn run_review_reply(args: &ReviewReplyArgs) -> Result<ReviewAckResponse, S
         title: sp42_core::parse_page_target(&args.target).title,
         text: args.message.clone(),
     };
-    post_review_route(
-        &bridge,
-        &args.bridge_base_url,
-        route_contracts::DEV_REVIEW_REPLY_PATH,
-        &request,
-    )
-    .await
+    post_review_route(&bridge, route_contracts::DEV_REVIEW_REPLY_PATH, &request).await
 }
 
 async fn run_review_end(args: &ReviewEndArgs) -> Result<ReviewAckResponse, String> {
@@ -3491,13 +3346,7 @@ async fn run_review_end(args: &ReviewEndArgs) -> Result<ReviewAckResponse, Strin
         wiki_id: args.wiki.clone(),
         title: sp42_core::parse_page_target(&args.target).title,
     };
-    post_review_route(
-        &bridge,
-        &args.bridge_base_url,
-        route_contracts::DEV_REVIEW_END_PATH,
-        &request,
-    )
-    .await
+    post_review_route(&bridge, route_contracts::DEV_REVIEW_END_PATH, &request).await
 }
 
 async fn run_review_sessions(args: &ReviewSessionsArgs) -> Result<ReviewSessionsResponse, String> {
@@ -3613,67 +3462,6 @@ fn render_review_sessions_text(response: &ReviewSessionsResponse) -> String {
         .map(render_review_snapshot_line)
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-async fn execute_local_http_request(
-    client: &reqwest::Client,
-    request: HttpRequest,
-) -> Result<HttpResponse, String> {
-    let mut builder = match request.method {
-        HttpMethod::Get => client.get(request.url),
-        HttpMethod::Post => client.post(request.url),
-        HttpMethod::Put => client.put(request.url),
-        HttpMethod::Patch => client.patch(request.url),
-        HttpMethod::Delete => client.delete(request.url),
-    };
-
-    for (key, value) in request.headers {
-        builder = builder.header(&key, value);
-    }
-
-    let response = builder
-        .body(request.body)
-        .send()
-        .await
-        .map_err(|error| format!("bridge request failed: {}", error.without_url()))?;
-    let status = response.status().as_u16();
-    let headers = response
-        .headers()
-        .iter()
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|value| (name.as_str().to_string(), value.to_string()))
-        })
-        .collect();
-    let body = response
-        .bytes()
-        .await
-        .map_err(|error| {
-            format!(
-                "bridge response body could not be read: {}",
-                error.without_url()
-            )
-        })?
-        .to_vec();
-
-    Ok(HttpResponse {
-        status,
-        headers,
-        body,
-    })
-}
-
-fn session_cookie_from_headers(headers: &BTreeMap<String, String>) -> Option<String> {
-    headers.get("set-cookie").and_then(|value| {
-        value
-            .split(';')
-            .next()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToString::to_string)
-    })
 }
 
 fn server_report_lines(report: &BTreeMap<String, Value>) -> Vec<String> {

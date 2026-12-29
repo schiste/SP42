@@ -17,7 +17,7 @@ pub enum Theme {
 }
 
 impl Theme {
-    /// Value written to `data-theme` / `localStorage`.
+    /// Unprefixed value used by the document attribute and legacy readers.
     #[must_use]
     pub const fn storage_value(self) -> &'static str {
         match self {
@@ -121,15 +121,32 @@ pub fn stored_theme() -> Theme {
     stored_theme_from_browser()
 }
 
+#[cfg(any(test, target_arch = "wasm32"))]
+fn decode_theme(stored: Option<&str>) -> Theme {
+    match stored {
+        Some("light" | "v1:light") => Theme::Light,
+        _ => Theme::Dark,
+    }
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+fn encode_theme(theme: Theme) -> String {
+    format!("v1:{}", theme.storage_value())
+}
+
 #[cfg(target_arch = "wasm32")]
 fn stored_theme_from_browser() -> Theme {
-    let stored = web_sys::window()
-        .and_then(|window| window.local_storage().ok().flatten())
-        .and_then(|storage| storage.get_item(THEME_STORAGE_KEY).ok().flatten());
-
-    match stored.as_deref() {
-        Some("light") => Theme::Light,
-        _ => Theme::Dark,
+    let Some(window) = web_sys::window() else {
+        return Theme::Dark;
+    };
+    if let Ok(value) = window
+        .local_storage()
+        .and_then(|storage| storage.map_or(Ok(None), |storage| storage.get_item(THEME_STORAGE_KEY)))
+    {
+        decode_theme(value.as_deref())
+    } else {
+        web_sys::console::warn_1(&"Theme storage unavailable, using dark mode".into());
+        Theme::Dark
     }
 }
 
@@ -149,12 +166,23 @@ fn apply_theme_to_browser(theme: Theme) {
         return;
     };
 
-    if let Some(root) = window.document().and_then(|doc| doc.document_element()) {
-        let _ = root.set_attribute("data-theme", theme.storage_value());
+    if let Some(root) = window.document().and_then(|doc| doc.document_element())
+        && root
+            .set_attribute("data-theme", theme.storage_value())
+            .is_err()
+    {
+        web_sys::console::warn_1(&"Theme attribute update failed".into());
     }
-
-    if let Ok(Some(storage)) = window.local_storage() {
-        let _ = storage.set_item(THEME_STORAGE_KEY, theme.storage_value());
+    if window
+        .local_storage()
+        .and_then(|storage| {
+            storage.map_or(Ok(()), |storage| {
+                storage.set_item(THEME_STORAGE_KEY, &encode_theme(theme))
+            })
+        })
+        .is_err()
+    {
+        web_sys::console::warn_1(&"Theme preference could not be saved".into());
     }
 }
 
@@ -163,7 +191,17 @@ fn apply_theme_to_browser(_theme: Theme) {}
 
 #[cfg(test)]
 mod tests {
-    use super::{Theme, stored_theme};
+    use super::{Theme, decode_theme, encode_theme, stored_theme};
+
+    #[test]
+    fn versioned_theme_accepts_legacy_preferences_and_defaults_unknown_versions() {
+        for theme in [Theme::Light, Theme::Dark] {
+            assert_eq!(decode_theme(Some(theme.storage_value())), theme);
+            assert_eq!(decode_theme(Some(&encode_theme(theme))), theme);
+        }
+        assert_eq!(decode_theme(Some("v2:light")), Theme::Dark);
+        assert_eq!(decode_theme(None), Theme::Dark);
+    }
 
     #[test]
     fn toggled_is_involutive() {

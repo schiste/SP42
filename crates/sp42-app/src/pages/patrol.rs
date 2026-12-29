@@ -84,6 +84,7 @@ pub fn PatrolSurface() -> impl IntoView {
     let writes = super::concurrency::MutationSlot::new();
     let action_controller = create_patrol_action_controller(PatrolActionControllerInput {
         writes,
+        artifacts: revision_artifacts,
         view_data,
         selected_edit,
         review_note,

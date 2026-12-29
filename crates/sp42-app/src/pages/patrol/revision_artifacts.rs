@@ -1,5 +1,8 @@
 use super::queue_controller::{EditQueue, VisibleQueue};
-use std::collections::HashMap;
+mod retention;
+use crate::platform::runtime::BrowserClock;
+use retention::{Report, Reports, lookup, reports, store, store_visible};
+use sp42_types::Clock;
 use std::sync::Arc;
 
 use crate::pages::{accepted_notice, refusal_detail};
@@ -12,7 +15,7 @@ use sp42_patrol::LiveOperatorView;
 
 use crate::components::diff_viewer::{EditAction, TagAction};
 use crate::pages::InvalidStateTransitionError;
-use crate::pages::concurrency::{MutationSlot, PendingReads, ReadSlot, join_read};
+use crate::pages::concurrency::{MutationSlot, PendingReads, ReadSlot, ReadTicket, join_read};
 use crate::platform::auth::execute_dev_auth_action;
 use crate::platform::console;
 use crate::platform::live::{fetch_content_diff, fetch_media_diff};
@@ -72,8 +75,9 @@ pub(super) struct RevisionArtifactController {
     media_reads: ReadSlot,
     pub(super) content: RwSignal<Artifact<ContentDiffReport>>,
     pub(super) media: RwSignal<Artifact<MediaDiffReport>>,
-    diff_cache: RwSignal<HashMap<RevisionPair, ContentDiffReport>>,
-    media_cache: RwSignal<HashMap<RevisionPair, MediaDiffReport>>,
+    active: StoredValue<Option<RevisionPair>>,
+    diff_cache: Reports<ContentDiffReport>,
+    media_cache: Reports<MediaDiffReport>,
 }
 
 pub(super) enum DiffAction {
@@ -102,33 +106,58 @@ pub(super) fn create_revision_artifact_controller() -> RevisionArtifactControlle
         media_reads: ReadSlot::new(),
         content: RwSignal::new(Artifact::Empty),
         media: RwSignal::new(Artifact::Empty),
-        diff_cache: RwSignal::new(HashMap::new()),
-        media_cache: RwSignal::new(HashMap::new()),
+        active: StoredValue::new(None),
+        diff_cache: reports(),
+        media_cache: reports(),
     }
 }
 
-pub(in crate::pages::patrol) fn cache_initial_artifacts(
-    view: &mut LiveOperatorView,
-    artifacts: RevisionArtifactController,
-) {
-    let Some(edit) = view.selected_index.and_then(|index| view.queue.get(index)) else {
-        return;
-    };
-    // Entity revisions require the content-model-aware endpoint (ADR-0016).
-    if sp42_core::derive_content_model_capabilities(edit.event.content_model.as_deref()).entity_diff
-    {
-        return;
+pub(super) struct InitialArtifacts {
+    key: RevisionPair,
+    diff: Option<ContentDiffReport>,
+    media: Option<MediaDiffReport>,
+}
+
+impl InitialArtifacts {
+    pub(super) fn take(view: &mut LiveOperatorView) -> Option<Self> {
+        let edit = view.queue.get(view.selected_index?)?;
+        // Entity revisions require the content-model-aware endpoint (ADR-0016).
+        if sp42_core::derive_content_model_capabilities(edit.event.content_model.as_deref())
+            .entity_diff
+        {
+            return None;
+        }
+        Some(Self {
+            key: RevisionPair::from(edit),
+            diff: view
+                .diff
+                .take()
+                .map(|diff| ContentDiffReport::Text { diff }),
+            media: view.media_diff.take(),
+        })
     }
-    let key = RevisionPair::from(edit);
-    if let Some(diff) = view.diff.take() {
-        artifacts.diff_cache.update(|cache| {
-            cache.insert(key.clone(), ContentDiffReport::Text { diff });
-        });
-    }
-    if let Some(report) = view.media_diff.take() {
-        artifacts.media_cache.update(|cache| {
-            cache.insert(key, report);
-        });
+
+    pub(super) fn apply(
+        self,
+        artifacts: RevisionArtifactController,
+        selected: Option<&QueuedEdit>,
+    ) {
+        // Hand the actual selection directly to the viewer. A report that
+        // exceeds the retention budget still displays without a second GET.
+        if selected.is_some_and(|edit| RevisionPair::from(edit) == self.key)
+            && !artifacts
+                .active
+                .with_value(|active| active.as_ref() == Some(&self.key))
+        {
+            activate(artifacts, self.key, self.diff, self.media);
+            return;
+        }
+        if let Some(diff) = self.diff {
+            store(artifacts.diff_cache, self.key.clone(), diff);
+        }
+        if let Some(media) = self.media {
+            store(artifacts.media_cache, self.key, media);
+        }
     }
 }
 
@@ -185,20 +214,22 @@ pub(super) fn prefetch_queue_diffs(
         .iter()
         .find(|edit| Some(edit.event.rev_id) == selected_rev)
         .map(|item| RevisionPair::from(item.as_ref()));
-    let keys = artifacts.diff_cache.with_untracked(|cache| {
+    let now = BrowserClock.now_ms();
+    let keys = artifacts.diff_cache.with_value(|cache| {
         prefetch_candidates(
             queue.iter().map(|item| RevisionPair::from(item.as_ref())),
             selected.as_ref(),
-            |key| cache.contains_key(key),
+            |key| cache.peek(key, now).is_some(),
         )
     });
     wasm_bindgen_futures::spawn_local(async move {
         // One cancellable batch. Registering per worker would overwrite the
         // other worker's abort handle whenever a new request started.
         read.run(prefetch_batch(&keys, async |key| {
-            if artifacts
-                .diff_cache
-                .with_untracked(|cache| cache.contains_key(key))
+            if !read.is_current()
+                || artifacts
+                    .diff_cache
+                    .with_value(|cache| cache.peek(key, BrowserClock.now_ms()).is_some())
             {
                 return;
             }
@@ -206,11 +237,7 @@ pub(super) fn prefetch_queue_diffs(
                 return;
             };
             match request.await {
-                Ok(Some(report)) => {
-                    artifacts.diff_cache.try_update(|cache| {
-                        cache.entry(key.clone()).or_insert(report);
-                    });
-                }
+                Ok(Some(report)) => publish_prefetch(&read, artifacts.diff_cache, key, report),
                 Ok(None) => {}
                 Err(error) => console::debug(&format!(
                     "[SP42] Diff prefetch failed for rev {} (HTTP status {:?})",
@@ -221,6 +248,21 @@ pub(super) fn prefetch_queue_diffs(
         }))
         .await;
     });
+}
+
+// A shared request can finish for a different consumer after cancellation.
+// Check the batch ticket again at publication, and prefer any foreground fill.
+fn publish_prefetch(
+    read: &ReadTicket,
+    cache: Reports<ContentDiffReport>,
+    key: &RevisionPair,
+    report: ContentDiffReport,
+) {
+    if read.is_current()
+        && cache.with_value(|items| items.peek(key, BrowserClock.now_ms()).is_none())
+    {
+        store(cache, key.clone(), report);
+    }
 }
 
 pub(super) fn install_revision_artifact_effects(
@@ -269,25 +311,50 @@ fn selected_pair(selected: SelectedEdit) -> Memo<Option<RevisionPair>> {
 fn install_selected_diff_effect(selected: SelectedEdit, artifacts: RevisionArtifactController) {
     let pair = selected_pair(selected);
     Effect::new(move |_| {
-        let Some(key) = pair.get() else {
-            artifacts.content_reads.cancel();
-            artifacts.media_reads.cancel();
-            artifacts.content.set(Artifact::Empty);
-            artifacts.media.set(Artifact::Empty);
+        let next = pair.get();
+        if artifacts.active.with_value(|current| current == &next) {
             return;
-        };
-        set_hash_rev(key.rev);
-        select_content(artifacts, &key);
-        select_media(artifacts, &key);
+        }
+        if let Some(key) = next {
+            activate(artifacts, key, None, None);
+        } else {
+            clear_selection(artifacts);
+        }
     });
 }
 
-fn select_content(artifacts: RevisionArtifactController, key: &RevisionPair) {
+fn clear_selection(artifacts: RevisionArtifactController) {
+    artifacts.active.set_value(None);
+    artifacts.content_reads.cancel();
+    artifacts.media_reads.cancel();
+    artifacts.content.set(Artifact::Empty);
+    artifacts.media.set(Artifact::Empty);
+}
+
+fn activate(
+    artifacts: RevisionArtifactController,
+    key: RevisionPair,
+    diff: Option<ContentDiffReport>,
+    media: Option<MediaDiffReport>,
+) {
+    set_hash_rev(key.rev);
+    artifacts.active.set_value(Some(key.clone()));
+    select_content(artifacts, &key, diff);
+    select_media(artifacts, &key, media);
+}
+
+fn select_content(
+    artifacts: RevisionArtifactController,
+    key: &RevisionPair,
+    initial: Option<ContentDiffReport>,
+) {
     let read = artifacts.content_reads.begin();
-    if let Some(diff) = artifacts
-        .diff_cache
-        .with_untracked(|cache| cache.get(key).cloned())
-    {
+    if let Some(diff) = initial {
+        store_visible(artifacts.diff_cache, key.clone(), &diff);
+        artifacts.content.set(Artifact::Ready(diff));
+        return;
+    }
+    if let Some(diff) = lookup(artifacts.diff_cache, key) {
         artifacts.content.set(Artifact::Ready(diff));
         return;
     }
@@ -311,12 +378,18 @@ fn select_content(artifacts: RevisionArtifactController, key: &RevisionPair) {
     });
 }
 
-fn select_media(artifacts: RevisionArtifactController, key: &RevisionPair) {
+fn select_media(
+    artifacts: RevisionArtifactController,
+    key: &RevisionPair,
+    initial: Option<MediaDiffReport>,
+) {
     let read = artifacts.media_reads.begin();
-    if let Some(media) = artifacts
-        .media_cache
-        .with_untracked(|cache| cache.get(key).cloned())
-    {
+    if let Some(media) = initial {
+        store_visible(artifacts.media_cache, key.clone(), &media);
+        artifacts.media.set(Artifact::Ready(media));
+        return;
+    }
+    if let Some(media) = lookup(artifacts.media_cache, key) {
         artifacts.media.set(Artifact::Ready(media));
         return;
     }
@@ -338,9 +411,9 @@ fn select_media(artifacts: RevisionArtifactController, key: &RevisionPair) {
     });
 }
 
-fn finish_selected<T: Clone + Send + Sync + 'static>(
+fn finish_selected<T: Report>(
     state: RwSignal<Artifact<T>>,
-    cache: RwSignal<HashMap<RevisionPair, T>>,
+    cache: Reports<T>,
     key: RevisionPair,
     ticket: &Arc<()>,
     result: Result<Option<T>, String>,
@@ -350,9 +423,7 @@ fn finish_selected<T: Clone + Send + Sync + 'static>(
         if slot.finish(ticket, result).is_ok()
             && let Artifact::Ready(data) = slot
         {
-            cache.try_update(|items| {
-                items.insert(key, data.clone());
-            });
+            store_visible(cache, key, data);
         }
     });
 }
@@ -420,7 +491,12 @@ fn submit_diff(input: RevisionArtifactEffectsInput, source: u64, action: DiffAct
                         .set_all_edits
                         .update(|edits| edits.retain(|edit| edit.event.rev_id != source));
                 }
-                invalidate_current_diff(input.selected_edit, input.artifacts, source);
+                invalidate_after_write(
+                    input.selected_edit,
+                    input.artifacts,
+                    &request.wiki_id,
+                    &[source],
+                );
             }
             Ok(response) => {
                 let label = if tag { "Citation needed" } else { "Edit" };
@@ -442,26 +518,37 @@ fn submit_diff(input: RevisionArtifactEffectsInput, source: u64, action: DiffAct
     true
 }
 
-fn invalidate_current_diff(
+pub(super) fn invalidate_after_write(
     selected_edit: SelectedEdit,
     artifacts: RevisionArtifactController,
-    rev_id: u64,
+    wiki: &str,
+    revisions: &[u64],
 ) {
-    // A prior queue load may include a stale initial diff as well as a
-    // separate prefetch. Retire both producers before evicting their data.
+    let affected = |pair: &RevisionPair| {
+        pair.wiki == wiki && (revisions.contains(&pair.rev) || revisions.contains(&pair.old))
+    };
     artifacts.load_reads.cancel();
     artifacts.prefetch_reads.cancel();
     // A replacement may start before the aborted future is dropped.
     artifacts
         .pending_diffs
-        .update_value(|reads| reads.retain(|(pair, _)| pair.rev != rev_id));
+        .update_value(|reads| reads.retain(|(pair, _)| !affected(pair)));
     artifacts
         .diff_cache
-        .try_update(|cache| cache.retain(|key, _| key.rev != rev_id));
-    if let Some(Some(item)) = selected_edit.try_get_untracked()
-        && item.event.rev_id == rev_id
-    {
-        select_content(artifacts, &RevisionPair::from(item.as_ref()));
+        .update_value(|cache| cache.retain(|key, _| !affected(key)));
+    artifacts
+        .media_cache
+        .update_value(|cache| cache.retain(|key, _| !affected(key)));
+
+    if let Some(active) = artifacts.active.get_value().filter(affected) {
+        clear_selection(artifacts);
+        // Inline edits keep their source selected. An action that removed
+        // it must leave the new selection to the normal pair effect.
+        if selected_edit.with_untracked(|item| item.as_deref().map(RevisionPair::from))
+            == Some(active.clone())
+        {
+            activate(artifacts, active, None, None);
+        }
     }
 }
 
@@ -485,7 +572,7 @@ fn set_hash_rev(rev_id: u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, Artifact, create_revision_artifact_controller, invalidate_current_diff};
+    use super::{Arc, Artifact, create_revision_artifact_controller, invalidate_after_write};
     use leptos::prelude::*;
     use wasm_bindgen_test::wasm_bindgen_test;
 
@@ -575,28 +662,141 @@ mod tests {
         assert_eq!(Rc::strong_count(&alive), 1);
     }
 
+    fn pair(wiki: &str, rev: u64) -> super::RevisionPair {
+        super::RevisionPair {
+            wiki: wiki.into(),
+            rev,
+            old: rev - 1,
+        }
+    }
+
+    fn content() -> super::ContentDiffReport {
+        super::ContentDiffReport::Entity {
+            diff: Default::default(),
+        }
+    }
+
     #[wasm_bindgen_test]
-    fn invalidation_retires_both_paths_that_can_repopulate_a_diff() {
+    fn accepted_batch_purges_both_caches_and_fences_old_foreground_and_prefetch() {
         let owner = Owner::new();
         owner.with(|| {
             let artifacts = create_revision_artifact_controller();
             let load = artifacts.load_reads.begin();
             let prefetch = artifacts.prefetch_reads.begin();
+            let media = artifacts.media_reads.begin();
             let selected = Memo::new(move |_| None);
-            let key = super::RevisionPair {
-                wiki: "enwiki".into(),
-                rev: 10,
-                old: 9,
-            };
-            let first = super::content_request(artifacts, key.clone()).unwrap();
-            let foreground = super::content_request(artifacts, key.clone()).unwrap();
+            let key = pair("enwiki", 10);
+            let other = pair("frwiki", 10);
+            let first = super::content_request(artifacts, key.clone()).expect("prefetch");
+            let foreground = super::content_request(artifacts, key.clone()).expect("joined read");
             assert_eq!(artifacts.pending_diffs.with_value(Vec::len), 1);
-            invalidate_current_diff(selected, artifacts, 10);
-            assert_eq!(artifacts.pending_diffs.with_value(Vec::len), 0);
-            drop((first, foreground));
+            let other_wiki =
+                super::content_request(artifacts, other.clone()).expect("independent read");
+            assert_eq!(artifacts.pending_diffs.with_value(Vec::len), 2);
+            for item in [
+                key.clone(),
+                pair("enwiki", 11),
+                pair("enwiki", 15),
+                other.clone(),
+            ] {
+                super::store(artifacts.diff_cache, item.clone(), content());
+                super::store(artifacts.media_cache, item, Default::default());
+            }
+            let ticket = Arc::new(());
+            artifacts.active.set_value(Some(key.clone()));
+            artifacts.content.set(Artifact::Loading(ticket.clone()));
+            invalidate_after_write(selected, artifacts, "enwiki", &[10, 15]);
+            assert_eq!(artifacts.pending_diffs.with_value(Vec::len), 1);
+            drop((first, foreground, other_wiki));
             assert!(!load.is_current());
             assert!(!prefetch.is_current());
-            assert!(artifacts.prefetch_reads.begin().is_current());
+            assert!(!media.is_current());
+            super::publish_prefetch(&prefetch, artifacts.diff_cache, &key, content());
+            super::finish_selected(
+                artifacts.content,
+                artifacts.diff_cache,
+                key.clone(),
+                &ticket,
+                Ok(Some(content())),
+            );
+            assert!(matches!(artifacts.content.get_untracked(), Artifact::Empty));
+            assert!(matches!(artifacts.media.get_untracked(), Artifact::Empty));
+            assert_eq!(artifacts.diff_cache.with_value(|cache| cache.len()), 1);
+            assert_eq!(artifacts.media_cache.with_value(|cache| cache.len()), 1);
+            assert!(super::lookup(artifacts.diff_cache, &other).is_some());
+            assert!(super::lookup(artifacts.media_cache, &other).is_some());
+            assert!(super::lookup(artifacts.diff_cache, &key).is_none());
+            assert!(super::lookup(artifacts.media_cache, &key).is_none());
+            let replacement = artifacts.prefetch_reads.begin();
+            super::publish_prefetch(&replacement, artifacts.diff_cache, &key, content());
+            assert!(super::lookup(artifacts.diff_cache, &key).is_some());
+        });
+    }
+
+    #[wasm_bindgen_test]
+    fn disposing_the_workspace_releases_all_artifacts_and_cannot_repopulate_the_next_owner() {
+        let owner = Owner::new();
+        let artifacts = owner.with(create_revision_artifact_controller);
+        let key = pair("enwiki", 10);
+        let prefetch = artifacts.prefetch_reads.begin();
+        super::store(artifacts.diff_cache, key.clone(), content());
+        super::store(artifacts.media_cache, key.clone(), Default::default());
+        let request = super::content_request(artifacts, key.clone()).expect("active");
+        drop(owner);
+        assert!(artifacts.diff_cache.is_disposed());
+        assert!(artifacts.media_cache.is_disposed());
+        assert!(artifacts.pending_diffs.is_disposed());
+        assert!(!prefetch.is_current());
+        let next = Owner::new();
+        next.with(|| {
+            let fresh = create_revision_artifact_controller();
+            super::publish_prefetch(&prefetch, artifacts.diff_cache, &key, content());
+            assert!(fresh.diff_cache.with_value(|items| items.is_empty()));
+            assert!(fresh.media_cache.with_value(|items| items.is_empty()));
+            assert!(fresh.pending_diffs.with_value(Vec::is_empty));
+        });
+        drop(request);
+    }
+
+    #[wasm_bindgen_test]
+    fn oversized_active_result_displays_even_when_initial_cache_admission_fails() {
+        use super::{MediaDiffReport, Report};
+        use crate::components::queue_column::test_edit;
+        let owner = Owner::new();
+        owner.with(|| {
+            let artifacts = create_revision_artifact_controller();
+            let edit = test_edit(10);
+            let initial = super::InitialArtifacts {
+                key: pair("enwiki", 10),
+                diff: Some(content()),
+                media: Some(MediaDiffReport {
+                    notes: vec![String::with_capacity(MediaDiffReport::LIMIT)],
+                    ..Default::default()
+                }),
+            };
+            initial.apply(artifacts, Some(edit.as_ref()));
+            assert!(artifacts.media_cache.with_value(|cache| cache.is_empty()));
+            assert!(
+                artifacts
+                    .media
+                    .with_untracked(|state| matches!(state, Artifact::Ready(_)))
+            );
+            for rev in 10..110 {
+                super::store(artifacts.diff_cache, pair("enwiki", rev), content());
+                super::store(
+                    artifacts.media_cache,
+                    pair("enwiki", rev),
+                    MediaDiffReport {
+                        notes: vec![String::with_capacity(256 * 1024)],
+                        ..Default::default()
+                    },
+                );
+            }
+            assert_eq!(artifacts.diff_cache.with_value(|cache| cache.len()), 16);
+            artifacts.media_cache.with_value(|cache| {
+                assert!(cache.len() < 8);
+                assert!(cache.weight() <= MediaDiffReport::LIMIT);
+            });
         });
     }
 

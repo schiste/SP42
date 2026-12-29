@@ -14,9 +14,8 @@ use sp42_core::{
 };
 use sp42_live::LiveOperatorPublicDocuments;
 
-use crate::action_routes::action_feedback_for_entry;
+use crate::action_feedback::action_feedback_for_entry;
 use crate::http_errors::invalid_payload;
-use crate::live_queue::{LiveOperatorPublicContextState, LivePublicDocumentLoadSpec};
 use crate::runtime_adapters::BearerHttpClient;
 use crate::session_runtime::require_session_csrf;
 use crate::state::{AppState, SessionSnapshot};
@@ -400,7 +399,24 @@ pub(crate) fn build_live_public_plan_request(
     }
 }
 
-pub(crate) async fn resolve_live_public_document(
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LiveOperatorPublicContextState {
+    pub(crate) preferences: Option<ResolvedPublicStorageDocument>,
+    pub(crate) registry: Option<ResolvedPublicStorageDocument>,
+    pub(crate) active_team: Option<ResolvedPublicStorageDocument>,
+    pub(crate) active_rule_set: Option<ResolvedPublicStorageDocument>,
+    pub(crate) audit_period_slug: Option<String>,
+    pub(crate) notes: Vec<String>,
+}
+
+struct LivePublicDocumentLoadSpec {
+    kind: PublicStorageDocumentRouteKind,
+    query: PublicStorageDocumentQuery,
+    resolved_label: &'static str,
+    plan_label: &'static str,
+}
+
+async fn resolve_live_public_document(
     state: &AppState,
     headers: &HeaderMap,
     wiki_id: &str,

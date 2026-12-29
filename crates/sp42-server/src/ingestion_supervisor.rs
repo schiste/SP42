@@ -10,7 +10,7 @@ use sp42_types::StorageError;
 
 use crate::resolved_wiki_config;
 use crate::runtime_adapters::BearerHttpClient;
-use crate::runtime_status::{persisted_stream_status, runtime_storage_for};
+use crate::runtime_status::{lock_poll, persisted_stream_status, runtime_storage_for};
 use crate::state::{AppState, IngestionSupervisorSnapshot};
 
 pub(crate) async fn run_ingestion_supervisors(
@@ -214,6 +214,7 @@ pub(crate) async fn perform_supervisor_poll(
 > {
     let client = BearerHttpClient::new(state.http_client.clone(), access_token);
     let storage = runtime_storage_for(state);
+    let lease = lock_poll(&storage, wiki_id).await?;
     let mut backlog_runtime = BacklogRuntime::new(
         config.clone(),
         storage,
@@ -225,6 +226,7 @@ pub(crate) async fn perform_supervisor_poll(
     );
     backlog_runtime.initialize().await?;
     let batch = backlog_runtime.poll(&client).await?;
+    drop(lease);
     let backlog_status = backlog_runtime.status();
     let stream_status = persisted_stream_status(state, wiki_id)
         .await

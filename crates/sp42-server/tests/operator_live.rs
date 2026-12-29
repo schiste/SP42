@@ -115,6 +115,12 @@ async fn start_mock_backend() -> (String, tokio::task::JoinHandle<()>) {
                 }
             })),
             (Some("query"), None, Some("recentchanges"), _) => {
+                if params.rccontinue.as_deref() == Some("manual-page") {
+                    return Json(serde_json::json!({
+                        "continue": { "rccontinue": "manual-next" },
+                        "query": { "recentchanges": [] }
+                    }));
+                }
                 let call_index = state.recentchanges_calls.fetch_add(1, Ordering::SeqCst);
                 if call_index == 0 {
                     Json(serde_json::json!({
@@ -439,7 +445,7 @@ async fn operator_live_contract_reuses_checkpoints_and_handles_concurrent_reques
         Some("20260324010203|789")
     );
 
-    let concurrent = join_all((0..8).map(|_| fetch_live(&client, &base_url, &runtime_root))).await;
+    let concurrent = join_all((0..10).map(|_| fetch_live(&client, &base_url, &runtime_root))).await;
     for view in concurrent {
         assert_eq!(view.queue.len(), 1);
         assert_eq!(view.queue[0].event.title, "Live route sample page 2");
@@ -450,6 +456,29 @@ async fn operator_live_contract_reuses_checkpoints_and_handles_concurrent_reques
     }
 
     let checkpoint_storage = FileStorage::new(runtime_root.clone());
+    let filtered = join_all((0..10).map(|_| async {
+        let view = client
+            .get(format!(
+                "{base_url}/operator/live/frwiki?rccontinue=manual-page&min_score=5"
+            ))
+            .send()
+            .await
+            .expect("filtered request")
+            .error_for_status()
+            .expect("filtered success")
+            .json::<LiveOperatorView>()
+            .await
+            .expect("filtered live operator view");
+        assert_eq!(view.next_continue.as_deref(), Some("manual-next"));
+        checkpoint_storage
+            .get("recentchanges.rccontinue.frwiki")
+            .await
+            .expect("read authoritative checkpoint")
+    }))
+    .await;
+    for cursor in filtered {
+        assert_eq!(cursor.as_deref(), Some(b"20260324010203|789".as_slice()));
+    }
     let checkpoint = checkpoint_storage
         .get("recentchanges.rccontinue.frwiki")
         .await

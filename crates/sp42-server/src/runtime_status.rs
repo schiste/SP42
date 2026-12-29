@@ -1,4 +1,7 @@
 pub(crate) mod file_lock;
+mod poll_lock;
+
+pub(crate) use poll_lock::lock_poll;
 
 use std::time::Instant;
 

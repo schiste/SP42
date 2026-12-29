@@ -27,7 +27,7 @@ use crate::action_routes::{action_history_report, action_status_report};
 use crate::revision_artifacts::{fetch_revision_diff, fetch_revision_media_diff};
 use crate::runtime_adapters::BearerHttpClient;
 use crate::runtime_status::{
-    ServerHealthStatus, persisted_stream_status, runtime_storage_for, server_readiness,
+    ServerHealthStatus, lock_poll, persisted_stream_status, runtime_storage_for, server_readiness,
 };
 use crate::session_runtime::current_status;
 pub(crate) use crate::state::supervisor_snapshot_for_wiki;
@@ -294,30 +294,38 @@ async fn queue_state_from_recentchanges(
     client: &BearerHttpClient,
     public_context: &LiveOperatorPublicContextState,
 ) -> Result<LiveQueueState, String> {
-    let namespace_override = (!query.namespaces.is_empty()).then(|| query.namespaces.clone());
-    let mut backlog_runtime = BacklogRuntime::new(
-        config.clone(),
-        runtime_storage_for(state),
-        BacklogRuntimeConfig {
-            limit: query.limit,
-            include_bots: query.include_bots.is_enabled(),
-        },
-        format!("recentchanges.rccontinue.{wiki_id}"),
-    );
-    backlog_runtime
-        .initialize()
-        .await
-        .map_err(|_| "backlog runtime init failed".to_owned())?;
-    let uses_custom_filters = query.rccontinue.is_some()
-        || query.unpatrolled_only.is_enabled()
-        || !query.include_minor.is_enabled()
-        || !query.include_anonymous.is_enabled()
-        || !query.include_registered.is_enabled()
-        || !query.include_temporary.is_enabled()
-        || !query.include_new_pages.is_enabled()
-        || query.tag_filter.is_some()
-        || namespace_override.is_some();
-    let batch = if uses_custom_filters {
+    let runtime_config = BacklogRuntimeConfig {
+        limit: query.limit,
+        include_bots: query.include_bots.is_enabled(),
+    };
+    let key = format!("recentchanges.rccontinue.{wiki_id}");
+    let (batch, backlog_status) = if query.can_use_supervisor_snapshot() {
+        let storage = runtime_storage_for(state);
+        let _lease = lock_poll(&storage, wiki_id)
+            .await
+            .map_err(|_| "backlog runtime init failed".to_owned())?;
+        let mut runtime = BacklogRuntime::new(config.clone(), storage, runtime_config, key);
+        runtime
+            .initialize()
+            .await
+            .map_err(|_| "backlog runtime init failed".to_owned())?;
+        let batch = runtime.poll(client).await.map_err(|error| match error {
+            sp42_core::BacklogRuntimeError::Storage(_) => "backlog runtime apply failed".to_owned(),
+            sp42_core::BacklogRuntimeError::RecentChanges(reason) => {
+                format!("recentchanges fetch failed: {reason}")
+            }
+        })?;
+        (batch, runtime.status())
+    } else {
+        // Filtered or explicitly paginated requests have their own continuation.
+        // Never load, clear or advance the supervisor's authoritative cursor.
+        let mut runtime = BacklogRuntime::new(
+            config.clone(),
+            sp42_types::MemoryStorage::default(),
+            runtime_config,
+            key,
+        );
+        let namespace_override = (!query.namespaces.is_empty()).then(|| query.namespaces.clone());
         let batch = execute_recent_changes(
             client,
             config,
@@ -335,25 +343,12 @@ async fn queue_state_from_recentchanges(
         )
         .await
         .map_err(|error| format!("recentchanges fetch failed: {error}"))?;
-        backlog_runtime
+        runtime
             .apply_batch(&batch)
             .await
             .map_err(|_| "backlog runtime apply failed".to_owned())?;
-        batch
-    } else {
-        backlog_runtime
-            .poll(client)
-            .await
-            .map_err(|error| match error {
-                sp42_core::BacklogRuntimeError::Storage(_) => {
-                    "backlog runtime apply failed".to_owned()
-                }
-                sp42_core::BacklogRuntimeError::RecentChanges(reason) => {
-                    format!("recentchanges fetch failed: {reason}")
-                }
-            })?
+        (batch, runtime.status())
     };
-    let backlog_status = backlog_runtime.status();
     let queue = filter_live_operator_queue(
         build_ranked_queue_with_policy(
             batch.events.clone(),
@@ -564,8 +559,13 @@ pub(crate) fn build_live_operator_notes(
         );
     }
     notes.push(format!(
-        "Persistent backlog checkpoint={} next_continue={} total_events={} poll_count={}",
+        "Persistent backlog checkpoint={}{} next_continue={} total_events={} poll_count={}",
         backlog_status.checkpoint_key,
+        if query.can_use_supervisor_snapshot() {
+            ""
+        } else {
+            " unchanged by this request. Filtered batch"
+        },
         backlog_status.next_continue.as_deref().unwrap_or("none"),
         backlog_status.total_events,
         backlog_status.poll_count

@@ -78,6 +78,40 @@ fn assemble_snapshot(
     }
 }
 
+const DEV_AUTH_BOOTSTRAP: &str = "__SP42_DEV_AUTH_BOOTSTRAP__";
+const COORDINATION_ROOMS: &str = "__SP42_COORDINATION_ROOMS__";
+const RUNTIME_STATUS: &str = "__SP42_RUNTIME_STATUS__";
+const SERVER_DEBUG: &str = "__SP42_SERVER_DEBUG__";
+const BOOTSTRAP_ERRORS: &str = "__SP42_BOOTSTRAP_ERRORS__";
+
+/// Retire only session-dependent globals. PWA status belongs to the shell.
+pub(crate) fn clear_session_status() {
+    if let Some(window) = super::globals::browser_window() {
+        clear_status_properties(window.as_ref());
+    }
+}
+
+fn clear_status_properties(target: &js_sys::Object) {
+    for name in [
+        DEV_AUTH_BOOTSTRAP,
+        COORDINATION_ROOMS,
+        RUNTIME_STATUS,
+        SERVER_DEBUG,
+        BOOTSTRAP_ERRORS,
+    ] {
+        let key = name.into();
+        // Non-configurable properties can still be writable.
+        if !matches!(js_sys::Reflect::delete_property(target, &key), Ok(true))
+            && !matches!(
+                js_sys::Reflect::set(target, &key, &js_sys::Array::new()),
+                Ok(true)
+            )
+        {
+            super::console::warn("[SP42] Could not clear session diagnostics.");
+        }
+    }
+}
+
 #[must_use]
 pub fn bootstrap_status_sections(
     snapshot: &BrowserBootstrapSnapshot,
@@ -91,17 +125,17 @@ pub fn bootstrap_status_sections(
 
     let mut sections = vec![
         ("__SP42_PWA_STATUS__", pwa_lines),
-        ("__SP42_DEV_AUTH_BOOTSTRAP__", auth_lines),
+        (DEV_AUTH_BOOTSTRAP, auth_lines),
         (
-            "__SP42_COORDINATION_ROOMS__",
+            COORDINATION_ROOMS,
             coordination::coordination_snapshot_lines(&snapshot.coordination),
         ),
         (
-            "__SP42_RUNTIME_STATUS__",
+            RUNTIME_STATUS,
             debug::runtime_debug_status_lines(&snapshot.runtime),
         ),
         (
-            "__SP42_SERVER_DEBUG__",
+            SERVER_DEBUG,
             debug::server_debug_summary_lines(&snapshot.server_debug),
         ),
     ];
@@ -112,7 +146,7 @@ pub fn bootstrap_status_sections(
             .iter()
             .map(|error| public_bootstrap_error(error))
             .collect();
-        sections.push(("__SP42_BOOTSTRAP_ERRORS__", diagnostics));
+        sections.push((BOOTSTRAP_ERRORS, diagnostics));
     }
 
     sections
@@ -150,6 +184,29 @@ mod tests {
     };
     use sp42_reporting::ServerDebugSummary;
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn retiring_a_session_removes_diagnostics_without_touching_shell_configuration() {
+        let target = js_sys::Object::new();
+        let private = [
+            "__SP42_DEV_AUTH_BOOTSTRAP__",
+            "__SP42_COORDINATION_ROOMS__",
+            "__SP42_RUNTIME_STATUS__",
+            "__SP42_SERVER_DEBUG__",
+            "__SP42_BOOTSTRAP_ERRORS__",
+        ];
+        let public = ["__SP42_PWA_STATUS__", "__SP42_RUNTIME_CONFIG__"];
+        for key in private.into_iter().chain(public) {
+            assert!(js_sys::Reflect::set(&target, &key.into(), &"old".into()).unwrap());
+        }
+        super::clear_status_properties(&target);
+        for key in private {
+            assert!(!js_sys::Reflect::has(&target, &key.into()).unwrap());
+        }
+        for key in public {
+            assert!(js_sys::Reflect::has(&target, &key.into()).unwrap());
+        }
+    }
 
     #[wasm_bindgen_test]
     fn diagnostic_failures_keep_endpoint_order_and_successful_siblings() {

@@ -46,7 +46,6 @@ pub fn run_app() {
                 }
             }
             on_cleanup(platform::pwa::clear_listeners);
-            start_diagnostics();
             view! { <app::App /> }
         })
     });
@@ -66,7 +65,7 @@ fn mount_once<M: 'static>(mount: impl FnOnce() -> M) {
 #[cfg(target_arch = "wasm32")]
 fn on_page_hide(event: &web_sys::Event) {
     // A back/forward-cache restore resumes the same document without restarting Wasm.
-    if js_sys::Reflect::get(event, &"persisted".into()).is_ok_and(|value| value.is_truthy()) {
+    if persisted(event) {
         return;
     }
     if let Some(unmount) = UNMOUNT.take() {
@@ -75,12 +74,17 @@ fn on_page_hide(event: &web_sys::Event) {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn start_diagnostics() {
+fn persisted(event: &web_sys::Event) -> bool {
+    js_sys::Reflect::get(event, &"persisted".into()).is_ok_and(|value| value.is_truthy())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn start_diagnostics(reads: pages::concurrency::ReadSlot) {
     use crate::platform::bootstrap;
 
     // As with session reads, disposing the root cancels even a not-yet-polled
     // request. The task holds a ticket, not a strong reference to its owner.
-    let ticket = pages::concurrency::ReadSlot::new().begin();
+    let ticket = reads.begin();
     wasm_bindgen_futures::spawn_local(async move {
         let Some(snapshot) = ticket
             .run(bootstrap::collect_browser_bootstrap_snapshot())

@@ -10,6 +10,7 @@ use sp42_types::Rng;
 
 use super::config::{api_url, oauth_preview_config};
 mod session_order;
+pub(crate) use session_order::invalidate_session;
 use session_order::{Probe, SessionChange};
 
 #[cfg(target_arch = "wasm32")]
@@ -143,7 +144,11 @@ pub async fn fetch_auth_session() -> Result<AuthSession, String> {
     let probe = Probe::start()?;
     let bytes = session_bytes(&api_url(routes::AUTH_SESSION_PATH)).await?;
     let session: AuthSession = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-    probe.publish(session.csrf_token.as_deref())?;
+    probe.publish(if session.authenticated {
+        session.csrf_token.as_deref()
+    } else {
+        None
+    })?;
     Ok(session)
 }
 

@@ -321,6 +321,13 @@ pub(super) struct ScanReads {
 }
 
 impl ScanReads {
+    pub(super) fn with_budget(budget: BodyBudget) -> Self {
+        Self {
+            budget,
+            responses: PageLookups::default(),
+        }
+    }
+
     // These are public, headerless GETs. Share the raw result including misses
     // and transport failures. Select the cited page separately for each claim.
     async fn read<C: HttpClient + ?Sized>(

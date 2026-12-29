@@ -37,12 +37,12 @@ where
     completed.into_iter().map(|(_, result)| result).collect()
 }
 
-// Each phase drops its retained bodies before the next phase starts. Active
-// requests additionally need at most one response per in-flight slot.
+// Shared across the book and web lanes. Active requests additionally need
+// space for their in-flight bodies, bounded by the combined slot count.
 pub(super) const MAX_PREFETCH_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
-#[derive(Default)]
-pub(super) struct BodyBudget(std::sync::atomic::AtomicUsize);
+#[derive(Clone, Default)]
+pub(super) struct BodyBudget(Arc<std::sync::atomic::AtomicUsize>);
 
 impl BodyBudget {
     pub(super) fn reserve(&self, bytes: usize) -> bool {

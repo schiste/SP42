@@ -11,7 +11,7 @@ use sp42_ui::{
 
 use crate::components::ui_children;
 use crate::platform::auth::{
-    AuthSession, begin_login, bootstrap_dev_auth_session, fetch_auth_session, logout,
+    AuthSession, begin_login, bootstrap_local_session, fetch_auth_session, logout,
     save_local_credentials,
 };
 use crate::platform::config::{
@@ -201,12 +201,7 @@ fn LoginGate(session: AuthSession, refresh: Callback<()>) -> impl IntoView {
     // hard-gated to local mode server-side, so showing it in vps/desktop would
     // be a dead button that posts to a rejected endpoint. Codex review #90.
     let dev_bootstrap = Action::new_local(move |(): &()| async move {
-        let request = sp42_core::DevAuthBootstrapRequest {
-            username: String::new(),
-            scopes: Vec::new(),
-            expires_at_ms: None,
-        };
-        let _ = bootstrap_dev_auth_session(&request).await;
+        let _ = bootstrap_local_session().await;
         refresh.run(());
     });
     let secondary = if is_local_deployment() && session.local_token_available {

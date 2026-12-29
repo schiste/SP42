@@ -233,6 +233,17 @@ pub async fn fetch_dev_auth_bootstrap_status() -> Result<DevAuthBootstrapStatus,
     Ok(status)
 }
 
+/// Ask the bridge to use its configured local credentials and default scope.
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn bootstrap_local_session() -> Result<DevAuthSessionStatus, String> {
+    bootstrap_dev_auth_session(&DevAuthBootstrapRequest {
+        username: String::new(),
+        scopes: Vec::new(),
+        expires_at_ms: None,
+    })
+    .await
+}
+
 #[cfg(target_arch = "wasm32")]
 pub async fn bootstrap_dev_auth_session(
     request: &DevAuthBootstrapRequest,

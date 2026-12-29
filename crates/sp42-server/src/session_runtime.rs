@@ -5,12 +5,12 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header::COOKIE},
 };
 use sp42_core::{
-    DevAuthCapabilityReport, DevAuthSessionStatus, FlagState,
+    DevAuthCapabilityReport, DevAuthSessionStatus, FlagState, LocalOAuthConfigStatus,
+    LocalOAuthSourceReport,
     routes::{AUTH_LOGIN_PATH, AUTH_LOGOUT_PATH},
 };
 
 use crate::http_errors::{forbidden_error, unauthorized_error};
-use crate::runtime_status::DevAuthBootstrapStatus;
 use crate::state::{AppState, PendingOAuthLogin, SessionSnapshot, StoredSession};
 
 pub(crate) const SESSION_COOKIE_NAME: &str = "sp42_dev_session";
@@ -24,6 +24,15 @@ const SESSION_ABSOLUTE_TIMEOUT_MS: i64 = 8 * 60 * 60 * 1000;
 // enforces the finer sliding-idle policy; an idle-expired session just yields a
 // cookie the server rejects. Codex review #90.
 const SESSION_COOKIE_MAX_AGE_SECONDS: i64 = SESSION_ABSOLUTE_TIMEOUT_MS / 1000;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct DevAuthBootstrapStatus {
+    pub(crate) bootstrap_ready: bool,
+    pub(crate) oauth: LocalOAuthConfigStatus,
+    pub(crate) session: DevAuthSessionStatus,
+    pub(crate) source_path: Option<String>,
+    pub(crate) source_report: LocalOAuthSourceReport,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct OAuthSessionView {

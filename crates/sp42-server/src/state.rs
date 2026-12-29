@@ -6,16 +6,16 @@ use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
 use sp42_core::{
-    ActionExecutionLogEntry, ContentDiffReport, DevAuthCapabilityReport, RenderedHunkPreview,
-    ReviewSession, StructuredDiff, WikitextEditor,
+    ActionExecutionLogEntry, ContentDiffReport, DevAuthCapabilityReport, QueuedEdit,
+    RenderedHunkPreview, ReviewSession, StructuredDiff, WikitextEditor,
 };
+use sp42_live::LiveIngestionSupervisorStatus;
 use sp42_types::Clock;
 use sp42_wiki::WikiRegistry;
 use tokio::sync::{Notify, RwLock};
 
 use crate::coordination::CoordinationRegistry;
 use crate::deployment::DeploymentConfig;
-use crate::live_queue::IngestionSupervisorSnapshot;
 use crate::local_env::LocalOAuthConfig;
 use crate::wikimedia_capabilities::CapabilityProbeTargets;
 
@@ -26,6 +26,21 @@ pub(crate) type SharedIngestionSupervisor =
     Arc<RwLock<HashMap<String, IngestionSupervisorSnapshot>>>;
 pub(crate) type SharedRevisionArtifactCache = Arc<RwLock<HashMap<String, CachedRevisionArtifacts>>>;
 pub(crate) type SharedRenderedHunkCache = Arc<RwLock<HashMap<String, CachedRenderedHunkPreview>>>;
+
+#[derive(Debug, Clone)]
+pub(crate) struct IngestionSupervisorSnapshot {
+    pub(crate) status: LiveIngestionSupervisorStatus,
+    pub(crate) queue: Vec<QueuedEdit>,
+    pub(crate) next_continue: Option<String>,
+}
+
+pub(crate) async fn supervisor_snapshot_for_wiki(
+    state: &AppState,
+    wiki_id: &str,
+) -> Option<IngestionSupervisorSnapshot> {
+    let guard = state.ingestion_supervisor.read().await;
+    guard.get(wiki_id).cloned()
+}
 
 /// One stored session plus its poll wake-up channel. `notify_one` stores a
 /// permit when no poll is waiting, so feedback queued between an empty drain

@@ -1,12 +1,13 @@
+use super::queue_controller::VisibleQueue;
 use leptos::prelude::*;
-use sp42_core::{QueuedEdit, SessionActionKind};
+use sp42_core::SessionActionKind;
 
 pub(super) fn handle_patrol_keydown(
     event: leptos::ev::KeyboardEvent,
     submit_action: Callback<SessionActionKind>,
     set_skip_trigger: WriteSignal<bool>,
     selected_index: Memo<usize>,
-    queue: Memo<Vec<QueuedEdit>>,
+    queue: VisibleQueue,
     set_selected_rev_id: WriteSignal<Option<u64>>,
     set_show_backoffice: WriteSignal<bool>,
     set_show_help: WriteSignal<bool>,
@@ -20,22 +21,17 @@ pub(super) fn handle_patrol_keydown(
         "u" | "U" => submit_action.run(SessionActionKind::Undo),
         "p" | "P" => submit_action.run(SessionActionKind::Patrol),
         "s" | "S" => set_skip_trigger.set(true),
-        "ArrowUp" => {
+        key @ ("ArrowUp" | "ArrowDown") => {
             event.prevent_default();
-            let idx = selected_index.get();
-            let queue = queue.get();
-            if idx > 0 {
-                if let Some(prev) = queue.get(idx - 1) {
-                    set_selected_rev_id.set(Some(prev.event.rev_id));
-                }
-            }
-        }
-        "ArrowDown" => {
-            event.prevent_default();
-            let idx = selected_index.get();
-            let queue = queue.get();
-            if let Some(next) = queue.get(idx + 1) {
-                set_selected_rev_id.set(Some(next.event.rev_id));
+            let idx = selected_index.get_untracked();
+            let next = if key == "ArrowUp" {
+                idx.checked_sub(1)
+            } else {
+                idx.checked_add(1)
+            };
+            let rev = queue.with_untracked(|items| items.get(next?).map(|item| item.event.rev_id));
+            if let Some(rev_id) = rev {
+                set_selected_rev_id.set(Some(rev_id));
             }
         }
         "D" if event.ctrl_key() && event.shift_key() => {

@@ -23,7 +23,8 @@
 //! decision; SP42's article-side anchor is the use-site ordinal (ADR-0007 §2), not
 //! this offset, so a byte-offset convention is sufficient.
 
-use std::sync::LazyLock;
+use std::collections::HashSet;
+use std::sync::{LazyLock, OnceLock};
 
 use regex::Regex;
 use unicode_normalization::UnicodeNormalization;
@@ -41,6 +42,28 @@ const MAX_FRAGMENT_SPAN_CHARS: usize = 1500;
 static ELLIPSIS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\.\.\.|…|\[\s*…?\s*\.*\s*\]").expect("valid ellipsis regex"));
 
+/// Per verification only. Exact raw hits never allocate the normalized text or token list.
+pub(super) struct SourceLocator<'a> {
+    text: &'a str,
+    normalized: OnceLock<(String, Vec<usize>)>,
+    tokens: OnceLock<Vec<SourceToken>>,
+}
+
+impl<'a> SourceLocator<'a> {
+    pub(super) fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            normalized: OnceLock::new(),
+            tokens: OnceLock::new(),
+        }
+    }
+
+    fn normalized(&self) -> &(String, Vec<usize>) {
+        self.normalized
+            .get_or_init(|| normalize_with_map(self.text))
+    }
+}
+
 /// Locate `quote` verbatim within `source`, returning the byte offset of the match
 /// start in the original `source`, or `None` if it is not present.
 ///
@@ -49,30 +72,37 @@ static ELLIPSIS: LazyLock<Regex> =
 /// An empty/whitespace-only quote returns `None`.
 #[must_use]
 pub fn locate_quote(quote: &str, source: &str) -> Option<usize> {
-    let trimmed = quote.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
+    SourceLocator::new(source).exact(quote)
+}
 
-    // Fast path: the trimmed quote occurs verbatim in the raw source.
-    if let Some(byte_index) = source.find(trimmed) {
-        return Some(byte_index);
-    }
+impl SourceLocator<'_> {
+    pub(super) fn exact(&self, quote: &str) -> Option<usize> {
+        let source = self.text;
+        let trimmed = quote.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
 
-    // Normalized path: absorb whitespace / quote-style / NFC differences.
-    let normalized_quote = normalize_for_match(trimmed);
-    if normalized_quote.is_empty() {
-        return None;
-    }
-    let (normalized_source, offset_map) = normalize_with_map(source);
-    if let Some(byte_index) = normalized_source.find(&normalized_quote) {
-        let char_index = normalized_source[..byte_index].chars().count();
-        return offset_map.get(char_index).copied();
-    }
+        // Fast path: the trimmed quote occurs verbatim in the raw source.
+        if let Some(byte_index) = source.find(trimmed) {
+            return Some(byte_index);
+        }
 
-    // Multi-fragment fallback (SP42#25 layer 2): the model elided the middle of a passage
-    // with an ellipsis. Each fragment must locate verbatim, in order, within a bounded window.
-    locate_multi_fragment(trimmed, &normalized_source, &offset_map)
+        // Normalized path: absorb whitespace / quote-style / NFC differences.
+        let normalized_quote = normalize_for_match(trimmed);
+        if normalized_quote.is_empty() {
+            return None;
+        }
+        let (normalized_source, offset_map) = self.normalized();
+        if let Some(byte_index) = normalized_source.find(&normalized_quote) {
+            let char_index = normalized_source[..byte_index].chars().count();
+            return offset_map.get(char_index).copied();
+        }
+
+        // Multi-fragment fallback (SP42#25 layer 2): the model elided the middle of a passage
+        // with an ellipsis. Each fragment must locate verbatim, in order, within a bounded window.
+        locate_multi_fragment(trimmed, normalized_source, offset_map)
+    }
 }
 
 /// Locate an ellipsis-elided quote as ordered fragments: split on ellipsis, require each
@@ -102,17 +132,15 @@ fn locate_multi_fragment(
             .get(search_from..)?
             .find(fragment.as_str())?;
         let byte_index = search_from + relative;
-        let start_char = normalized_source[..byte_index].chars().count();
-        first_char.get_or_insert(start_char);
+        let start_char = last_end_char + normalized_source[search_from..byte_index].chars().count();
+        let first = *first_char.get_or_insert(start_char);
         last_end_char = start_char + fragment.chars().count();
+        if last_end_char - first > MAX_FRAGMENT_SPAN_CHARS {
+            return None;
+        }
         search_from = byte_index + fragment.len();
     }
-
-    let first = first_char?;
-    if last_end_char.saturating_sub(first) > MAX_FRAGMENT_SPAN_CHARS {
-        return None;
-    }
-    offset_map.get(first).copied()
+    offset_map.get(first_char?).copied()
 }
 
 /// Minimum cleaned quote tokens before the fuzzy path may fire (SP42#25 layer 5): short
@@ -161,77 +189,104 @@ struct SourceToken {
 /// The returned span is the source's own text; the model's wording is discarded.
 #[must_use]
 pub fn locate_quote_fuzzy(quote: &str, source: &str) -> Option<FuzzyLocate> {
-    let normalized_quote = normalize_for_match(quote.trim());
-    let quote_tokens: Vec<String> = normalized_quote
-        .split(' ')
-        .map(clean_token)
-        .filter(|token| !token.is_empty())
-        .collect();
-    if quote_tokens.len() < MIN_FUZZY_TOKENS {
-        return None;
-    }
+    SourceLocator::new(source).fuzzy(quote)
+}
 
-    let (normalized_source, offset_map) = normalize_with_map(source);
-    let source_tokens = tokenize_source(&normalized_source);
-    if source_tokens.is_empty() {
-        return None;
-    }
-
-    let load_bearing: Vec<&String> = quote_tokens
-        .iter()
-        .filter(|token| token.chars().any(|ch| ch.is_ascii_digit()))
-        .collect();
-    let anchors = anchor_tokens(&quote_tokens);
-    if anchors.is_empty() {
-        return None;
-    }
-
-    // Examine a bounded window of source tokens around every anchor occurrence.
-    let radius = quote_tokens.len() + 2;
-    let mut best: Option<(usize, usize, usize)> = None; // (matched, first_token, last_token)
-    let mut windows = 0usize;
-    for (index, token) in source_tokens.iter().enumerate() {
-        if !anchors.contains(&token.cleaned.as_str()) {
-            continue;
+impl SourceLocator<'_> {
+    pub(super) fn fuzzy(&self, quote: &str) -> Option<FuzzyLocate> {
+        let source = self.text;
+        let normalized_quote = normalize_for_match(quote.trim());
+        let quote_tokens: Vec<String> = normalized_quote
+            .split(' ')
+            .map(clean_token)
+            .filter(|token| !token.is_empty())
+            .collect();
+        if quote_tokens.len() < MIN_FUZZY_TOKENS {
+            return None;
         }
-        windows += 1;
-        if windows > MAX_FUZZY_WINDOWS {
-            break;
+
+        let (normalized_source, offset_map) = self.normalized();
+        let source_tokens = self
+            .tokens
+            .get_or_init(|| tokenize_source(normalized_source));
+        if source_tokens.is_empty() {
+            return None;
         }
-        let window_start = index.saturating_sub(radius);
-        let window_end = (index + radius + 1).min(source_tokens.len());
-        let window = &source_tokens[window_start..window_end];
-        if let Some((matched, first, last)) = lcs_match(&quote_tokens, window) {
-            let candidate = (matched, window_start + first, window_start + last);
-            if best.is_none_or(|(best_matched, _, _)| matched > best_matched) {
-                best = Some(candidate);
+
+        let load_bearing: Vec<&String> = quote_tokens
+            .iter()
+            .filter(|token| token.chars().any(|ch| ch.is_ascii_digit()))
+            .collect();
+        let anchors = anchor_tokens(&quote_tokens);
+        if anchors.is_empty() {
+            return None;
+        }
+
+        // Examine a bounded window of source tokens around every anchor occurrence.
+        let radius = quote_tokens.len() + 2;
+        let mut best: Option<(usize, usize, usize)> = None; // (matched, first_token, last_token)
+        let mut windows = 0usize;
+        let mut previous = None;
+        let mut row = Vec::new();
+        for (index, token) in source_tokens.iter().enumerate() {
+            if !anchors.contains(&token.cleaned.as_str()) {
+                continue;
+            }
+            windows += 1;
+            if windows > MAX_FUZZY_WINDOWS {
+                break;
+            }
+            let window_start = index.saturating_sub(radius);
+            let window_end = (index + radius + 1).min(source_tokens.len());
+            let window = &source_tokens[window_start..window_end];
+            // Count even repeated clamped windows towards the original anchor budget.
+            if previous == Some((window_start, window_end))
+                || best.is_some_and(|(score, _, _)| window.len() <= score)
+                || window.len() * FUZZY_THRESHOLD_DEN < quote_tokens.len() * FUZZY_THRESHOLD_NUM
+            {
+                continue;
+            }
+            previous = Some((window_start, window_end));
+            if let Some((matched, first, last)) = lcs_match(&quote_tokens, window, &mut row) {
+                let candidate = (matched, window_start + first, window_start + last);
+                if best.is_none_or(|(best_matched, _, _)| matched > best_matched) {
+                    best = Some(candidate);
+                    if matched == quote_tokens.len() {
+                        break;
+                    }
+                }
             }
         }
-    }
 
-    let (matched, first_token, last_token) = best?;
-    if matched * FUZZY_THRESHOLD_DEN < quote_tokens.len() * FUZZY_THRESHOLD_NUM {
-        return None;
-    }
-    // Load-bearing tokens must occur exactly inside the matched span itself.
-    let span_tokens = &source_tokens[first_token..=last_token];
-    if !load_bearing
-        .iter()
-        .all(|needed| span_tokens.iter().any(|token| token.cleaned == **needed))
-    {
-        return None;
-    }
+        let (matched, first_token, last_token) = best?;
+        if matched * FUZZY_THRESHOLD_DEN < quote_tokens.len() * FUZZY_THRESHOLD_NUM {
+            return None;
+        }
+        // Load-bearing tokens must occur exactly inside the matched span itself.
+        if !load_bearing.is_empty() {
+            let span: HashSet<_> = source_tokens[first_token..=last_token]
+                .iter()
+                .map(|token| token.cleaned.as_str())
+                .collect();
+            if !load_bearing
+                .iter()
+                .all(|needed| span.contains(needed.as_str()))
+            {
+                return None;
+            }
+        }
 
-    let start_char = source_tokens[first_token].start_char;
-    let end_char = source_tokens[last_token].end_char;
-    let start_byte = offset_map.get(start_char).copied()?;
-    let end_byte = offset_map.get(end_char).copied().unwrap_or(source.len());
-    Some(FuzzyLocate {
-        offset: start_byte,
-        span: source[start_byte..end_byte].trim_end().to_string(),
-        matched_tokens: u32::try_from(matched).unwrap_or(u32::MAX),
-        quote_tokens: u32::try_from(quote_tokens.len()).unwrap_or(u32::MAX),
-    })
+        let start_char = source_tokens[first_token].start_char;
+        let end_char = source_tokens[last_token].end_char;
+        let start_byte = offset_map.get(start_char).copied()?;
+        let end_byte = offset_map.get(end_char).copied().unwrap_or(source.len());
+        Some(FuzzyLocate {
+            offset: start_byte,
+            span: source[start_byte..end_byte].trim_end().to_string(),
+            matched_tokens: u32::try_from(matched).unwrap_or(u32::MAX),
+            quote_tokens: u32::try_from(quote_tokens.len()).unwrap_or(u32::MAX),
+        })
+    }
 }
 
 /// Strip leading/trailing punctuation from a normalized token, so `"study,"` and
@@ -277,60 +332,63 @@ fn tokenize_source(normalized_source: &str) -> Vec<SourceToken> {
     tokens
 }
 
-/// Anchor tokens for candidate-window generation: every digit-bearing token plus the
-/// three longest tokens of at least five chars. A window is only ever opened where one of
-/// these occurs verbatim in the source.
+/// The three longest eligible tokens in stable order, including duplicates.
 fn anchor_tokens(quote_tokens: &[String]) -> Vec<&str> {
-    let mut anchors: Vec<&str> = quote_tokens
-        .iter()
-        .filter(|token| token.chars().count() >= 5 || token.chars().any(|ch| ch.is_ascii_digit()))
-        .map(String::as_str)
-        .collect();
-    anchors.sort_by_key(|token| std::cmp::Reverse(token.chars().count()));
-    anchors.truncate(3);
-    anchors
+    let mut top = Vec::with_capacity(4);
+    for token in quote_tokens {
+        let len = token.chars().count();
+        if len >= 5 || token.chars().any(|ch| ch.is_ascii_digit()) {
+            let at = top.partition_point(|&(n, _)| n >= len);
+            if at < 3 {
+                top.insert(at, (len, token.as_str()));
+                top.truncate(3);
+            }
+        }
+    }
+    top.into_iter().map(|(_, token)| token).collect()
 }
 
-/// Longest common subsequence of `quote_tokens` within `window`, returning the matched
-/// count plus the window indices of the first and last matched tokens, or `None` when
-/// nothing matches. Order is enforced by construction — shuffled tokens do not count.
-fn lcs_match(quote_tokens: &[String], window: &[SourceToken]) -> Option<(usize, usize, usize)> {
-    let rows = quote_tokens.len();
-    let cols = window.len();
-    let mut table = vec![0usize; (rows + 1) * (cols + 1)];
-    let at = |row: usize, col: usize| row * (cols + 1) + col;
-    for row in 1..=rows {
-        for col in 1..=cols {
-            table[at(row, col)] = if quote_tokens[row - 1] == window[col - 1].cleaned {
-                table[at(row - 1, col - 1)] + 1
+#[derive(Clone, Copy, Default)]
+struct MatchSpan {
+    count: usize,
+    first: usize,
+    last: usize,
+}
+
+/// Carry the endpoints that a full matrix backtrace would visit. On mismatch
+/// ties prefer the preceding quote row, so duplicate tokens keep their offsets.
+fn lcs_match(
+    quote_tokens: &[String],
+    window: &[SourceToken],
+    row: &mut Vec<MatchSpan>,
+) -> Option<(usize, usize, usize)> {
+    row.clear();
+    row.resize(window.len() + 1, MatchSpan::default());
+    for quote in quote_tokens {
+        let mut diagonal = MatchSpan::default();
+        for (index, token) in window.iter().enumerate() {
+            let up = row[index + 1];
+            let left = row[index];
+            row[index + 1] = if *quote == token.cleaned {
+                MatchSpan {
+                    count: diagonal.count + 1,
+                    first: if diagonal.count == 0 {
+                        index
+                    } else {
+                        diagonal.first
+                    },
+                    last: index,
+                }
+            } else if up.count >= left.count {
+                up
             } else {
-                table[at(row - 1, col)].max(table[at(row, col - 1)])
+                left
             };
+            diagonal = up;
         }
     }
-    let matched = table[at(rows, cols)];
-    if matched == 0 {
-        return None;
-    }
-    // Backtrack for the window range that the match actually spans.
-    let (mut row, mut col) = (rows, cols);
-    let mut first: Option<usize> = None;
-    let mut last: Option<usize> = None;
-    while row > 0 && col > 0 {
-        if quote_tokens[row - 1] == window[col - 1].cleaned
-            && table[at(row, col)] == table[at(row - 1, col - 1)] + 1
-        {
-            first = Some(col - 1);
-            last = last.or(Some(col - 1));
-            row -= 1;
-            col -= 1;
-        } else if table[at(row - 1, col)] >= table[at(row, col - 1)] {
-            row -= 1;
-        } else {
-            col -= 1;
-        }
-    }
-    Some((matched, first?, last?))
+    let span = row.last()?;
+    (span.count > 0).then_some((span.count, span.first, span.last))
 }
 
 /// Fold a typographic quote or dash character to its ASCII equivalent; all other
@@ -438,6 +496,9 @@ fn normalize_with_map(source: &str) -> (String, Vec<usize>) {
 
     (text, map)
 }
+
+#[cfg(test)]
+mod span_tests;
 
 #[cfg(test)]
 mod tests {

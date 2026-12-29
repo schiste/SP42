@@ -1,6 +1,7 @@
 //! OAuth 2 and PKCE helpers shared by browser-oriented targets.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -25,7 +26,7 @@ pub struct OAuthClientConfig {
     pub scopes: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OAuthTokenResponse {
     pub access_token: String,
     pub token_type: String,
@@ -34,7 +35,16 @@ pub struct OAuthTokenResponse {
     pub scope: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl fmt::Debug for OAuthTokenResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuthTokenResponse")
+            .field("expires_in", &self.expires_in)
+            .field("has_refresh_token", &self.refresh_token.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct OAuthLaunchContext {
     pub state: String,
     pub verifier: String,
@@ -42,7 +52,13 @@ pub struct OAuthLaunchContext {
     pub authorization_url: Url,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl fmt::Debug for OAuthLaunchContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuthLaunchContext").finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub enum OAuthCallback {
     AuthorizationCode {
         code: String,
@@ -53,6 +69,16 @@ pub enum OAuthCallback {
         error_description: Option<String>,
         state: Option<String>,
     },
+}
+
+impl fmt::Debug for OAuthCallback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let variant = match self {
+            Self::AuthorizationCode { .. } => "AuthorizationCode",
+            Self::AuthorizationError { .. } => "AuthorizationError",
+        };
+        f.debug_struct(variant).finish_non_exhaustive()
+    }
 }
 
 /// Validate a PKCE code verifier according to the RFC length and character set.
@@ -321,6 +347,39 @@ mod tests {
                 .expect("redirect url should parse"),
             scopes: vec!["basic".to_string(), "patrol".to_string()],
         }
+    }
+
+    #[test]
+    fn debug_omits_oauth_secrets_without_changing_token_json() {
+        let wire = serde_json::json!({
+            "access_token": "access-sentinel",
+            "refresh_token": "refresh-sentinel",
+            "expires_in": 300,
+            "token_type": "Bearer",
+            "scope": "basic"
+        });
+        let response: super::OAuthTokenResponse =
+            serde_json::from_value(wire.clone()).expect("token response");
+        let launch = super::OAuthLaunchContext {
+            state: "state-sentinel".to_string(),
+            verifier: "verifier-sentinel".to_string(),
+            challenge: "challenge-sentinel".to_string(),
+            authorization_url: Url::parse("https://example.org/?state=url-sentinel").expect("URL"),
+        };
+        let success = parse_callback_query("code=code-sentinel&state=state-sentinel")
+            .expect("authorization code");
+        let failure = parse_callback_query(
+            "error=error-sentinel&error_description=description-sentinel&state=state-sentinel",
+        )
+        .expect("authorization failure");
+
+        let exchange = (&response, &launch, &success, &failure);
+        assert!(!format!("{exchange:?}").contains("sentinel"));
+        assert!(!format!("{exchange:#?}").contains("sentinel"));
+        assert_eq!(
+            serde_json::to_value(response).expect("token response"),
+            wire
+        );
     }
 
     #[test]

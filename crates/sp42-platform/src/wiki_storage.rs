@@ -1,6 +1,7 @@
 //! Shared conventions for storing SP42 public state on-wiki.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -130,7 +131,7 @@ pub struct WikiStorageLoadedDocument {
     pub envelope: Option<WikiStoragePayloadEnvelope>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct WikiStorageWriteRequest {
     pub document: WikiStorageDocument,
     #[serde(default)]
@@ -144,6 +145,16 @@ pub struct WikiStorageWriteRequest {
     pub create_only: FlagState,
     pub minor: FlagState,
     pub summary: Option<String>,
+}
+
+impl fmt::Debug for WikiStorageWriteRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WikiStorageWriteRequest")
+            .field("baserevid", &self.baserevid)
+            .field("create_only", &self.create_only)
+            .field("minor", &self.minor)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -862,6 +873,28 @@ mod tests {
             training_dataset_slugs: vec!["main".to_string()],
             audit_period_slugs: vec!["2026-03".to_string()],
         }
+    }
+
+    #[test]
+    fn debug_omits_storage_credentials_without_changing_write_json() {
+        let plan = build_wiki_storage_plan(&WikiStorageConfig::default(), &sample_input());
+        let request = WikiStorageWriteRequest {
+            document: plan.personal_root,
+            human_summary: vec![],
+            data: json!({"note": "note-sentinel"}),
+            token: "token-sentinel".to_string(),
+            baserevid: Some(10),
+            tags: vec![],
+            watchlist: None,
+            create_only: FlagState::Disabled,
+            minor: FlagState::Disabled,
+            summary: None,
+        };
+        assert!(!format!("{request:?}").contains("sentinel"));
+        assert!(!format!("{request:#?}").contains("sentinel"));
+        let wire = serde_json::to_value(&request).expect("write request");
+        assert_eq!(wire["token"], "token-sentinel");
+        assert_eq!(wire["data"]["note"], "note-sentinel");
     }
 
     #[test]

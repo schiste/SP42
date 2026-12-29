@@ -2441,6 +2441,84 @@ async fn selected_missing_pair_is_read_once_alongside_risk() {
 }
 
 #[tokio::test]
+async fn entity_labels_are_requested_once_by_content_only_with_raw_id_fallback() {
+    use crate::revision_artifacts::{
+        fetch_revision_content_diff_by_ids, fetch_revision_diff_by_ids,
+        fetch_revision_media_diff_by_ids,
+    };
+    let state = test_state();
+    let revisions = Arc::new(AtomicU64::new(0));
+    let labels = Arc::new(AtomicU64::new(0));
+    let reads = revisions.clone();
+    let lookups = labels.clone();
+    let app = Router::new().fallback(
+        move |axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>| {
+            let reads = reads.clone();
+            let lookups = lookups.clone();
+            async move {
+                if query["action"] == "wbgetentities" {
+                    assert_eq!(query["ids"], "P31");
+                    assert_eq!(query["props"], "labels");
+                    if lookups.fetch_add(1, Ordering::SeqCst) != 0 {
+                        return (StatusCode::FORBIDDEN, Json(serde_json::Value::Null));
+                    }
+                    return (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "entities":{"P31":{"labels":{"en":{"value":"instance of"}}}}
+                        })),
+                    );
+                }
+                reads.fetch_add(1, Ordering::SeqCst);
+                let content = serde_json::json!({
+                    "id":"Q42", "claims":{"P31":[{"mainsnak":{"snaktype":"novalue"}}]}
+                });
+                let revision = serde_json::json!({
+                    "revid":query["revids"].parse::<u64>().unwrap(),
+                    "slots":{"main":{"contentmodel":"wikibase-item","content":content.to_string()}}
+                });
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "query":{"pages":[{"revisions":[revision]}]}
+                    })),
+                )
+            }
+        },
+    );
+    let (url, _server) = spawn_test_server(app).await;
+    let mut config = state.wiki_registry.default_config();
+    config.api_url = format!("{url}/api").parse().unwrap();
+    assert!(
+        fetch_revision_diff_by_ids(&state, "fixture", &config, 1, 0)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        fetch_revision_media_diff_by_ids(&state, "fixture", &config, 1, 0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(labels.load(Ordering::SeqCst), 0);
+    let read = |rev| fetch_revision_content_diff_by_ids(&state, "fixture", &config, rev, 0);
+    let (first, second) = tokio::join!(read(1), read(1));
+    assert_eq!(first, second);
+    let Some(sp42_core::ContentDiffReport::Entity { diff }) = first.unwrap() else {
+        panic!("expected an entity report");
+    };
+    assert!(diff.sections[0].rows[0].text.contains("instance of"));
+    assert_eq!(revisions.load(Ordering::SeqCst), 1);
+    assert_eq!(labels.load(Ordering::SeqCst), 1);
+    let Some(sp42_core::ContentDiffReport::Entity { diff }) = read(2).await.unwrap() else {
+        panic!("failed label lookup must still return an entity report");
+    };
+    assert!(diff.sections[0].rows[0].text.contains("P31"));
+    assert_eq!(labels.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn rendered_hunk_requests_overlap_and_keep_revision_order() {
     let state = test_state();
     let barrier = Arc::new(tokio::sync::Barrier::new(2));

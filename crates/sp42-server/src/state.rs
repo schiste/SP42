@@ -6,13 +6,13 @@ use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
 use sp42_core::{
-    ActionExecutionLogEntry, ContentDiffReport, DevAuthCapabilityReport, QueuedEdit,
+    ActionExecutionLogEntry, DevAuthCapabilityReport, EntityDiff, EntityDiffReport, QueuedEdit,
     RenderedHunkPreview, ReviewSession, StructuredDiff, WikitextEditor,
 };
 use sp42_live::LiveIngestionSupervisorStatus;
 use sp42_types::Clock;
 use sp42_wiki::WikiRegistry;
-use tokio::sync::{Notify, RwLock};
+use tokio::sync::{Mutex, Notify, RwLock};
 
 use crate::coordination::CoordinationRegistry;
 use crate::deployment::DeploymentConfig;
@@ -24,7 +24,8 @@ pub(crate) type SharedCapabilityCache = Arc<RwLock<Option<CachedCapabilityReport
 pub(crate) type SharedPendingOAuthLogins = Arc<RwLock<HashMap<String, PendingOAuthLogin>>>;
 pub(crate) type SharedIngestionSupervisor =
     Arc<RwLock<HashMap<String, IngestionSupervisorSnapshot>>>;
-pub(crate) type SharedRevisionArtifactCache = Arc<RwLock<HashMap<String, CachedRevisionArtifacts>>>;
+pub(crate) type SharedRevisionArtifactCache =
+    Arc<RwLock<HashMap<String, Arc<CachedRevisionArtifacts>>>>;
 pub(crate) type SharedRenderedHunkCache = Arc<RwLock<HashMap<String, CachedRenderedHunkPreview>>>;
 
 #[derive(Debug, Clone)]
@@ -57,16 +58,20 @@ pub(crate) type SharedReviewSessions = Arc<RwLock<HashMap<String, ReviewSessionE
 pub(crate) struct RevisionArtifacts {
     pub(crate) diff: StructuredDiff,
     pub(crate) media_diff: Option<sp42_core::MediaDiffReport>,
-    /// The content-model-routed diff with resolved labels, when the pair
-    /// routed to the entity path (ADR-0016 Decision 4). `None` for wikitext
-    /// pairs, whose consumers stay on `diff` untouched.
-    pub(crate) content_diff: Option<ContentDiffReport>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct CachedRevisionArtifacts {
     pub(crate) fetched_at_ms: i64,
     pub(crate) artifacts: RevisionArtifacts,
+    pub(crate) entity: Option<Mutex<CachedEntity>>,
+}
+
+/// Retain only the rendered report once the content endpoint requests it.
+#[derive(Debug)]
+pub(crate) enum CachedEntity {
+    Pending(Box<EntityDiff>),
+    Ready(EntityDiffReport),
 }
 
 #[derive(Debug, Clone)]

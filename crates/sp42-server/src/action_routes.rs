@@ -59,13 +59,11 @@ pub(crate) async fn post_execute_action(
         ));
     };
     validate_csrf_header(&headers, &session)?;
+    validate_action_request(&payload)?;
 
     let capabilities =
         capability_report_for_session(&state, &session, &payload.wiki_id, false).await;
-    validate_action_request(&payload, &capabilities)?;
-    if matches!(payload.kind, SessionActionKind::Undo) && payload.undo_after_rev_id.is_none() {
-        return Err(invalid_payload("undo_after_rev_id is required for undo"));
-    }
+    authorize_action(payload.kind, &capabilities)?;
     let config = config_for_state_wiki(&state, &payload.wiki_id)?;
     let client = BearerHttpClient::new(state.http_client.clone(), session.access_token.clone());
     let executed_at_ms = state.clock.now_ms();
@@ -993,30 +991,29 @@ fn action_shell_feedback(
     feedback
 }
 
-/// Validate a Patrol request: reject a present-but-empty batch (which would
-/// otherwise index `rev_ids[0]` on an empty Vec and panic in
-/// `execute_session_action`) and require the patrol capability. A missing
-/// `batch_rev_ids` is fine — it falls back to the single `rev_id`.
-fn validate_patrol_request(
-    payload: &SessionActionExecutionRequest,
-    capabilities: &DevAuthCapabilityReport,
+pub(crate) fn authorize_action(
+    kind: SessionActionKind,
+    report: &DevAuthCapabilityReport,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
-    if payload.batch_rev_ids.as_ref().is_some_and(Vec::is_empty) {
-        return Err(invalid_payload(
-            "batch_rev_ids must be non-empty when present",
-        ));
-    }
-    if !capabilities.capabilities.moderation.can_patrol {
-        return Err(forbidden_error(
-            "The authenticated session does not currently have patrol capability on this wiki.",
-        ));
+    let capabilities = &report.capabilities;
+    let (allowed, permission) = match kind {
+        SessionActionKind::Rollback => (capabilities.moderation.can_rollback, "rollback"),
+        SessionActionKind::Patrol => (capabilities.moderation.can_patrol, "patrol"),
+        SessionActionKind::Undo => (capabilities.editing.can_undo, "undo"),
+        SessionActionKind::TagCitationNeeded
+        | SessionActionKind::InlineEdit
+        | SessionActionKind::FlagCitation => (capabilities.editing.can_edit, "edit"),
+    };
+    if !allowed {
+        return Err(forbidden_error(&format!(
+            "The authenticated session does not currently have {permission} capability on this wiki."
+        )));
     }
     Ok(())
 }
 
 pub(crate) fn validate_action_request(
     payload: &SessionActionExecutionRequest,
-    capabilities: &DevAuthCapabilityReport,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
     if payload.wiki_id.trim().is_empty() {
         return Err(invalid_payload("wiki_id is required"));
@@ -1033,23 +1030,33 @@ pub(crate) fn validate_action_request(
             if payload.target_user.as_deref().is_none_or(str::is_empty) {
                 return Err(invalid_payload("target_user is required for rollback"));
             }
-            if !capabilities.capabilities.moderation.can_rollback {
-                return Err(forbidden_error(
-                    "The authenticated session does not currently have rollback capability on this wiki.",
-                ));
+        }
+        SessionActionKind::Patrol => {
+            // Validate the entire batch before a single patrol can be written.
+            // A missing batch uses the already-checked rev_id.
+            if let Some(ids) = &payload.batch_rev_ids {
+                if ids.is_empty() {
+                    return Err(invalid_payload(
+                        "batch_rev_ids must be non-empty when present",
+                    ));
+                }
+                if ids.contains(&0) {
+                    return Err(invalid_payload(
+                        "batch_rev_ids must contain only non-zero revision IDs",
+                    ));
+                }
             }
         }
-        SessionActionKind::Patrol => validate_patrol_request(payload, capabilities)?,
         SessionActionKind::Undo => {
             if payload.title.as_deref().is_none_or(str::is_empty) {
                 return Err(invalid_payload("title is required for undo"));
             }
-            if payload.undo_after_rev_id.is_none() {
+            let Some(after) = payload.undo_after_rev_id else {
                 return Err(invalid_payload("undo_after_rev_id is required for undo"));
-            }
-            if !capabilities.capabilities.editing.can_undo {
-                return Err(forbidden_error(
-                    "The authenticated session does not currently have undo capability on this wiki.",
+            };
+            if after == 0 || after >= payload.rev_id {
+                return Err(invalid_payload(
+                    "undo_after_rev_id must be non-zero and older than rev_id",
                 ));
             }
         }
@@ -1065,11 +1072,6 @@ pub(crate) fn validate_action_request(
             if payload.node_locator.is_some() {
                 return Err(invalid_payload(
                     "node_locator is not supported for citation tagging",
-                ));
-            }
-            if !capabilities.capabilities.editing.can_edit {
-                return Err(forbidden_error(
-                    "The authenticated session does not currently have edit capability on this wiki.",
                 ));
             }
         }
@@ -1098,13 +1100,8 @@ pub(crate) fn validate_action_request(
                     }
                 }
             }
-            if !capabilities.capabilities.editing.can_edit {
-                return Err(forbidden_error(
-                    "The authenticated session does not currently have edit capability on this wiki.",
-                ));
-            }
         }
-        SessionActionKind::FlagCitation => validate_flag_citation_payload(payload, capabilities)?,
+        SessionActionKind::FlagCitation => validate_flag_citation_payload(payload)?,
     }
 
     Ok(())
@@ -1112,7 +1109,6 @@ pub(crate) fn validate_action_request(
 
 fn validate_flag_citation_payload(
     payload: &SessionActionExecutionRequest,
-    capabilities: &DevAuthCapabilityReport,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
     if payload.title.as_deref().is_none_or(str::is_empty) {
         return Err(invalid_payload("title is required for flag citation"));
@@ -1130,11 +1126,6 @@ fn validate_flag_citation_payload(
     if payload.node_locator.is_some() {
         return Err(invalid_payload(
             "node_locator is not supported for flag citation",
-        ));
-    }
-    if !capabilities.capabilities.editing.can_edit {
-        return Err(forbidden_error(
-            "The authenticated session does not currently have edit capability on this wiki.",
         ));
     }
     Ok(())

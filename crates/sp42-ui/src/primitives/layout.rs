@@ -995,6 +995,7 @@ pub use action_bar_shell as ActionBarShell;
 pub struct SplitWorkAreaProps {
     primary: Children,
     aside: Option<Children>,
+    visible: State,
 }
 
 impl SplitWorkAreaProps {
@@ -1003,6 +1004,7 @@ impl SplitWorkAreaProps {
         Self {
             primary,
             aside: None,
+            visible: State::Static(true),
         }
     }
 
@@ -1011,26 +1013,28 @@ impl SplitWorkAreaProps {
         self.aside = Some(aside);
         self
     }
+    /// Keep the primary editor mounted when the inspector opens or closes.
+    #[must_use]
+    pub fn with_aside_visible(mut self, visible: Signal<bool>) -> Self {
+        self.visible = State::Signal(visible);
+        self
+    }
 }
 
 #[must_use]
 pub fn split_work_area(props: SplitWorkAreaProps) -> impl IntoView {
     let primary = props.primary;
     let has_aside = props.aside.is_some();
-    let class_name = class_names(&[
-        "sp42-split-work-area",
-        if has_aside {
-            "sp42-split-work-area-with-aside"
-        } else {
-            ""
-        },
-    ]);
-    let aside = props
-        .aside
-        .map(|aside| view! { <aside class="sp42-split-work-aside">{aside()}</aside> }.into_any());
+    let visible = move || has_aside && props.visible.get();
+    let aside = props.aside.map(|aside| {
+        view! {
+            <aside class="sp42-split-work-aside" hidden=move || !visible()>{aside()}</aside>
+        }
+        .into_any()
+    });
 
     view! {
-        <div class=class_name>
+        <div class="sp42-split-work-area" class:sp42-split-work-area-with-aside=visible>
             <div class="sp42-split-work-primary">{primary()}</div>
             {aside}
         </div>

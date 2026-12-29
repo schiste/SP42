@@ -639,6 +639,7 @@ pub struct ResultDisclosureProps {
     children: Children,
     tone: Tone,
     open: State,
+    defer: bool,
 }
 
 impl ResultDisclosureProps {
@@ -649,6 +650,7 @@ impl ResultDisclosureProps {
             children,
             tone: Tone::default(),
             open: State::default(),
+            defer: false,
         }
     }
 
@@ -663,6 +665,13 @@ impl ResultDisclosureProps {
         self.open = open.into();
         self
     }
+    /// Only mount an initially collapsed body on its first toggle. Keep it
+    /// mounted afterwards so closing the disclosure cannot discard a draft.
+    #[must_use]
+    pub const fn defer_body(mut self) -> Self {
+        self.defer = true;
+        self
+    }
 }
 
 #[must_use]
@@ -670,14 +679,33 @@ pub fn result_disclosure(props: ResultDisclosureProps) -> impl IntoView {
     let summary = props.summary;
     let children = props.children;
     let open = props.open;
+    let (wake, body) = if props.defer && !untrack(|| open.get()) {
+        let ready = RwSignal::new(false);
+        let pending = StoredValue::new_local(Some(children));
+        let body = move || {
+            ready
+                .get()
+                .then(|| pending.try_update_value(Option::take).flatten())
+                .flatten()
+                .map(|render| render())
+        };
+        (Some(ready), body.into_any())
+    } else {
+        (None, children())
+    };
 
     view! {
         <details
             class=class_names(&["sp42-result-disclosure", result_tone_class_name(props.tone)])
             open=move || open.get()
+            on:toggle=move |_| {
+                if let Some(ready) = wake && !ready.get_untracked() {
+                    ready.set(true);
+                }
+            }
         >
             <summary>{summary()}</summary>
-            <div class="sp42-result-disclosure-body">{children()}</div>
+            <div class="sp42-result-disclosure-body">{body}</div>
         </details>
     }
 }

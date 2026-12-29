@@ -3,6 +3,11 @@ use sp42_core::{ArticleInventory, routes};
 #[cfg(target_arch = "wasm32")]
 use super::http::get_json;
 
+/// Load the current inventory for an article on the selected wiki.
+///
+/// # Errors
+///
+/// Returns an error if the request fails or the response is not a valid article inventory.
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_article_inventory(
     wiki_id: &str,

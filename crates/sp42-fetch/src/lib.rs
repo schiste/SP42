@@ -14,11 +14,13 @@
 //! connection allowed by the resolver and markup allowed by the sanitizer are
 //! the same trust boundary, and neither is useful without the other.
 
+mod body;
 mod client;
 mod config;
 mod html;
 mod resolver;
 
+pub use body::{AUTH_BODY_BYTES, DOCUMENT_BODY_BYTES, read_bounded};
 pub use client::{GuardedHttpClient, build_source_client, build_wikimedia_client};
 pub use config::source_client_from_env;
 pub use html::{DEFAULT_MAX_BYTES, sanitize_rendered_html, sanitize_with_limits};

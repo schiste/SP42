@@ -162,30 +162,34 @@ pub fn parse_search_inside(body: &[u8]) -> Option<SearchInsideResult> {
     let object = parsed.as_object()?;
     // The BookReader search reports an un-indexed item either explicitly
     // (`"indexed": false`) or by erroring without a matches array.
-    let indexed = object
-        .get("indexed")
-        .and_then(Value::as_bool)
-        .unwrap_or_else(|| object.contains_key("matches"));
-    let matches = object
-        .get("matches")
-        .and_then(Value::as_array)
-        .map(|entries| {
-            entries
-                .iter()
-                .filter_map(|entry| {
-                    let text = entry.get("text").and_then(Value::as_str)?;
-                    let page = entry
-                        .pointer("/par/0/page")
-                        .and_then(Value::as_u64)
-                        .and_then(|p| u32::try_from(p).ok());
-                    Some(SearchInsideMatch {
-                        text: text.replace("{{{", "").replace("}}}", ""),
-                        page,
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let indexed = match object.get("indexed") {
+        Some(flag) => flag.as_bool()?,
+        None => object.contains_key("matches"),
+    };
+    let entries = match object.get("matches") {
+        None if !indexed => &[][..],
+        Some(Value::Array(entries)) => entries.as_slice(),
+        _ => return None,
+    };
+    let mut matches = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let text = entry
+            .get("text")?
+            .as_str()?
+            .replace("{{{", "")
+            .replace("}}}", "");
+        if text.trim().is_empty() {
+            return None;
+        }
+        let page = entry
+            .get("par")
+            .and_then(Value::as_array)
+            .and_then(|paragraphs| paragraphs.first())
+            .and_then(|paragraph| paragraph.get("page"))
+            .and_then(Value::as_u64)
+            .and_then(|p| u32::try_from(p).ok());
+        matches.push(SearchInsideMatch { text, page });
+    }
     Some(SearchInsideResult { indexed, matches })
 }
 
@@ -589,6 +593,32 @@ mod tests {
             2,
             "whole-book fallback keeps all matches"
         );
+    }
+
+    #[test]
+    fn malformed_matches_cannot_establish_a_negative_search_result() {
+        for body in [
+            r#"{"indexed":true}"#,
+            r#"{"indexed":true,"matches":null}"#,
+            r#"{"indexed":"false","matches":[]}"#,
+            r#"{"matches":{}}"#,
+            r#"{"matches":[{"text":"valid"},{}]}"#,
+            r#"{"matches":[{"text":"  "}]}"#,
+        ] {
+            let client = StubHttpClient::new(vec![Ok(ok(ITEM_METADATA)), Ok(ok(body))]);
+            let prep = block_on(prepare_book_grounding(
+                &client,
+                "matilda00dahl",
+                "claim text here",
+                None,
+            ));
+            assert!(
+                matches!(prep, BookGroundingPreparation::NoUsableBody { .. }),
+                "{body}"
+            );
+        }
+        let inferred = parse_search_inside(br#"{"matches":[]}"#).expect("implicit index");
+        assert!(inferred.indexed && inferred.matches.is_empty());
     }
 
     #[test]

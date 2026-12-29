@@ -235,7 +235,7 @@ fn extract_template_media_references(wikitext: &str) -> Vec<MediaReference> {
     let mut references = Vec::new();
 
     for body in extract_template_bodies(wikitext) {
-        let parts = split_top_level_segments(body, '|');
+        let parts = split_top_level_segments(body, b'|');
         let Some(template_name) = parts.first().map(|part| normalize_template_name(part)) else {
             continue;
         };
@@ -244,7 +244,7 @@ fn extract_template_media_references(wikitext: &str) -> Vec<MediaReference> {
         }
 
         for parameter in parts.iter().skip(1) {
-            let Some((raw_name, raw_value)) = split_top_level_once(parameter, '=') else {
+            let Some((raw_name, raw_value)) = split_top_level_once(parameter, b'=') else {
                 continue;
             };
             let parameter_name = normalize_template_parameter_name(raw_name);
@@ -301,13 +301,12 @@ fn extract_template_bodies(wikitext: &str) -> Vec<&str> {
     bodies
 }
 
-fn split_top_level_segments(text: &str, delimiter: char) -> Vec<&str> {
+fn split_top_level_segments(text: &str, delimiter: u8) -> Vec<&str> {
     let mut segments = Vec::new();
     let mut segment_start = 0usize;
     let mut brace_depth = 0usize;
     let mut bracket_depth = 0usize;
     let bytes = text.as_bytes();
-    let delimiter = delimiter as u8;
     let mut index = 0usize;
 
     while index < bytes.len() {
@@ -343,11 +342,10 @@ fn split_top_level_segments(text: &str, delimiter: char) -> Vec<&str> {
     segments
 }
 
-fn split_top_level_once(text: &str, delimiter: char) -> Option<(&str, &str)> {
+fn split_top_level_once(text: &str, delimiter: u8) -> Option<(&str, &str)> {
     let mut brace_depth = 0usize;
     let mut bracket_depth = 0usize;
     let bytes = text.as_bytes();
-    let delimiter = delimiter as u8;
     let mut index = 0usize;
 
     while index < bytes.len() {
@@ -576,6 +574,16 @@ fn display_title_from_file_name(file_name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{MediaDiffKind, build_media_diff, extract_media_references};
+
+    #[test]
+    fn splits_only_ascii_delimiters_outside_nested_markup() {
+        let parts = super::split_top_level_segments("été|image=été.jpg|nom=[[é|a=b]]", b'|');
+        assert_eq!(parts, ["été", "image=été.jpg", "nom=[[é|a=b]]"]);
+        assert_eq!(
+            super::split_top_level_once("clé[[é=a]]=été", b'='),
+            Some(("clé[[é=a]]", "été"))
+        );
+    }
 
     #[test]
     fn extracts_wikilink_file_references_with_aliases() {

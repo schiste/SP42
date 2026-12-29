@@ -101,7 +101,7 @@ pub fn parse_liftwing_score_response(body: &[u8]) -> Result<f32, LiftWingError> 
     })
 }
 
-fn extract_probability_from_supported_shapes(value: &Value) -> Option<f32> {
+fn extract_probability_from_supported_shapes(value: &Value) -> Option<f64> {
     let object = value.as_object()?;
 
     direct_probability(object)
@@ -111,28 +111,28 @@ fn extract_probability_from_supported_shapes(value: &Value) -> Option<f32> {
         .or_else(|| prediction_list_probability(object.get("predictions")))
 }
 
-fn direct_probability(object: &Map<String, Value>) -> Option<f32> {
-    object.get("probability").and_then(value_as_f32)
+fn direct_probability(object: &Map<String, Value>) -> Option<f64> {
+    object.get("probability").and_then(Value::as_f64)
 }
 
-fn scores_probability(object: &Map<String, Value>) -> Option<f32> {
+fn scores_probability(object: &Map<String, Value>) -> Option<f64> {
     let scores = object.get("scores")?.as_object()?;
     scores
         .get("damaging")
-        .and_then(value_as_f32)
-        .or_else(|| scores.get("revertrisk").and_then(value_as_f32))
+        .and_then(Value::as_f64)
+        .or_else(|| scores.get("revertrisk").and_then(Value::as_f64))
 }
 
-fn output_probability(object: &Map<String, Value>) -> Option<f32> {
+fn output_probability(object: &Map<String, Value>) -> Option<f64> {
     let output = object.get("output")?.as_object()?;
     let probabilities = output.get("probabilities")?.as_object()?;
     probabilities
         .get("true")
-        .and_then(value_as_f32)
-        .or_else(|| probabilities.get("damaging").and_then(value_as_f32))
+        .and_then(Value::as_f64)
+        .or_else(|| probabilities.get("damaging").and_then(Value::as_f64))
 }
 
-fn prediction_list_probability(value: Option<&Value>) -> Option<f32> {
+fn prediction_list_probability(value: Option<&Value>) -> Option<f64> {
     value?
         .as_array()?
         .iter()
@@ -140,31 +140,22 @@ fn prediction_list_probability(value: Option<&Value>) -> Option<f32> {
         .find_map(|entry| {
             entry
                 .get("probability")
-                .and_then(value_as_f32)
-                .or_else(|| entry.get("score").and_then(value_as_f32))
+                .and_then(Value::as_f64)
+                .or_else(|| entry.get("score").and_then(Value::as_f64))
         })
 }
 
-fn value_as_f32(value: &Value) -> Option<f32> {
-    match value {
-        Value::Number(number) => number
-            .to_string()
-            .parse::<f32>()
-            .ok()
-            .filter(|p| p.is_finite()),
-        _ => None,
-    }
-}
-
-fn validate_probability(probability: f32) -> Result<f32, LiftWingError> {
+fn validate_probability(probability: f64) -> Result<f32, LiftWingError> {
     if !(0.0..=1.0).contains(&probability) {
         return Err(LiftWingError::InvalidResponse {
             message: format!("probability {probability} is outside 0.0..=1.0"),
         });
     }
 
-    Ok(probability)
+    // Only round to the public f32 after checking the original JSON number.
+    serde_json::from_value(Value::from(probability)).map_err(LiftWingError::from)
 }
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -262,6 +253,17 @@ mod tests {
                 .expect_err("unsupported nested score object should fail");
 
         assert!(error.to_string().contains("supported probability field"));
+    }
+
+    #[test]
+    fn rejects_out_of_range_values_that_round_to_valid_endpoints() {
+        for body in [
+            r#"{"probability":1.00000001,"scores":{"damaging":0.4}}"#,
+            r#"{"predictions":[{"score":-1e-50}]}"#,
+        ] {
+            let error = parse_liftwing_score_response(body.as_bytes()).expect_err("outside range");
+            assert!(error.to_string().contains("outside 0.0..=1.0"));
+        }
     }
 
     #[test]

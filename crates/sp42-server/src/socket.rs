@@ -104,6 +104,7 @@ impl Peer<'_> {
                     Err(RecvError::Closed) => return,
                 }
             };
+            // serial-io: One socket writer preserves frame order and backpressure.
             if !self.send(sender, frame).await {
                 return;
             }

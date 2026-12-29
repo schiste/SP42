@@ -1573,6 +1573,67 @@ fn operator_endpoint_manifest_contains_core_endpoints() {
 }
 
 #[tokio::test]
+async fn public_reads_overlap_before_team_selection_and_notes_keep_their_order() {
+    let state = test_state();
+    let barrier = Arc::new(tokio::sync::Barrier::new(3));
+    let titles = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = titles.clone();
+    let app = Router::new().fallback(
+        move |axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>| {
+            let barrier = barrier.clone();
+            let recorded = recorded.clone();
+            async move {
+                let count = {
+                    let mut titles = recorded.lock().unwrap();
+                    titles.push(query["titles"].clone());
+                    titles.len()
+                };
+                if count <= 3 {
+                    barrier.wait().await;
+                }
+                StatusCode::FORBIDDEN
+            }
+        },
+    );
+    let (url, _server) = spawn_test_server(app).await;
+    let client =
+        crate::runtime_adapters::BearerHttpClient::new(state.http_client.clone(), "fixture".into());
+    let mut config = state.wiki_registry.default_config();
+    config.api_url = format!("{url}/api").parse().unwrap();
+    let auth = crate::session_runtime::snapshot_status(&state, None);
+    let capabilities = sp42_core::DevAuthCapabilityReport {
+        username: Some("Fixture".into()),
+        ..sp42_core::DevAuthCapabilityReport::default()
+    };
+    let context = tokio::time::timeout(
+        Duration::from_secs(3),
+        crate::storage_routes::load_live_operator_public_context(
+            &state,
+            &HeaderMap::new(),
+            &config.wiki_id,
+            &auth,
+            &capabilities,
+            &client,
+            &config,
+        ),
+    )
+    .await
+    .expect("all three document reads must overlap");
+    let titles = titles.lock().unwrap();
+    assert_eq!(titles.len(), 4);
+    assert!(titles[3].contains("core"), "{titles:?}");
+    assert_eq!(context.notes.len(), 4);
+    for (note, label) in context.notes.iter().zip([
+        "Preferences document",
+        "Team registry",
+        "Default rule set",
+        "Active team document",
+    ]) {
+        assert!(note.starts_with(label), "{note}");
+    }
+}
+
+#[tokio::test]
 async fn public_documents_share_logical_names_only_for_the_allowed_subset() {
     use crate::{
         PublicStorageDocumentRouteKind as Public, StorageDocumentKindInput as Kind,

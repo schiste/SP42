@@ -191,6 +191,16 @@ pub(crate) async fn load_or_bootstrap_public_storage_document(
     let loaded = load_wiki_storage_document(client, config, &document.title)
         .await
         .map_err(|error| error.to_string())?;
+    resolve_loaded_document(client, config, document, loaded, bootstrap_actor).await
+}
+
+async fn resolve_loaded_document(
+    client: &BearerHttpClient,
+    config: &WikiConfig,
+    document: WikiStorageDocument,
+    loaded: WikiStorageLoadedDocument,
+    bootstrap_actor: Option<&str>,
+) -> Result<ResolvedPublicStorageDocument, String> {
     if loaded.exists {
         let (payload, defaulted) = public_payload_for_loaded_document(&document, &loaded)?;
         return Ok(ResolvedPublicStorageDocument {
@@ -369,40 +379,58 @@ struct LivePublicDocumentLoadSpec {
     plan_label: &'static str,
 }
 
-async fn resolve_live_public_document(
+struct LiveDocumentRead {
+    document: WikiStorageDocument,
+    loaded: WikiStorageLoadedDocument,
+    actor: Option<String>,
+    label: &'static str,
+}
+
+async fn read_live_public_document(
     state: &AppState,
     headers: &HeaderMap,
     wiki_id: &str,
     spec: LivePublicDocumentLoadSpec,
     client: &BearerHttpClient,
     config: &WikiConfig,
+) -> Result<LiveDocumentRead, String> {
+    let document =
+        resolve_public_storage_document(state, headers, wiki_id, &spec.kind, &spec.query)
+            .await
+            .map_err(|error| format!("{} could not be resolved: {error}", spec.plan_label))?;
+    let loaded = load_wiki_storage_document(client, config, &document.title)
+        .await
+        .map_err(|error| format!("{} could not be resolved: {error}", spec.resolved_label))?;
+    Ok(LiveDocumentRead {
+        document,
+        loaded,
+        actor: spec.query.username,
+        label: spec.resolved_label,
+    })
+}
+
+async fn finish_live_public_document(
+    read: Result<LiveDocumentRead, String>,
+    client: &BearerHttpClient,
+    config: &WikiConfig,
     notes: &mut Vec<String>,
 ) -> Option<ResolvedPublicStorageDocument> {
-    match resolve_public_storage_document(state, headers, wiki_id, &spec.kind, &spec.query).await {
-        Ok(document) => {
-            match load_or_bootstrap_public_storage_document(
-                client,
-                config,
-                document,
-                spec.query.username.as_deref(),
-            )
-            .await
-            {
-                Ok(resolved) => Some(resolved),
-                Err(error) => {
-                    notes.push(format!(
-                        "{} could not be resolved: {error}",
-                        spec.resolved_label
-                    ));
-                    None
-                }
-            }
-        }
-        Err(error) => {
-            notes.push(format!(
-                "{} could not be resolved: {error}",
-                spec.plan_label
-            ));
+    let result = match read {
+        Ok(read) => resolve_loaded_document(
+            client,
+            config,
+            read.document,
+            read.loaded,
+            read.actor.as_deref(),
+        )
+        .await
+        .map_err(|error| format!("{} could not be resolved: {error}", read.label)),
+        Err(note) => Err(note),
+    };
+    match result {
+        Ok(resolved) => Some(resolved),
+        Err(note) => {
+            notes.push(note);
             None
         }
     }
@@ -430,41 +458,21 @@ async fn load_base_live_public_documents(
     Option<ResolvedPublicStorageDocument>,
     Option<ResolvedPublicStorageDocument>,
 ) {
-    let preferences = resolve_live_public_document(
-        state,
-        headers,
-        wiki_id,
-        LivePublicDocumentLoadSpec {
+    let read = |spec| read_live_public_document(state, headers, wiki_id, spec, client, config);
+    let (preferences, registry, rules) = tokio::join!(
+        read(LivePublicDocumentLoadSpec {
             kind: PublicStorageDocumentRouteKind::Preferences,
             query: plan_request.clone(),
             resolved_label: "Preferences document",
             plan_label: "Preferences document plan",
-        },
-        client,
-        config,
-        notes,
-    )
-    .await;
-    let registry = resolve_live_public_document(
-        state,
-        headers,
-        wiki_id,
-        LivePublicDocumentLoadSpec {
+        }),
+        read(LivePublicDocumentLoadSpec {
             kind: PublicStorageDocumentRouteKind::Registry,
             query: plan_request.clone(),
             resolved_label: "Team registry",
             plan_label: "Team registry plan",
-        },
-        client,
-        config,
-        notes,
-    )
-    .await;
-    let active_rule_set = resolve_live_public_document(
-        state,
-        headers,
-        wiki_id,
-        LivePublicDocumentLoadSpec {
+        }),
+        read(LivePublicDocumentLoadSpec {
             kind: PublicStorageDocumentRouteKind::RuleSet,
             query: PublicStorageDocumentQuery {
                 slug: Some("default".to_string()),
@@ -472,13 +480,12 @@ async fn load_base_live_public_documents(
             },
             resolved_label: "Default rule set",
             plan_label: "Default rule-set plan",
-        },
-        client,
-        config,
-        notes,
-    )
-    .await;
-
+        }),
+    );
+    // Missing documents trigger creates. Preserve write, readback and note order.
+    let preferences = finish_live_public_document(preferences, client, config, notes).await;
+    let registry = finish_live_public_document(registry, client, config, notes).await;
+    let active_rule_set = finish_live_public_document(rules, client, config, notes).await;
     (preferences, registry, active_rule_set)
 }
 
@@ -502,7 +509,7 @@ async fn load_active_team_document(
     query: PublicStorageDocumentQuery,
     notes: &mut Vec<String>,
 ) -> Option<ResolvedPublicStorageDocument> {
-    resolve_live_public_document(
+    let read = read_live_public_document(
         state,
         headers,
         wiki_id,
@@ -514,9 +521,9 @@ async fn load_active_team_document(
         },
         client,
         config,
-        notes,
     )
-    .await
+    .await;
+    finish_live_public_document(read, client, config, notes).await
 }
 
 fn append_bootstrap_notes(
@@ -753,6 +760,7 @@ async fn commit_audit_entry(
             Ok(_) => return Ok(()),
             Err(sp42_core::WikiStorageError::Conflict { .. }) if retries > 0 => {
                 retries -= 1;
+                // serial-io: A conflicting write requires a fresh revision before retry.
                 resolved.loaded =
                     load_wiki_storage_document(client, config, &resolved.document.title)
                         .await

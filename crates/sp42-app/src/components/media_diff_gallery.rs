@@ -64,10 +64,10 @@ fn render_group(
 }
 
 fn render_entry_card(entry: MediaDiffEntry) -> leptos::prelude::AnyView {
-    let title = entry.display_title.clone();
     let page_href = entry.page_url.as_ref().map(ToString::to_string);
     let preview_src = entry.preview_url.as_ref().map(ToString::to_string);
     let usage_summary = usage_summary_line(&entry);
+    let title = entry.display_title;
 
     MediaCard(MediaCardProps::new(ui_children(move || {
         view! {
@@ -91,8 +91,8 @@ fn render_entry_card(entry: MediaDiffEntry) -> leptos::prelude::AnyView {
                         .with_tone(Tone::Muted)
                         .with_size(Size::XSmall)
                 )}
-                {render_signature_block("Before", entry.before_signatures.clone())}
-                {render_signature_block("After", entry.after_signatures.clone())}
+                {render_signature_block("Before", &entry.before_signatures)}
+                {render_signature_block("After", &entry.after_signatures)}
                 }.into_any()))
                 .with_gap(sp42_ui::Gap::XSmall)
             )}
@@ -109,10 +109,7 @@ fn usage_summary_line(entry: &MediaDiffEntry) -> String {
     )
 }
 
-fn render_signature_block(
-    label: &'static str,
-    signatures: Vec<String>,
-) -> leptos::prelude::AnyView {
+fn render_signature_block(label: &'static str, signatures: &[String]) -> leptos::prelude::AnyView {
     if signatures.is_empty() {
         return ().into_any();
     }

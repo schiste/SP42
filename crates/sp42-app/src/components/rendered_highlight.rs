@@ -31,7 +31,9 @@ pub(crate) fn collect_rendered_highlight_phrases<'a>(
         .into_iter()
         .filter(|segment| segment.kind == target_kind)
     {
-        if !segment.inline_highlights.is_empty() {
+        if segment.inline_highlights.is_empty() {
+            push_rendered_highlight_phrases(&mut phrases, &mut seen, segment.text, true);
+        } else {
             for span in segment
                 .inline_highlights
                 .iter()
@@ -39,8 +41,6 @@ pub(crate) fn collect_rendered_highlight_phrases<'a>(
             {
                 push_rendered_highlight_phrases(&mut phrases, &mut seen, &span.text, false);
             }
-        } else {
-            push_rendered_highlight_phrases(&mut phrases, &mut seen, segment.text, true);
         }
     }
 
@@ -93,7 +93,7 @@ fn push_rendered_highlight_phrases(
 ) {
     for line in super::split_text_lines(raw) {
         for phrase in build_rendered_highlight_candidates(&line, fallback_only) {
-            let dedupe_key = format!("{}:{}", phrase.whole_word_only as u8, phrase.text);
+            let dedupe_key = format!("{}:{}", u8::from(phrase.whole_word_only), phrase.text);
             if seen.insert(dedupe_key) {
                 phrases.push(phrase);
             }
@@ -107,7 +107,7 @@ fn normalize_rendered_highlight_phrase(raw: &str) -> Option<String> {
     if trimmed.len() < 3 {
         return None;
     }
-    if !trimmed.chars().any(|ch| ch.is_alphanumeric()) {
+    if !trimmed.chars().any(char::is_alphanumeric) {
         return None;
     }
     let has_markup = ["[[", "]]", "{{", "}}", "|", "http://", "https://", "="]
@@ -175,13 +175,12 @@ fn extract_rendered_word_tokens(text: &str) -> Vec<String> {
     let mut current = String::new();
 
     for ch in text.chars() {
-        if ch.is_alphanumeric() {
-            current.push(ch);
-        } else if (ch == '\'' || ch == '’' || ch == '-' || ch == '_') && !current.is_empty() {
+        let connector = matches!(ch, '\'' | '’' | '-' | '_');
+        if ch.is_alphanumeric() || (connector && !current.is_empty()) {
             current.push(ch);
         } else if !current.is_empty() {
             trim_token_suffix(&mut current);
-            if current.chars().any(|ch| ch.is_alphanumeric()) {
+            if current.chars().any(char::is_alphanumeric) {
                 tokens.push(std::mem::take(&mut current));
             } else {
                 current.clear();
@@ -191,7 +190,7 @@ fn extract_rendered_word_tokens(text: &str) -> Vec<String> {
 
     if !current.is_empty() {
         trim_token_suffix(&mut current);
-        if current.chars().any(|ch| ch.is_alphanumeric()) {
+        if current.chars().any(char::is_alphanumeric) {
             tokens.push(current);
         }
     }

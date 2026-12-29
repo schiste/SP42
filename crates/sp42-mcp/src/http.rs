@@ -11,7 +11,6 @@ use sp42_types::{HttpClient, HttpClientError, HttpRequest, HttpResponse};
 /// SSRF-guarded, GET-only, size-capped source-fetch client for the running MCP server.
 pub struct GuardedHttpClient {
     client: sp42_fetch::GuardedHttpClient,
-    allow_private: bool,
 }
 
 impl GuardedHttpClient {
@@ -22,21 +21,15 @@ impl GuardedHttpClient {
     ///
     /// Returns an error string if the guarded reqwest client cannot be constructed.
     pub fn from_env() -> Result<Self, String> {
-        let allow_private =
-            std::env::var("SP42_FETCH_ALLOW_PRIVATE").is_ok_and(|value| value == "1");
         Ok(Self {
-            client: sp42_fetch::build_source_client(
-                sp42_platform::branding::USER_AGENT,
-                allow_private,
-            )?,
-            allow_private,
+            client: sp42_fetch::source_client_from_env(sp42_platform::branding::USER_AGENT)?,
         })
     }
 
     /// Whether the dev/test private-address escape hatch is active.
     #[must_use]
     pub fn allows_private_addresses(&self) -> bool {
-        self.allow_private
+        self.client.allows_private_addresses()
     }
 }
 

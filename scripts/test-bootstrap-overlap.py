@@ -40,6 +40,10 @@ class Fixture(SimpleHTTPRequestHandler):
                 self.server.complete = True
                 self.server.arrivals.notify_all()
             return self.reply(b'{}')
+        if self.server.render and path == '/auth/logout':
+            with self.server.arrivals:
+                self.server.logouts += 1
+            return self.reply(b'{}')
         if path != '/dev/citation/verify-page':
             return self.send_error(404)
         findings = [
@@ -72,8 +76,12 @@ class Fixture(SimpleHTTPRequestHandler):
         if self.server.render and path == '/runtime-config.js':
             return self.reply(Path(__file__).with_name('test-report-render.js').read_bytes(), 'text/javascript')
         if self.server.render and path == '/auth/session':
-            return self.reply(json.dumps(dict(authenticated=True, oauth_client_ready=True, scopes=[],
-                                              local_token_available=False, username='Fixture', csrf_token='test')).encode())
+            session = dict(authenticated=not self.server.logouts, oauth_client_ready=True,
+                           local_token_available=False, scopes=[])
+            if session['authenticated']:
+                identity = 'Second' if 'restored=yes' in self.headers.get('Cookie', '') else 'First'
+                session.update(username=identity, csrf_token='test-' + identity)
+            return self.reply(json.dumps(session).encode())
         if path in READS:
             with self.server.arrivals:
                 self.server.started.append(path)
@@ -99,6 +107,7 @@ def main():
         server.started = []
         server.finished = set()
         server.render = '--render' in sys.argv
+        server.logouts = 0
         server.cache = '--cache' in sys.argv
         start = 'worker-test' if server.cache else ''
         server.complete = False
@@ -120,7 +129,9 @@ def main():
                             if server.cache:
                                 print('Chrome retained only public shell assets across two authenticated identities')
                             else:
-                                print('102 findings, bounded initial render, deferred group and preserved editor passed')
+                                if server.logouts != 1:
+                                    sys.exit(f'Expected one logout, saw {server.logouts}')
+                                print('102 findings, bounded render, preserved draft, identity switch and logout passed')
                             return
                         server.arrivals.wait_for(lambda: len(server.started) >= len(READS), 20)
                         if sorted(server.started) != sorted(READS):

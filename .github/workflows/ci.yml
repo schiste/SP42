@@ -226,7 +226,7 @@ jobs:
         run: ./scripts/check-wasm-size.sh
       - name: Verify overlapping bootstrap reads in Chrome
         run: python3 scripts/test-bootstrap-overlap.py
-      - name: Check report render counts and draft retention in Chrome
+      - name: Check report rendering, account changes and logout in Chrome
         run: python3 scripts/test-bootstrap-overlap.py --render
       - name: Check shell cache isolation in Chrome
         run: python3 scripts/test-bootstrap-overlap.py --cache

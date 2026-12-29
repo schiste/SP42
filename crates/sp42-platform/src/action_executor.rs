@@ -11,7 +11,7 @@ use crate::action_contracts::{
     ActionResponseSummary, PatrolRequest, RollbackRequest, TokenKind, UndoRequest,
     WikiPageSaveRequest, is_retryable_action_api_error,
 };
-use crate::errors::ActionError;
+use crate::errors::{ActionError, HttpClientError};
 use crate::traits::HttpClient;
 use crate::types::{HttpMethod, HttpRequest, HttpResponse, WikiConfig};
 
@@ -340,7 +340,7 @@ pub fn parse_token_response(
     response: &HttpResponse,
 ) -> Result<String, ActionError> {
     let parsed: TokenResponse = serde_json::from_slice(&response.body)
-        .map_err(|error| action_error(format!("token response is not valid JSON: {error}")))?;
+        .map_err(|error| malformed_response("token", &error))?;
 
     let token = match token_kind {
         TokenKind::Rollback => parsed.query.tokens.rollbacktoken,
@@ -403,18 +403,20 @@ async fn execute_request<C>(
 where
     C: HttpClient + ?Sized,
 {
-    let response = client
-        .execute(request)
-        .await
-        .map_err(|error| api_action_error(error.to_string(), None, None, true))?;
+    // Transport diagnostics and non-2xx bodies can echo private request data.
+    // Action errors also reach the public session history.
+    let response = client.execute(request).await.map_err(|error| {
+        let failure = match error {
+            HttpClientError::Transport { .. } => "transport failed",
+            HttpClientError::InvalidResponse { .. } => "invalid HTTP response",
+            HttpClientError::StatePoisoned { .. } => "HTTP client unavailable",
+        };
+        api_action_error(format!("{action_label}: {failure}"), None, None, true)
+    })?;
 
     if !(200..300).contains(&response.status) {
         return Err(api_action_error(
-            format!(
-                "{action_label} failed with HTTP {}: {}",
-                response.status,
-                summarize_response_body(&response.body)
-            ),
+            format!("{action_label} failed with HTTP {}", response.status),
             None,
             Some(response.status),
             response.status >= 500 || response.status == 429,
@@ -452,12 +454,8 @@ pub fn parse_action_response_summary(
     response: &HttpResponse,
     action_label: &str,
 ) -> Result<ActionResponseSummary, ActionError> {
-    let parsed: MediaWikiActionResponse =
-        serde_json::from_slice(&response.body).map_err(|error| {
-            action_error(format!(
-                "{action_label} response is not valid JSON: {error}"
-            ))
-        })?;
+    let parsed: MediaWikiActionResponse = serde_json::from_slice(&response.body)
+        .map_err(|error| malformed_response(action_label, &error))?;
 
     let result = parsed.result();
     let warnings = parsed
@@ -511,20 +509,13 @@ pub fn parse_action_response_summary(
     })
 }
 
-fn summarize_response_body(body: &[u8]) -> String {
-    let text = String::from_utf8_lossy(body);
-    let trimmed = text.trim();
-
-    if trimmed.is_empty() {
-        return "empty response body".to_string();
-    }
-
-    let summary = trimmed.chars().take(120).collect::<String>();
-    if trimmed.chars().count() > 120 {
-        format!("{summary}...")
-    } else {
-        summary
-    }
+fn malformed_response(label: &str, error: &serde_json::Error) -> ActionError {
+    action_error(format!(
+        "{label} response is not valid JSON: {:?} at line {} column {}",
+        error.classify(),
+        error.line(),
+        error.column()
+    ))
 }
 
 fn parse_warning_lines(value: &Value) -> Vec<String> {
@@ -961,7 +952,7 @@ mod tests {
         let client = StubHttpClient::new([Ok(HttpResponse {
             status: 429,
             headers: BTreeMap::new(),
-            body: br#"{"error":"rate limited"}"#.to_vec(),
+            body: br#"{"error":"private-body-canary"}"#.to_vec(),
         })]);
 
         let error = block_on(execute_patrol(
@@ -975,6 +966,44 @@ mod tests {
         .expect_err("non-success status should fail");
 
         assert!(error.to_string().contains("HTTP 429"));
+        assert!(!format!("{error:?}").contains("private-body-canary"));
+        assert!(matches!(
+            error,
+            ActionError::Execution {
+                code: None,
+                http_status: Some(429),
+                retryable: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn token_failures_hide_transport_and_malformed_response_values() {
+        let client = StubHttpClient::new([
+            Err(super::HttpClientError::Transport {
+                message: "private-token-canary".into(),
+            }),
+            Ok(HttpResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: br#"{"query":"private-token-canary"}"#.to_vec(),
+            }),
+        ]);
+        let config = fixture_wiki_config();
+        for expected_retry in [true, false] {
+            let error = block_on(execute_fetch_token(&client, &config, TokenKind::Csrf))
+                .expect_err("no token available");
+            assert!(!format!("{error:?}").contains("private-token-canary"));
+            let ActionError::Execution {
+                http_status,
+                retryable,
+                code,
+                ..
+            } = error;
+            assert!(http_status.is_none() && code.is_none());
+            assert_eq!(retryable, expected_retry);
+        }
     }
 
     #[test]

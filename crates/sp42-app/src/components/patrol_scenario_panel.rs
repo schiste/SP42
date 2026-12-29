@@ -1,7 +1,7 @@
 use leptos::prelude::*;
 use sp42_patrol::{
-    PatrolScenarioFinding, PatrolScenarioReadiness, PatrolScenarioReport, PatrolScenarioSection,
-    ReportSeverity, render_patrol_scenario_text,
+    PatrolScenarioFinding, PatrolScenarioReport, PatrolScenarioSection, ReportSeverity,
+    render_patrol_scenario_text,
 };
 use sp42_ui::{
     BadgeHeader, BadgeHeaderProps, Card, CardHeader, CardHeaderProps, CardProps, CodeBlock,
@@ -10,6 +10,7 @@ use sp42_ui::{
     TextListProps, TextProps, TextWeight, Tone,
 };
 
+use super::status_badge::{finding_summary_tone, queue_badge, readiness_badge};
 use super::{InspectorFeed, StatusBadge, inspector_entries_from_lines, ui_children};
 
 #[component]
@@ -170,7 +171,6 @@ fn ScenarioSectionCard(section: PatrolScenarioSection) -> impl IntoView {
 
 #[must_use]
 pub fn scenario_badges(report: &PatrolScenarioReport) -> Vec<(String, Tone)> {
-    let (readiness_tone, readiness_label) = readiness_meta(report.readiness);
     let available_sections = report
         .sections
         .iter()
@@ -179,15 +179,8 @@ pub fn scenario_badges(report: &PatrolScenarioReport) -> Vec<(String, Tone)> {
     let finding_tone = finding_summary_tone(&report.findings);
 
     vec![
-        (
-            format!("{} queue", report.queue_depth),
-            if report.queue_depth == 0 {
-                Tone::Warning
-            } else {
-                Tone::Success
-            },
-        ),
-        (readiness_label.to_string(), readiness_tone),
+        queue_badge(report.queue_depth),
+        readiness_badge(report.readiness),
         (
             format!("{} available", available_sections),
             if available_sections == report.sections.len() {
@@ -269,37 +262,11 @@ pub fn scenario_storyboard_lines(report: &PatrolScenarioReport) -> Vec<String> {
 }
 
 #[must_use]
-pub fn readiness_meta(readiness: PatrolScenarioReadiness) -> (Tone, &'static str) {
-    match readiness {
-        PatrolScenarioReadiness::Blocked => (Tone::Warning, "Blocked"),
-        PatrolScenarioReadiness::Limited => (Tone::Info, "Limited"),
-        PatrolScenarioReadiness::Ready => (Tone::Success, "Ready"),
-    }
-}
-
-#[must_use]
 pub fn finding_meta(severity: ReportSeverity) -> (Tone, &'static str) {
     match severity {
         ReportSeverity::Info => (Tone::Info, "Info"),
         ReportSeverity::Warning => (Tone::Warning, "Warning"),
         ReportSeverity::Blocker => (Tone::Accent, "Blocker"),
-    }
-}
-
-#[must_use]
-pub fn finding_summary_tone(findings: &[PatrolScenarioFinding]) -> Tone {
-    if findings
-        .iter()
-        .any(|finding| finding.severity == ReportSeverity::Blocker)
-    {
-        Tone::Warning
-    } else if findings
-        .iter()
-        .any(|finding| finding.severity == ReportSeverity::Warning)
-    {
-        Tone::Accent
-    } else {
-        Tone::Success
     }
 }
 
@@ -331,7 +298,7 @@ pub fn ordered_sections(report: &PatrolScenarioReport) -> Vec<PatrolScenarioSect
 mod tests {
     use super::Tone;
     use super::{
-        finding_summary_tone, ordered_sections, readiness_meta, scenario_badges,
+        finding_summary_tone, ordered_sections, readiness_badge, scenario_badges,
         scenario_storyboard_lines,
     };
     use sp42_patrol::{
@@ -419,11 +386,11 @@ mod tests {
     #[wasm_bindgen_test]
     fn readiness_metadata_is_stable() {
         assert_eq!(
-            readiness_meta(PatrolScenarioReadiness::Blocked).1,
+            readiness_badge(PatrolScenarioReadiness::Blocked).0,
             "Blocked"
         );
         assert_eq!(
-            readiness_meta(PatrolScenarioReadiness::Ready).0,
+            readiness_badge(PatrolScenarioReadiness::Ready).1,
             Tone::Success
         );
     }

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use crate::pages::{accepted_notice, refusal_detail};
 use leptos::prelude::*;
 use sp42_core::{EditorIdentity, QueuedEdit, SessionActionExecutionRequest, SessionActionKind};
 use sp42_patrol::LiveOperatorView;
@@ -91,9 +92,11 @@ fn install_action_effect(
         let kind = *kind;
         async move {
             let Some(view) = view_data.get() else {
+                set_action_status.set("Wait for the queue to load before taking an action.".into());
                 return;
             };
             let Some(edit) = selected_edit.get_untracked() else {
+                set_action_status.set("Select an edit before taking an action.".into());
                 return;
             };
 
@@ -102,10 +105,9 @@ fn install_action_effect(
 
             match execute_dev_auth_action(&request).await {
                 Ok(response) if response.accepted => {
-                    set_action_status.set(format!(
-                        "{} accepted for rev {}",
-                        kind.label(),
-                        edit.event.rev_id
+                    set_action_status.set(accepted_notice(
+                        format!("{} accepted for rev {}", kind.label(), edit.event.rev_id),
+                        &response.warnings,
                     ));
                     remove_accepted_edit(
                         &edit,
@@ -123,7 +125,11 @@ fn install_action_effect(
                     set_action_status.set(format!(
                         "{} rejected: {}",
                         kind.label(),
-                        response.message.unwrap_or_default()
+                        refusal_detail(
+                            response.message.as_deref(),
+                            response.api_code.as_deref(),
+                            &response.warnings
+                        )
                     ));
                 }
                 Err(error) => {
@@ -213,10 +219,9 @@ fn action_summary(review_note: &ReadSignal<String>) -> String {
 fn log_action_request(request: &SessionActionExecutionRequest, edit: &QueuedEdit) {
     let batch_count = request.batch_rev_ids.as_ref().map_or(1, Vec::len);
     console::info(&format!(
-        "[SP42] action {} on rev {} title={:?} (batch={})",
+        "[SP42] action {} on rev {} (batch={})",
         request.kind.label(),
         edit.event.rev_id,
-        edit.event.title,
         batch_count
     ));
 }

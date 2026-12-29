@@ -158,15 +158,12 @@ pub fn build_source_client(
     })
 }
 
-/// Build the source fetch client, reading the `SP42_FETCH_ALLOW_PRIVATE` dev
-/// escape hatch from the environment. This is the single place the env var is
-/// read (ADR-0015).
-///
-/// # Errors
-/// Returns an error string if the underlying `reqwest` client fails to build.
-pub fn source_client_from_env(user_agent: &str) -> Result<GuardedHttpClient, String> {
-    let allow_private = std::env::var("SP42_FETCH_ALLOW_PRIVATE").is_ok_and(|value| value == "1");
-    build_source_client(user_agent, allow_private)
+impl GuardedHttpClient {
+    /// Whether this client was built with the private-address dev/test exception.
+    #[must_use]
+    pub fn allows_private_addresses(&self) -> bool {
+        !self.guard_literals
+    }
 }
 
 /// Build the **trusted Wikimedia** fetch client (e.g. Citoid): same transport,
@@ -201,10 +198,7 @@ impl HttpClient for GuardedHttpClient {
         // never sees it — reject a non-public literal here.
         if self.guard_literals && host_is_blocked_literal(&request.url) {
             return Err(HttpClientError::Transport {
-                message: format!(
-                    "{SSRF_MARKER}: refusing non-public IP literal {}",
-                    request.url
-                ),
+                message: format!("{SSRF_MARKER}: refusing non-public IP literal"),
             });
         }
 
@@ -223,7 +217,7 @@ impl HttpClient for GuardedHttpClient {
                 .send()
                 .await
                 .map_err(|error| HttpClientError::Transport {
-                    message: error.to_string(),
+                    message: error.without_url().to_string(),
                 })?;
             if attempt < MAX_RETRIES && is_retryable_status(response.status().as_u16()) {
                 let delay = retry_after_delay(&response).unwrap_or_else(|| backoff_delay(attempt));
@@ -265,7 +259,7 @@ impl HttpClient for GuardedHttpClient {
                 .chunk()
                 .await
                 .map_err(|error| HttpClientError::Transport {
-                    message: error.to_string(),
+                    message: error.without_url().to_string(),
                 })?
         {
             if body.len() as u64 + chunk.len() as u64 > self.max_source_bytes {
@@ -377,6 +371,19 @@ mod tests {
 
         assert_eq!(response.status, 200);
         assert_eq!(response.body, b"ok");
+    }
+
+    #[tokio::test]
+    async fn failures_do_not_include_source_credentials_or_queries() {
+        let client = super::build_source_client("test-agent", false).expect("build");
+        assert!(!client.allows_private_addresses());
+        for url in [
+            "http://127.0.0.1/private-input?token=private-input",
+            "file:///private-input?token=private-input",
+        ] {
+            let error = client.execute(get(url)).await.expect_err("rejected source");
+            assert!(!error.to_string().contains("private-input"));
+        }
     }
 
     #[tokio::test]

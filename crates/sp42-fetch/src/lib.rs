@@ -15,10 +15,10 @@
 //! the same trust boundary, and neither is useful without the other.
 
 mod client;
+mod config;
 mod html;
 mod resolver;
 
-pub use client::{
-    GuardedHttpClient, build_source_client, build_wikimedia_client, source_client_from_env,
-};
+pub use client::{GuardedHttpClient, build_source_client, build_wikimedia_client};
+pub use config::source_client_from_env;
 pub use html::{DEFAULT_MAX_BYTES, sanitize_rendered_html, sanitize_with_limits};

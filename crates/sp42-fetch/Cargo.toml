@@ -15,5 +15,8 @@ sp42-types = { path = "../sp42-types" }
 tokio.workspace = true
 url.workspace = true
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util"] }
+
 [lints]
 workspace = true

@@ -228,18 +228,6 @@ impl HttpClient for GuardedHttpClient {
             break response;
         };
 
-        if response
-            .content_length()
-            .is_some_and(|len| len > self.max_source_bytes)
-        {
-            return Err(HttpClientError::Transport {
-                message: format!(
-                    "response exceeds {}-byte cap (Content-Length)",
-                    self.max_source_bytes
-                ),
-            });
-        }
-
         let status = response.status().as_u16();
         let headers = response
             .headers()
@@ -252,26 +240,7 @@ impl HttpClient for GuardedHttpClient {
             })
             .collect();
 
-        let mut response = response;
-        let mut body: Vec<u8> = Vec::new();
-        while let Some(chunk) =
-            response
-                .chunk()
-                .await
-                .map_err(|error| HttpClientError::Transport {
-                    message: error.without_url().to_string(),
-                })?
-        {
-            if body.len() as u64 + chunk.len() as u64 > self.max_source_bytes {
-                return Err(HttpClientError::Transport {
-                    message: format!(
-                        "response exceeds {}-byte cap (streamed)",
-                        self.max_source_bytes
-                    ),
-                });
-            }
-            body.extend_from_slice(&chunk);
-        }
+        let body = crate::read_bounded(response, self.max_source_bytes).await?;
 
         Ok(HttpResponse {
             status,
@@ -283,10 +252,10 @@ impl HttpClient for GuardedHttpClient {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Read as _, Write as _};
     use std::net::{SocketAddr, TcpListener};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::task::JoinSet;
 
     use sp42_types::{HttpClient, HttpMethod, HttpRequest};
     use url::Url;
@@ -303,35 +272,40 @@ mod tests {
         }
     }
 
-    /// A loopback server that replies with `responses[i]` for the i-th connection,
-    /// repeating the last entry thereafter. Returns its address.
-    fn spawn_sequenced_server(responses: Vec<Vec<u8>>) -> SocketAddr {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let addr = listener.local_addr().expect("local addr");
-        std::thread::spawn(move || {
-            let count = AtomicUsize::new(0);
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { continue };
-                let mut buf = [0u8; 2048];
-                let _ = stream.read(&mut buf);
-                let i = count.fetch_add(1, Ordering::SeqCst);
-                let reply = responses
-                    .get(i)
-                    .or_else(|| responses.last())
-                    .cloned()
-                    .unwrap_or_default();
-                let _ = stream.write_all(&reply);
-                let _ = stream.flush();
-            }
-        });
-        addr
+    struct Fixture {
+        addr: SocketAddr,
+        // Dropping the owner cancels an unvisited redirect or a refused request.
+        _tasks: JoinSet<()>,
     }
 
-    fn spawn_redirect_to(target: SocketAddr) -> SocketAddr {
+    fn spawn_sequenced_server(responses: Vec<Vec<u8>>) -> Fixture {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        listener.set_nonblocking(true).expect("nonblocking fixture");
+        let listener = tokio::net::TcpListener::from_std(listener).expect("test listener");
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            for reply in responses {
+                let (mut stream, _) = listener.accept().await.expect("test connection");
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    headers.push(stream.read_u8().await.expect("request header"));
+                    assert!(headers.len() <= 8192);
+                }
+                stream.write_all(&reply).await.expect("fixture response");
+            }
+        });
+        Fixture {
+            addr,
+            _tasks: tasks,
+        }
+    }
+
+    fn spawn_redirect_to(target: &Fixture) -> Fixture {
         spawn_sequenced_server(vec![
             format!(
                 "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{}/\r\nContent-Length: 0\r\n\r\n",
-                target.port()
+                target.addr.port()
             )
             .into_bytes(),
         ])
@@ -358,14 +332,14 @@ mod tests {
 
     #[tokio::test]
     async fn retries_a_transient_503_then_succeeds() {
-        let addr = spawn_sequenced_server(vec![
+        let fixture = spawn_sequenced_server(vec![
             b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n".to_vec(),
             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
         ]);
-        let client = loopback_client("flaky.test", addr, 8 * 1024 * 1024);
+        let client = loopback_client("flaky.test", fixture.addr, 8 * 1024 * 1024);
 
         let response = client
-            .execute(get(&format!("http://flaky.test:{}/", addr.port())))
+            .execute(get(&format!("http://flaky.test:{}/", fixture.addr.port())))
             .await
             .expect("transient 503 should be retried into a success");
 
@@ -395,7 +369,7 @@ mod tests {
         ]);
         let client = super::build_source_client("test-agent", false).expect("build");
         let error = client
-            .execute(get(&format!("http://127.0.0.1:{}/", server.port())))
+            .execute(get(&format!("http://127.0.0.1:{}/", server.addr.port())))
             .await
             .expect_err("a private IP-literal host must be refused, not connected to");
         assert!(
@@ -413,17 +387,11 @@ mod tests {
         let dest = spawn_sequenced_server(vec![
             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
         ]);
-        let redirect = spawn_sequenced_server(vec![
-            format!(
-                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{}/\r\nContent-Length: 0\r\n\r\n",
-                dest.port()
-            )
-            .into_bytes(),
-        ]);
+        let redirect = spawn_redirect_to(&dest);
         // allow_private = true: real (non-guarded) client, no_proxy, hatch on.
         let client = super::build_source_client("test-agent", true).expect("build");
         let response = client
-            .execute(get(&format!("http://127.0.0.1:{}/", redirect.port())))
+            .execute(get(&format!("http://127.0.0.1:{}/", redirect.addr.port())))
             .await
             .expect("escape hatch must follow a redirect to a private literal");
         assert_eq!(response.status, 200);
@@ -435,15 +403,15 @@ mod tests {
         let destination = spawn_sequenced_server(vec![
             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
         ]);
-        let hop4 = spawn_redirect_to(destination);
-        let hop3 = spawn_redirect_to(hop4);
-        let hop2 = spawn_redirect_to(hop3);
-        let hop1 = spawn_redirect_to(hop2);
-        let start = spawn_redirect_to(hop1);
+        let hop4 = spawn_redirect_to(&destination);
+        let hop3 = spawn_redirect_to(&hop4);
+        let hop2 = spawn_redirect_to(&hop3);
+        let hop1 = spawn_redirect_to(&hop2);
+        let start = spawn_redirect_to(&hop1);
 
         let client = super::build_source_client("test-agent", true).expect("build");
         let response = client
-            .execute(get(&format!("http://127.0.0.1:{}/", start.port())))
+            .execute(get(&format!("http://127.0.0.1:{}/", start.addr.port())))
             .await
             .expect("the configured fifth redirect hop should be allowed");
 
@@ -456,16 +424,16 @@ mod tests {
         let destination = spawn_sequenced_server(vec![
             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
         ]);
-        let hop5 = spawn_redirect_to(destination);
-        let hop4 = spawn_redirect_to(hop5);
-        let hop3 = spawn_redirect_to(hop4);
-        let hop2 = spawn_redirect_to(hop3);
-        let hop1 = spawn_redirect_to(hop2);
-        let start = spawn_redirect_to(hop1);
+        let hop5 = spawn_redirect_to(&destination);
+        let hop4 = spawn_redirect_to(&hop5);
+        let hop3 = spawn_redirect_to(&hop4);
+        let hop2 = spawn_redirect_to(&hop3);
+        let hop1 = spawn_redirect_to(&hop2);
+        let start = spawn_redirect_to(&hop1);
 
         let client = super::build_source_client("test-agent", true).expect("build");
         client
-            .execute(get(&format!("http://127.0.0.1:{}/", start.port())))
+            .execute(get(&format!("http://127.0.0.1:{}/", start.addr.port())))
             .await
             .expect_err("the sixth redirect hop should exceed the cap");
     }
@@ -474,15 +442,15 @@ mod tests {
     async fn honors_retry_after_over_default_backoff() {
         // 429 with `Retry-After: 3`, then 200. The client must wait ~3s (the
         // server's instruction), well past the sub-second default backoff.
-        let addr = spawn_sequenced_server(vec![
+        let fixture = spawn_sequenced_server(vec![
             b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3\r\nContent-Length: 0\r\n\r\n"
                 .to_vec(),
             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
         ]);
-        let client = loopback_client("paced.test", addr, 8 * 1024 * 1024);
+        let client = loopback_client("paced.test", fixture.addr, 8 * 1024 * 1024);
         let start = std::time::Instant::now();
         let response = client
-            .execute(get(&format!("http://paced.test:{}/", addr.port())))
+            .execute(get(&format!("http://paced.test:{}/", fixture.addr.port())))
             .await
             .expect("429 then 200 should succeed");
         let waited = start.elapsed();
@@ -506,13 +474,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn checks_exact_cumulative_declared_and_incomplete_body_lengths() {
+        let fixture = spawn_sequenced_server(vec![
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n3\r\ncde\r\n0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabcde".to_vec(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabc".to_vec(),
+        ]);
+        let client = loopback_client("bounded.test", fixture.addr, 4);
+        let url = format!(
+            "http://bounded.test:{}/?token=hidden-value",
+            fixture.addr.port()
+        );
+        assert_eq!(client.execute(get(&url)).await.unwrap().body, b"abcd");
+        let streamed = client.execute(get(&url)).await.unwrap_err();
+        assert!(streamed.to_string().contains("streamed"));
+        let declared = client.execute(get(&url)).await.unwrap_err();
+        assert!(declared.to_string().contains("Content-Length"));
+        let truncated = client.execute(get(&url)).await.unwrap_err();
+        assert!(!truncated.to_string().contains("hidden-value"));
+    }
+
+    #[tokio::test]
     async fn enforces_size_cap_on_chunked_body() {
-        let addr = spawn_sequenced_server(vec![
+        let fixture = spawn_sequenced_server(vec![
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\nAAAAAAAAAAAAAAAA\r\n0\r\n\r\n".to_vec(),
         ]);
-        let client = loopback_client("big.test", addr, 8);
+        let client = loopback_client("big.test", fixture.addr, 8);
         let error = client
-            .execute(get(&format!("http://big.test:{}/", addr.port())))
+            .execute(get(&format!("http://big.test:{}/", fixture.addr.port())))
             .await
             .expect_err("oversized chunked body must be rejected");
         assert!(format!("{error:?}").contains("cap"));
@@ -539,7 +529,7 @@ mod tests {
         // loopback address, which the guard drops — so reqwest never connects to
         // the server and the fetch fails.
         let result = client
-            .execute(get(&format!("http://localhost:{}/", server.port())))
+            .execute(get(&format!("http://localhost:{}/", server.addr.port())))
             .await;
         // Security property: the connection is refused. (The descriptive reason
         // does not survive — reqwest discards the resolver's error detail; see

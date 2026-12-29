@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use axum::{
     Json,
     extract::{OriginalUri, Path, Query, State},
@@ -26,7 +24,7 @@ use crate::session_runtime::{
     require_session_csrf, session_cookie_header, session_cookie_value, store_pending_oauth_login,
     take_pending_oauth_login, to_status,
 };
-use crate::state::{AppState, CachedCapabilityReport, PendingOAuthLogin, StoredSession};
+use crate::state::{AppState, PendingOAuthLogin, SessionCache, StoredSession};
 use crate::wikimedia_capabilities::probe_with_targets;
 use crate::{
     capability_report_for_local_token, capability_report_for_request, resolved_wiki_config,
@@ -180,13 +178,7 @@ pub(crate) async fn complete_auth_callback(
         csrf_token: next_csrf_token(),
         created_at_ms: current_ms,
         last_seen_at_ms: current_ms,
-        capability_cache: HashMap::from([(
-            pending.wiki_id.clone(),
-            CachedCapabilityReport {
-                fetched_at_ms: current_ms,
-                report: capability_report,
-            },
-        )]),
+        capability_cache: SessionCache::seeded(capability_report, current_ms),
         action_history: Vec::new(),
     };
     let session_id = install_session(state, session_cookie_value(headers), stored).await?;
@@ -336,13 +328,7 @@ pub(crate) async fn post_bootstrap_session(
         csrf_token: next_csrf_token(),
         created_at_ms: current_ms,
         last_seen_at_ms: current_ms,
-        capability_cache: HashMap::from([(
-            default_wiki_id,
-            CachedCapabilityReport {
-                fetched_at_ms: current_ms,
-                report: capabilities,
-            },
-        )]),
+        capability_cache: SessionCache::seeded(capabilities, current_ms),
         action_history: Vec::new(),
     };
 

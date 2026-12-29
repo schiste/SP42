@@ -4,8 +4,8 @@ use leptos::prelude::*;
 use sp42_core::{EditorIdentity, QueuedEdit};
 use sp42_live::live_operator_query_matches;
 
-use crate::components::filter_bar::PatrolFilterParams;
 use crate::platform::console;
+use crate::platform::live::PatrolFilterParams;
 
 pub(super) struct PatrolQueueController {
     pub(super) filters: ReadSignal<PatrolFilterParams>,

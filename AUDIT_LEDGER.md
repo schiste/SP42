@@ -22,7 +22,7 @@ Green topics go directly to a worker. For Yellow topics, scope each turn to one 
 
 - [ ] #1 Implicit state machines and lifecycle flags — Red · A–D verified locally, merge pending
 - [ ] #7 Error swallowing and silent failures — Green · A–D verified locally, merge pending
-- [ ] #8 Races and concurrency hazards — Red
+- [ ] #8 Races and concurrency hazards — Red · A recorded
 - [ ] #9 Duplicate business logic and semantic drift — Red
 
 ## Wave 4 · Latency, CPU and memory
@@ -425,3 +425,31 @@ The gate identified 55 sites in 0.78 s. This includes a dropped URL hash update 
 
 - Failure gate zero in 0.87 s. The workspace build, strict Clippy, 1,317 host tests including both operator integrations, 118 Wasm tests and eight Node service worker cases passed. One live test remained ignored. The distribution scan passed at 1,828,128 bytes raw and 694,261 gzip. Local Chromium fixtures checked both layouts and themes, session retry and a failed logout followed by success. A private sentinel stayed out of both the page and the console.
 - Review traced error conversion at the HTTP, MCP and UI boundaries, task ownership, retained queue rows and accepted-only updates. Both token and patrol request failure preserve the accepted edit and add a safe warning to response and history. Failed pollers leave on-demand reads available. Existing successful action previews, structured MediaWiki API codes and info, and the published runtime inspection field remain intact. Private response bodies are omitted on transport or unsuccessful HTTP status errors.
+
+## #8 · Races and concurrency hazards
+
+### #8 A · Discovery and target design at `eb9dd8e`
+
+Paths omit `crates/` and each Rust crate's `src/`. SP42 has file and MediaWiki persistence, no SQL payment, webhook or database cron path. These interfaces retain the public API, caller-supplied revisions, existing error shapes and file names.
+
+| Location | Race and risk | Proposed synchronization |
+| --- | --- | --- |
+| `sp42-server/action_routes.rs:57–95,282–341`, `citation_routes.rs:475–500` | Identical concurrent requests can repeat upstream actions and append duplicate history. | Reserve the session, operation and exact validated input before token or write awaits. Return a conflict for a duplicate in flight. Drop the reservation on every exit. Keep the existing save base revision. |
+| `sp42-server/storage_routes.rs:50–78,114–145,909–948`, `session_runtime.rs:88–98`, `main.rs:355–369` | A second credential lookup after CSRF can change authority during logout. | Derive the write context from the same validated snapshot. Keep caller CAS rules. |
+| `sp42-server/storage_routes.rs:716–795` | Concurrent ledger appends lose an entry on conflict or overwrite the document with a missing base. | Serialize per document, require a positive revision, and reread and merge only on an explicit version conflict with a bounded retry count. Do not retry ambiguous failures. |
+| `sp42-server/review_routes.rs:176–206`, `sp42-platform/review_session.rs:280–285` | A slow open can repin the session after a newer open and discard findings. | Order same-key opens before resolving the revision. Recheck closure at commit. Preserve intentional historical review. |
+| `sp42-server/local_env.rs:145–158,226–240`, `auth_routes.rs:414` | Two credential writes can lose fields or expose a partial file. | Lock across read, merge and replace. Use exclusive private sibling files and run blocking I/O off the async executor. |
+| `sp42-types/traits.rs:186,221–239` | Process-local names permit two FileStorage instances to truncate the same temporary file across processes. | Exclusively create each sibling, retry collisions, close before atomic rename and clean only owned temporary files. |
+| `sp42-server/live_queue.rs:296–355`, `ingestion_supervisor.rs:216–227`, `runtime_status.rs:246`, `sp42-live/backlog_runtime.rs:79,128–154` | Concurrent polls and manual filters overwrite the shared continuation. | Serialize shared initialize → fetch → checkpoint per root and wiki across processes. Give filtered and paginated reads isolated state. |
+| `sp42-desktop/src-tauri/src/desktop.rs:103–106,133–164`, `sp42-server/main.rs:300–351` | The window can contact a missing or unrelated listener before its child binds. | Wait for a bounded, child-specific post-bind readiness signal. Handle termination and timeout before opening the window. Remote mode stays independent. |
+| `sp42-app/app.rs:61–105,241–258,454–459,567`, `platform/auth.rs:141–145,210–268,312–315`, `platform/http.rs:43–50,174–185` | A stale session probe or background status response can overwrite identity or CSRF after logout. A 401 on the probe can re-enter refresh. | Cancel superseded probes and commit only the current result. Fence token updates across session changes. A confirmed change must close the old view even on a failed follow-up. Do not recursively retry a session 401. |
+| `sp42-app/pages/patrol/load_controller.rs:50–154`, `view_components.rs:100–109,338,438`, `eventstream_controller.rs:29–45` | Overlapping filters consume the wrong selection flag, replace newer rows or erase live events. | Capture load mode and selection before awaiting. Cancel replaced reads, guard every completion and preserve live arrivals. |
+| `sp42-app/pages/patrol/action_controller.rs:90–122,182–197,230–260`, `revision_artifacts.rs:292–405` | Group and selection can change between submission and completion. Separate edit and patrol paths overlap. | Synchronously reserve one shared mutation slot, snapshot submitted IDs and note, then reconcile only those IDs and unchanged inputs. |
+| `sp42-app/pages/patrol/revision_artifacts.rs:126–150,229–282`, `components/rendered_hunk_preview.rs:71–103` | A replaced read or old prefetch can repopulate invalidated entries. | Abort replaceable reads on disposal and reject stale cache fills. Keep existing active request tickets. |
+| `sp42-app/pages/citation.rs:76–85,188–201,516,589–607,676–689,792–804,899–922`, `citation/actions.rs:139–195` | Reverification can recreate a sibling's unlocked card. Failed session lookups can start a second local login. | Hold a report-wide claim until the operation completes. Distinguish an unavailable session check from a confirmed anonymous session. |
+
+**Planner review.** Approved this design for implementation. In-process reservations cover overlapping work. They cannot establish exactly-once delivery after an ambiguous upstream failure, a process restart or across independent replicas. The external service controls final write preconditions. Never hold a session map guard over I/O. Use bounded or released key sets, scoped cancellation for reads and a synchronous claim for writes. Test ten overlapping submissions, different keys, reverse completions and release on cancellation. Existing atomic feedback drains, consumed OAuth states, single-owner event reducers, local toggles and serialized page submissions need no duplicate lock.
+
+### #8 B · Concurrency checks
+
+The static check rejected 22 sites in 0.12 s. These include the unscoped wiki-suggestion effect at `sp42-app/app.rs:470` and all three write credential lookups. Self-tests reject an asynchronous find followed by an unguarded update, late guard acquisition, an unscoped effect setter and a nonexclusive temporary file. Dynamic tests must verify exclusion and cancellation because syntax alone cannot establish those properties.

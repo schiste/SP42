@@ -119,6 +119,23 @@ pub(crate) fn oauth_client_config_for_request(
     callback_base: &str,
     wiki_id: &str,
 ) -> Result<OAuthClientConfig, (StatusCode, Json<serde_json::Value>)> {
+    let redirect = format!("{callback_base}{AUTH_CALLBACK_PATH}");
+    oauth_client_config(state, wiki_id, &redirect, "oauth")
+}
+
+pub(crate) fn oauth_client_config_from_pending(
+    state: &AppState,
+    pending: &PendingOAuthLogin,
+) -> Result<OAuthClientConfig, (StatusCode, Json<serde_json::Value>)> {
+    oauth_client_config(state, &pending.wiki_id, &pending.redirect_uri, "pending")
+}
+
+fn oauth_client_config(
+    state: &AppState,
+    wiki_id: &str,
+    redirect: &str,
+    source: &'static str,
+) -> Result<OAuthClientConfig, (StatusCode, Json<serde_json::Value>)> {
     let config =
         crate::resolved_wiki_config(state, wiki_id).map_err(|message| invalid_payload(&message))?;
     let client_id = state
@@ -126,37 +143,8 @@ pub(crate) fn oauth_client_config_for_request(
         .client_id()
         .ok_or_else(|| invalid_payload("oauth client id is missing"))?
         .to_string();
-    let redirect_uri = reqwest::Url::parse(&format!("{callback_base}{AUTH_CALLBACK_PATH}"))
-        .map_err(|error| invalid_payload(&format!("oauth redirect URI was invalid: {error}")))?;
-
-    Ok(OAuthClientConfig {
-        client_id,
-        authorize_url: config.oauth_authorize_url,
-        token_url: config.oauth_token_url,
-        redirect_uri,
-        // Request the full action grants so OAuth-logged-in users can pass the
-        // capability gates for editing/patrol/rollback, not just read (the
-        // capability derivation needs editpage + rollback). Codex review #90.
-        scopes: ["basic", "editpage", "patrol", "rollback"]
-            .into_iter()
-            .map(str::to_string)
-            .collect(),
-    })
-}
-
-pub(crate) fn oauth_client_config_from_pending(
-    state: &AppState,
-    pending: &PendingOAuthLogin,
-) -> Result<OAuthClientConfig, (StatusCode, Json<serde_json::Value>)> {
-    let config = crate::resolved_wiki_config(state, &pending.wiki_id)
-        .map_err(|message| invalid_payload(&message))?;
-    let client_id = state
-        .local_oauth
-        .client_id()
-        .ok_or_else(|| invalid_payload("oauth client id is missing"))?
-        .to_string();
-    let redirect_uri = reqwest::Url::parse(&pending.redirect_uri)
-        .map_err(|error| invalid_payload(&format!("pending redirect URI was invalid: {error}")))?;
+    let redirect_uri = reqwest::Url::parse(redirect)
+        .map_err(|error| invalid_payload(&format!("{source} redirect URI was invalid: {error}")))?;
 
     Ok(OAuthClientConfig {
         client_id,

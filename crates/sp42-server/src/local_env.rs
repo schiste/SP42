@@ -140,7 +140,7 @@ pub const WRITABLE_CREDENTIAL_KEYS: [&str; 3] = [
 ///
 /// # Errors
 ///
-/// Returns an error if a key is not writable or the file cannot be written.
+/// Returns an error if a key is not writable or the file cannot be read or written.
 pub fn write_local_credentials(updates: &[(String, String)]) -> std::io::Result<String> {
     for (key, _) in updates {
         if !WRITABLE_CREDENTIAL_KEYS.contains(&key.as_str()) {
@@ -152,7 +152,7 @@ pub fn write_local_credentials(updates: &[(String, String)]) -> std::io::Result<
     }
 
     let target = target_env_path();
-    let existing = fs::read_to_string(&target).unwrap_or_default();
+    let existing = read_credential_file(&target)?;
     let merged = merge_env(&existing, updates);
     fs::write(&target, merged)?;
     restrict_permissions(&target);
@@ -161,6 +161,14 @@ pub fn write_local_credentials(updates: &[(String, String)]) -> std::io::Result<
         || LOCAL_ENV_FILE_NAME.to_string(),
         |name| name.to_string_lossy().to_string(),
     ))
+}
+
+fn read_credential_file(target: &Path) -> std::io::Result<String> {
+    match fs::read_to_string(target) {
+        Ok(contents) => Ok(contents),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(error),
+    }
 }
 
 /// Update an existing `.env.wikimedia.local` in place, otherwise create one in
@@ -320,6 +328,24 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{LocalOAuthConfig, parse_local_env};
+
+    #[test]
+    fn only_a_missing_credential_file_is_treated_as_new() -> std::io::Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("sp42-invalid-credentials-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let file = dir.join("config");
+        assert_eq!(super::read_credential_file(&file)?, "");
+        fs::write(&file, [0xff])?;
+        let result = super::read_credential_file(&file);
+        fs::remove_file(file)?;
+        fs::remove_dir(dir)?;
+        assert_eq!(
+            result.expect_err("invalid UTF-8").kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        Ok(())
+    }
 
     #[test]
     fn debug_exposes_presence_only() {

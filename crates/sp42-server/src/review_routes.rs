@@ -7,7 +7,7 @@
 //! session+CSRF gated (ADR-0002): the agent side rides the CLI's bridge
 //! bootstrap, the operator side rides the browser session cookie.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -180,23 +180,6 @@ fn reopen_gate_error(
     Ok(())
 }
 
-/// Open a new session or resume an existing one, honoring the reopen gate:
-/// a session the operator explicitly ended refuses a plain reopen.
-fn open_or_resume(
-    entry: Option<&mut ReviewSessionEntry>,
-    reopen_requested: bool,
-    title: &str,
-    rev_id: u64,
-    now_ms: i64,
-) -> Result<Option<ReviewSessionSnapshot>, RouteError> {
-    let Some(entry) = entry else {
-        return Ok(None);
-    };
-    reopen_gate_error(&entry.session, reopen_requested, title)?;
-    entry.session.resume(rev_id, now_ms);
-    Ok(Some(entry.session.snapshot()))
-}
-
 /// `POST /dev/review/open` — open or resume a review session on a page.
 ///
 /// Session + CSRF gated: the route mutates server state and (for a latest-
@@ -227,25 +210,21 @@ pub(crate) async fn post_review_open(
     let now_ms = state.clock.now_ms();
 
     let mut store = state.review_sessions.write().await;
-    let resumed = open_or_resume(store.get_mut(&key), payload.reopen, &title, rev_id, now_ms)?;
-    let (session, findings, chat) = if let Some(snapshot) = resumed {
-        let (findings, chat) = store
-            .get(&key)
-            .map(|entry| (entry.session.findings.clone(), entry.session.chat.clone()))
-            .unwrap_or_default();
-        (snapshot, findings, chat)
-    } else {
-        let session = ReviewSession::open(&payload.wiki_id, &title, rev_id, now_ms);
-        let snapshot = session.snapshot();
-        store.insert(
-            key,
-            ReviewSessionEntry {
-                session,
-                notify: Arc::new(Notify::new()),
-            },
-        );
-        (snapshot, Vec::new(), Vec::new())
+    let entry = match store.entry(key) {
+        Entry::Occupied(entry) => {
+            let entry = entry.into_mut();
+            reopen_gate_error(&entry.session, payload.reopen, &title)?;
+            entry.session.resume(rev_id, now_ms);
+            entry
+        }
+        Entry::Vacant(slot) => slot.insert(ReviewSessionEntry {
+            session: ReviewSession::open(&payload.wiki_id, &title, rev_id, now_ms),
+            notify: Arc::new(Notify::new()),
+        }),
     };
+    let session = entry.session.snapshot();
+    let findings = entry.session.findings.clone();
+    let chat = entry.session.chat.clone();
     drop(store);
     publish_review_signal(&state, &session).await;
     // Attached verification findings overlay the outline: each marker joins

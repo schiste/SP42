@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise bootstrap overlap and optionally count report rows in the production Wasm."""
+"""Exercise bootstrap overlap, report rendering and service worker isolation in Chrome."""
 import json
 import shutil
 import subprocess
@@ -30,12 +30,12 @@ class Fixture(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         path = urlsplit(self.path).path
-        if not self.server.render:
+        if not (self.server.render or self.server.cache):
             return self.send_error(404)
         body = self.rfile.read(min(int(self.headers.get('Content-Length', '0')), 4096))
-        if path in ('/render-failed', '/render-passed'):
+        if path in ('/render-failed', '/render-passed', '/fixture-failed', '/fixture-passed'):
             with self.server.arrivals:
-                if path == '/render-failed':
+                if path.endswith('-failed'):
                     self.server.failure = body.decode('utf-8', 'replace') or 'Browser error'
                 self.server.complete = True
                 self.server.arrivals.notify_all()
@@ -59,6 +59,16 @@ class Fixture(SimpleHTTPRequestHandler):
 
     def do_GET(self):
         path = urlsplit(self.path).path
+        if self.server.cache:
+            cookie = self.headers.get('Cookie', 'public').encode()
+            if path == '/worker-test':
+                return self.reply(b'<script src="/worker-test.js"></script>', 'text/html')
+            if path == '/worker-test.js':
+                return self.reply(Path(__file__).with_name('test-worker-cache.js').read_bytes(), 'text/javascript')
+            if path in ('/operator/live/enwiki', '/runtime-config.js', '/icons/user.svg') or self.path.startswith('/?'):
+                return self.reply(cookie, 'text/plain')
+            if path == '/sp42-app-0123456789abcdef.js':
+                return self.reply(cookie, 'text/javascript')
         if self.server.render and path == '/runtime-config.js':
             return self.reply(Path(__file__).with_name('test-report-render.js').read_bytes(), 'text/javascript')
         if self.server.render and path == '/auth/session':
@@ -89,23 +99,28 @@ def main():
         server.started = []
         server.finished = set()
         server.render = '--render' in sys.argv
+        server.cache = '--cache' in sys.argv
+        start = 'worker-test' if server.cache else ''
         server.complete = False
         server.failure = None
-        server.release = server.render
+        server.release = server.render or server.cache
         worker = threading.Thread(target=server.serve_forever)
         worker.start()
         try:
             with subprocess.Popen([chrome, '--headless', '--disable-background-networking',
                                    '--no-first-run', '--no-proxy-server', f'--user-data-dir={profile}',
-                                   f'http://127.0.0.1:{server.server_port}/']) as browser:
+                                   f'http://127.0.0.1:{server.server_port}/{start}']) as browser:
                 try:
                     with server.arrivals:
-                        if server.render:
+                        if server.render or server.cache:
                             if not server.arrivals.wait_for(lambda: server.complete, 45):
-                                sys.exit('Report fixture timed out')
+                                sys.exit('Chrome fixture timed out')
                             if server.failure:
                                 sys.exit(server.failure)
-                            print('102 findings, bounded initial render, deferred group and preserved editor passed')
+                            if server.cache:
+                                print('Chrome retained only public shell assets across two authenticated identities')
+                            else:
+                                print('102 findings, bounded initial render, deferred group and preserved editor passed')
                             return
                         server.arrivals.wait_for(lambda: len(server.started) >= len(READS), 20)
                         if sorted(server.started) != sorted(READS):

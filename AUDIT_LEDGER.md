@@ -28,7 +28,7 @@ Green topics go directly to a worker. For Yellow topics, scope each turn to one 
 ## Wave 4 · Latency, CPU and memory
 
 - [ ] #2 Memory leaks and resource cleanup — Yellow · A–D verified locally, merge pending
-- [ ] #3 Data fetching, I/O cascades and sequential async work — Yellow
+- [ ] #3 Data fetching, I/O cascades and sequential async work — Yellow · A recorded
 - [ ] #6 Over-fetching and payload bloat — Green
 - [ ] #10 CPU hotspots and render thrashing — Yellow
 - [ ] #15 Cache invalidation, stampedes and memory bounds — Yellow
@@ -535,3 +535,29 @@ The first production and fixture scan reported 23 sites in 0.38 s. Injected miss
 ### #2 D · Verification
 
 1,357 host tests passed, one live test ignored. All 140 Wasm tests passed with the Node warning hook, together with the service worker suite and seven standalone desktop checks. SIGINT and SIGTERM each closed an upgraded socket and completed an accepted POST before exit. A mock listener released its port in the original runtime. Five Chromium mount cycles with ten entry calls each showed exactly one listener per watched event, zero after disposal and no teardown on simulated back/forward suspension. Session races, retry and workspace smoke tests passed. Release 1,769,271 raw and 712,182 gzip bytes. Host Clippy, dependency, configuration and security checks passed. The extra cross-target Wasm Clippy pass reported pre-existing pedantic and documentation findings outside the cleanup changes. Diff review checked close ordering, stale monitor generations, pending writes, explicit timeout errors and unchanged HTTP responses.
+
+## Wave 4 · #3 · Fetching and asynchronous work
+
+### A · Discovery at `5eb610a`
+
+Paths relative to `crates/`. Each row shows the critical dependency and the risk of independent or repeated I/O.
+
+| Module and line | Finding and risk | Proposed change |
+| --- | --- | --- |
+| `sp42-cli/src/main.rs:1084–1104,2732–2783` | Nine independent diagnostic GETs incur nine round trips. JSONL cases would multiply inference concurrency if naively joined. | Overlap the fixed GET set, preserve first error in endpoint order. Keep the shared model panel within its configured cap. |
+| `sp42-app/src/platform/bootstrap.rs:17–52` | Four diagnostic reads wait for PWA initialization and each other. | Join under the root read ticket, preserve ordered diagnostics. Test overlapping request spans. |
+| `sp42-app/src/pages/patrol/revision_artifacts.rs:130–164,226–252` | Unbounded serial queue prefetch overlaps the selected pair. | Bound speculative reads, deduplicate complete pairs and retain cancellation. |
+| `sp42-app/src/pages/citation.rs:730,919–926` | Each open panel refetches all proposals for a revision. | Share lazy, revision-scoped reads across sibling rows, expire on writes and allow retries. |
+| `sp42-server/src/auth_routes.rs:138–158`, `wikimedia_capabilities.rs:126–128` | Profile is repeated and token and rights reads are serialized. | Reuse the validated identity and overlap independent reads after success. |
+| `sp42-server/src/storage_routes.rs:433–480,561–583` | Loading preferences, registry and rules waits for unrelated reads. | Join with separate notes. Keep team selection after registry and conflict rereads after writes. |
+| `sp42-server/src/live_queue.rs:129–133,439–451,483–491`, `revision_artifacts.rs:206–221` | Risk blocks the diff, a missing pair can be requested twice, rendering sides serialize. | Load the pair once alongside scoring, join before/after, keep section lookup before HTML. |
+| `sp42-server/src/runtime_status.rs:178,235–239,297–306`, `session_runtime.rs:129–136` | Repeated readiness, coordination and session snapshots can disagree. | Reuse request-local values, join unrelated reads only. |
+| `sp42-server/src/citation_routes.rs:122–126,584–641`, `parsoid_editor.rs:281–289` | Duplicate URL requests consume rate quota and independent edit preparation is serialized. | Deduplicate including misses and pace distinct calls. Overlap independent read-only work, preserve token checks before writes in `action_routes.rs:359–406,608–610`. |
+| `sp42-citation/src/citation/concurrency.rs:27–31`, `page.rs:814–822,919–969` | A slow first result holds completed slots. Whole chunks block ready work. | Refill slots on completion and restore input order, respecting page and book concurrency caps. |
+| `sp42-citation/src/citation/page.rs:265–267,328–340,706,958`, `openlibrary.rs:427–448`, `search_inside.rs:314` | Repeated book, archive or metadata requests and repeated overflow sources. | Share per-page lookups, keep distinct claims, archive priority and body memory bounds. |
+
+There is no SQL ORM in these request paths. Count network calls instead. Exclusions include send → decode, auth → conditional reads, stream checkpoints, rate limits, ordered first-hit search, Wikidata statement → label lookup, credential and token preconditions, fixture-only in-memory previews and write/readback. Cross-request cache misses belong to #15.
+
+### B · Regression gate
+
+`scripts/check-fetching.py` found 18 sites in 0.14 s. It detects ordered buffering, recognized independent read pairs, fetch loops and direct transport in leaves. The self-test distinguishes looped reads from an ordered cursor and response decoding. Review loop exceptions individually, including socket sends, upstream pacing, retry and first-hit selection. Use integration counters for actual concurrency and request multiplicity.

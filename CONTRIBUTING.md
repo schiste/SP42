@@ -40,7 +40,7 @@ Run the fast source checks from the repository root with Python 3.11 or newer.
 Stage new Rust source files so the tracked-file scans can see them.
 
 ```sh
-for check in rust-modules unused-bindings unused-css dependency-usage config boundaries normalization architecture lifecycle errors concurrency policies resources; do
+for check in rust-modules unused-bindings unused-css dependency-usage config boundaries normalization architecture lifecycle errors concurrency policies resources fetching; do
   python3 "scripts/check-$check.py" --self-test || exit 1
   python3 "scripts/check-$check.py" || exit 1
 done

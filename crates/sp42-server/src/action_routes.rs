@@ -10,12 +10,12 @@ use tracing::info;
 
 use sp42_core::{
     ActionError, ActionExecutionHistoryReport, ActionExecutionLogEntry,
-    ActionExecutionStatusReport, ActionResponseSummary, CitationConcernKind,
-    DevAuthCapabilityReport, FlagState, PatrolRequest, RollbackRequest,
-    SessionActionExecutionRequest, SessionActionExecutionResponse, SessionActionKind, TokenKind,
-    UndoRequest, WikiPageSaveRequest, WikitextEditOutcome, WikitextEditor, WikitextEditorError,
-    WikitextNodeLocator, WikitextPageRef, execute_fetch_token, execute_patrol, execute_rollback,
-    execute_undo, execute_wiki_page_save, parse_action_response_summary, replace_exactly_once,
+    ActionExecutionStatusReport, CitationConcernKind, DevAuthCapabilityReport, FlagState,
+    PatrolRequest, RollbackRequest, SessionActionExecutionRequest, SessionActionExecutionResponse,
+    SessionActionKind, TokenKind, UndoRequest, WikiPageSaveRequest, WikitextEditOutcome,
+    WikitextEditor, WikitextEditorError, WikitextNodeLocator, WikitextPageRef, execute_fetch_token,
+    execute_patrol, execute_rollback, execute_undo, execute_wiki_page_save,
+    parse_action_response_summary, replace_exactly_once,
 };
 use sp42_types::HttpResponse;
 
@@ -109,33 +109,20 @@ pub(crate) async fn post_execute_action(
 fn action_response_payload(
     payload: &SessionActionExecutionRequest,
     actor: String,
-    response: &HttpResponse,
-    summary: &ActionResponseSummary,
-    response_preview: &str,
+    outcome: &ActionOutcome,
 ) -> SessionActionExecutionResponse {
-    let mut warnings = summary.warnings.clone();
-    if summary.nochange {
-        warnings.push("no change — the edit may have already been reverted".to_string());
-    }
     SessionActionExecutionResponse {
         wiki_id: payload.wiki_id.clone(),
         kind: payload.kind,
         rev_id: payload.rev_id,
-        accepted: !summary.nochange,
+        accepted: outcome.accepted,
         actor: Some(actor),
-        http_status: Some(response.status),
-        api_code: summary.api_code.clone(),
-        retryable: summary.retryable,
-        warnings,
-        result: summary.result.clone(),
-        message: if summary.nochange {
-            Some("no change — the edit may have already been reverted".to_string())
-        } else {
-            Some(format!(
-                "MediaWiki HTTP {} {}",
-                response.status, response_preview
-            ))
-        },
+        http_status: outcome.http_status,
+        api_code: outcome.api_code.clone(),
+        retryable: outcome.retryable,
+        warnings: outcome.warnings.clone(),
+        result: outcome.result.clone(),
+        message: outcome.message(),
     }
 }
 
@@ -161,47 +148,19 @@ async fn handle_action_success(
     executed: ExecutedAction,
 ) -> Result<(StatusCode, Json<SessionActionExecutionResponse>), (StatusCode, Json<serde_json::Value>)>
 {
-    let response_summary = executed
-        .summary(payload.kind.label())
+    let preview = truncate_response_body(&executed.http.body);
+    let outcome = executed
+        .outcome(payload.kind.label(), Some(preview))
         .map_err(|error| action_error_response(&error))?;
-    let response = executed.http;
-    let response_preview = truncate_response_body(&response.body);
-    let mut warnings = response_summary.warnings.clone();
-    if response_summary.nochange {
-        warnings.push("no change — the edit may have already been reverted".to_string());
-    }
-    let log_entry = build_action_log_entry(
-        executed_at_ms,
-        payload,
-        ActionLogOutcome {
-            accepted: !response_summary.nochange,
-            http_status: Some(response.status),
-            api_code: response_summary.api_code.clone(),
-            retryable: response_summary.retryable,
-            warnings,
-            result: response_summary.result.clone(),
-            response_preview: Some(response_preview.clone()),
-            error: if response_summary.nochange {
-                Some("no change — the edit may have already been reverted".to_string())
-            } else {
-                None
-            },
-        },
-    );
+    let mut response_payload = action_response_payload(payload, session.username.clone(), &outcome);
+    let log_entry = build_action_log_entry(executed_at_ms, payload, outcome);
     // Record a declined action locally without writing a public audit entry.
-    let audit_warning = if response_summary.nochange {
+    let audit_warning = if log_entry.accepted {
+        record_action_side_effects(state, session, headers, payload, &log_entry).await
+    } else {
         record_action_execution(state, &session.session_id, log_entry).await;
         None
-    } else {
-        record_action_side_effects(state, session, headers, payload, &log_entry).await
     };
-    let mut response_payload = action_response_payload(
-        payload,
-        session.username.clone(),
-        &response,
-        &response_summary,
-        &response_preview,
-    );
     if let Some(warning) = audit_warning {
         response_payload
             .warnings
@@ -233,7 +192,7 @@ async fn handle_action_failure(
     let log_entry = build_action_log_entry(
         executed_at_ms,
         payload,
-        ActionLogOutcome {
+        ActionOutcome {
             accepted: false,
             http_status: logged_http_status.or(Some(status)),
             api_code,
@@ -272,12 +231,31 @@ impl From<HttpResponse> for ExecutedAction {
 }
 
 impl ExecutedAction {
-    pub(crate) fn summary(&self, label: &str) -> Result<ActionResponseSummary, ActionError> {
+    pub(crate) fn outcome(
+        &self,
+        label: &str,
+        response_preview: Option<String>,
+    ) -> Result<ActionOutcome, ActionError> {
         let mut summary = parse_action_response_summary(&self.http, label)?;
         if let Some(message) = self.patrol_warning {
             summary.warnings.push(message.into());
         }
-        Ok(summary)
+        let error = summary
+            .nochange
+            .then(|| "no change — the edit may have already been reverted".to_owned());
+        if let Some(message) = &error {
+            summary.warnings.push(message.clone());
+        }
+        Ok(ActionOutcome {
+            accepted: !summary.nochange,
+            http_status: Some(self.http.status),
+            api_code: summary.api_code,
+            retryable: summary.retryable,
+            warnings: summary.warnings,
+            result: summary.result,
+            response_preview,
+            error,
+        })
     }
 }
 
@@ -708,7 +686,7 @@ async fn patrol_original_edit_if_possible(
 fn build_action_log_entry(
     executed_at_ms: i64,
     payload: &SessionActionExecutionRequest,
-    outcome: ActionLogOutcome,
+    outcome: ActionOutcome,
 ) -> ActionExecutionLogEntry {
     ActionExecutionLogEntry {
         executed_at_ms,
@@ -729,15 +707,28 @@ fn build_action_log_entry(
     }
 }
 
-struct ActionLogOutcome {
-    accepted: bool,
-    http_status: Option<u16>,
-    api_code: Option<String>,
-    retryable: bool,
-    warnings: Vec<String>,
-    result: Option<String>,
+pub(crate) struct ActionOutcome {
+    pub(crate) accepted: bool,
+    pub(crate) http_status: Option<u16>,
+    pub(crate) api_code: Option<String>,
+    pub(crate) retryable: bool,
+    pub(crate) warnings: Vec<String>,
+    pub(crate) result: Option<String>,
     response_preview: Option<String>,
     error: Option<String>,
+}
+
+impl ActionOutcome {
+    pub(crate) fn message(&self) -> Option<String> {
+        if let Some(message) = &self.error {
+            return Some(message.clone());
+        }
+        let status = self.http_status?;
+        Some(match &self.response_preview {
+            Some(preview) => format!("MediaWiki HTTP {status} {preview}"),
+            None => format!("MediaWiki HTTP {status}"),
+        })
+    }
 }
 
 /// Current month and year in French for template date parameters.
@@ -969,8 +960,21 @@ pub(crate) fn authorize_action(
         SessionActionKind::Undo => (capabilities.editing.can_undo, "undo"),
         SessionActionKind::TagCitationNeeded
         | SessionActionKind::InlineEdit
-        | SessionActionKind::FlagCitation => (capabilities.editing.can_edit, "edit"),
+        | SessionActionKind::FlagCitation => return authorize_edit(report),
     };
+    require_capability(allowed, permission)
+}
+
+pub(crate) fn authorize_edit(
+    report: &DevAuthCapabilityReport,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    require_capability(report.capabilities.editing.can_edit, "edit")
+}
+
+fn require_capability(
+    allowed: bool,
+    permission: &str,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
     if !allowed {
         return Err(forbidden_error(&format!(
             "The authenticated session does not currently have {permission} capability on this wiki."

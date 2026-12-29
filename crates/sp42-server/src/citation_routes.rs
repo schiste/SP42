@@ -8,12 +8,12 @@
 use std::time::Duration;
 
 use sp42_core::{
-    ActionError, ActionResponseSummary, BareUrlApplyRequest, BareUrlApplyResponse, BareUrlDeclined,
-    BareUrlOutcome, BareUrlProposal, BareUrlProposalsRequest, BareUrlProposalsResponse,
-    CitoidMetadata, PageVerificationRequest, TokenKind, VerifyOptions, WikitextEditor,
-    WikitextNodeKind, WikitextNodeLocator, WikitextPageRef, bare_url_references,
-    build_citoid_header, citoid_language, execute_fetch_token, extract_use_sites,
-    render_bare_url_citation, verify_one_use_site, verify_page,
+    ActionError, BareUrlApplyRequest, BareUrlApplyResponse, BareUrlDeclined, BareUrlOutcome,
+    BareUrlProposal, BareUrlProposalsRequest, BareUrlProposalsResponse, CitoidMetadata,
+    PageVerificationRequest, TokenKind, VerifyOptions, WikitextEditor, WikitextNodeKind,
+    WikitextNodeLocator, WikitextPageRef, bare_url_references, build_citoid_header,
+    citoid_language, execute_fetch_token, extract_use_sites, render_bare_url_citation,
+    verify_one_use_site, verify_page,
 };
 
 use axum::{
@@ -24,14 +24,12 @@ use axum::{
 };
 
 use crate::wiki_reads::{Citoid, CitoidLookup, fetch_latest_revid};
-use sp42_types::HttpResponse;
 
 use crate::action_routes::{
-    ExecutedAction, action_error_from_editor, action_error_response, replace_node_or_refuse,
-    save_page_edit,
+    ActionOutcome, ExecutedAction, action_error_from_editor, action_error_response, authorize_edit,
+    replace_node_or_refuse, save_page_edit,
 };
 use crate::config_for_state_wiki;
-use crate::http_errors::forbidden_error;
 use crate::runtime_adapters::BearerHttpClient;
 use crate::session_runtime::require_session_csrf;
 use crate::state::AppState;
@@ -448,19 +446,6 @@ pub(crate) async fn execute_bare_url_apply(
     .await
 }
 
-/// Gate that checks edit capability from a capability report.
-/// Returns Ok if `editing.can_edit` is true, or a 403 error otherwise.
-fn ensure_bare_url_edit_capability(
-    capabilities: &sp42_core::DevAuthCapabilityReport,
-) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
-    if !capabilities.capabilities.editing.can_edit {
-        return Err(forbidden_error(
-            "The authenticated session does not currently have edit capability on this wiki.",
-        ));
-    }
-    Ok(())
-}
-
 /// `POST /dev/citation/bare-url-apply` — the operator-confirmed write path.
 /// Session + CSRF gated exactly like `post_execute_action` (ADR-0002).
 pub(crate) async fn post_bare_url_apply(
@@ -478,24 +463,19 @@ pub(crate) async fn post_bare_url_apply(
         .map_err(|error| action_error_response(&error))?;
     let capabilities =
         crate::capability_report_for_session(&state, &session, &payload.wiki_id, false).await;
-    ensure_bare_url_edit_capability(&capabilities)?;
+    authorize_edit(&capabilities)?;
     let config = config_for_state_wiki(&state, &payload.wiki_id)?;
     let client = BearerHttpClient::new(state.http_client.clone(), session.access_token.clone());
     let response =
         execute_bare_url_apply(&client, &config, &payload, state.wikitext_editor.as_ref())
             .await
             .map_err(|error| action_error_response(&error))?;
-    let summary = response
-        .summary("bare-url-repair")
+    let outcome = response
+        .outcome("bare-url-repair", None)
         .map_err(|error| action_error_response(&error))?;
     Ok((
         StatusCode::OK,
-        Json(bare_url_apply_response(
-            &payload,
-            session.username.clone(),
-            &response.http,
-            &summary,
-        )),
+        Json(bare_url_apply_response(&payload, session.username, outcome)),
     ))
 }
 
@@ -504,28 +484,19 @@ pub(crate) async fn post_bare_url_apply(
 fn bare_url_apply_response(
     payload: &BareUrlApplyRequest,
     actor: String,
-    response: &HttpResponse,
-    summary: &ActionResponseSummary,
+    outcome: ActionOutcome,
 ) -> BareUrlApplyResponse {
-    let mut warnings = summary.warnings.clone();
-    if summary.nochange {
-        warnings.push("no change — the edit may have already been reverted".to_string());
-    }
     BareUrlApplyResponse {
         wiki_id: payload.wiki_id.clone(),
         rev_id: payload.rev_id,
-        accepted: !summary.nochange,
+        accepted: outcome.accepted,
         actor: Some(actor),
-        http_status: Some(response.status),
-        api_code: summary.api_code.clone(),
-        retryable: summary.retryable,
-        warnings,
-        result: summary.result.clone(),
-        message: if summary.nochange {
-            Some("no change — the edit may have already been reverted".to_string())
-        } else {
-            Some(format!("MediaWiki HTTP {}", response.status))
-        },
+        message: outcome.message(),
+        http_status: outcome.http_status,
+        api_code: outcome.api_code,
+        retryable: outcome.retryable,
+        warnings: outcome.warnings,
+        result: outcome.result,
     }
 }
 
@@ -541,9 +512,7 @@ mod tests {
         ScriptedWikitextNode, WikitextNodeKind,
     };
 
-    use super::{
-        Citoid, bare_url_template, collect_bare_url_proposals, ensure_bare_url_edit_capability,
-    };
+    use super::{Citoid, authorize_edit, bare_url_template, collect_bare_url_proposals};
 
     fn disabled_config() -> sp42_core::WikiConfig {
         sp42_wiki::WikiRegistry::embedded_default()
@@ -871,7 +840,7 @@ mod tests {
     }
 
     #[test]
-    fn ensure_bare_url_edit_capability_accepts_when_can_edit_true() {
+    fn authorize_edit_accepts_when_can_edit_true() {
         let report = DevAuthCapabilityReport {
             checked: true,
             wiki_id: "frwiki".to_string(),
@@ -885,13 +854,13 @@ mod tests {
             ..Default::default()
         };
 
-        let result = ensure_bare_url_edit_capability(&report);
+        let result = authorize_edit(&report);
 
         assert!(result.is_ok());
     }
 
     #[test]
-    fn ensure_bare_url_edit_capability_refuses_when_can_edit_false() {
+    fn authorize_edit_refuses_when_can_edit_false() {
         let report = DevAuthCapabilityReport {
             checked: true,
             wiki_id: "frwiki".to_string(),
@@ -905,7 +874,7 @@ mod tests {
             ..Default::default()
         };
 
-        let result = ensure_bare_url_edit_capability(&report);
+        let result = authorize_edit(&report);
 
         assert!(result.is_err());
         let (status, body) = result.unwrap_err();

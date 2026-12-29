@@ -4116,6 +4116,20 @@ async fn bare_url_apply_patrols_only_a_confirmed_save() {
             &bare_url_test_editor("https://example.org/article"),
         )
         .await;
+        if let Ok(receipt) = &result {
+            let outcome = receipt.outcome("bare-url-repair", None).expect("outcome");
+            assert_eq!(outcome.accepted, expected_requests == 4);
+            if outcome.accepted {
+                assert_eq!(outcome.message().as_deref(), Some("MediaWiki HTTP 200"));
+                assert!(outcome.warnings.is_empty());
+            } else {
+                assert_eq!(
+                    outcome.warnings,
+                    ["no change — the edit may have already been reverted"]
+                );
+                assert_eq!(outcome.message().as_ref(), outcome.warnings.first());
+            }
+        }
         assert_eq!(result.is_ok(), ok);
         assert_eq!(
             backend.total_requests.load(Ordering::SeqCst),

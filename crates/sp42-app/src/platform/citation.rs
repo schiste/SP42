@@ -1,6 +1,7 @@
 use sp42_core::{
-    BareUrlApplyRequest, BareUrlApplyResponse, BareUrlProposalsRequest, BareUrlProposalsResponse,
-    PageVerificationReport, ReverifyFindingRequest, ReverifyFindingResponse, routes,
+    BareUrlApplyRequest, BareUrlApplyResponse, BareUrlDeclined, BareUrlProposal,
+    BareUrlProposalsRequest, BareUrlProposalsResponse, PageVerificationReport,
+    ReverifyFindingRequest, ReverifyFindingResponse, routes,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -77,6 +78,44 @@ pub async fn fetch_bare_url_proposals(
     title: &str,
     rev_id: u64,
 ) -> Result<BareUrlProposalsResponse, String> {
+    fetch_proposal_page(wiki_id, title, rev_id).await
+}
+
+// The repair panel only consumes proposals. Check each decline with the wire
+// type, then discard it immediately. A Vec of zero-sized checks allocates no
+// backing storage, even when every reference declined.
+#[derive(serde::Deserialize)]
+#[serde(from = "BareUrlDeclined")]
+struct CheckedDecline;
+
+impl From<BareUrlDeclined> for CheckedDecline {
+    fn from(_: BareUrlDeclined) -> Self {
+        Self
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct RepairPage {
+    proposals: Vec<BareUrlProposal>,
+    #[serde(default, rename = "declined")]
+    _declined: Vec<CheckedDecline>,
+}
+
+pub(crate) async fn fetch_repair_proposals(
+    wiki_id: &str,
+    title: &str,
+    rev_id: u64,
+) -> Result<Vec<BareUrlProposal>, String> {
+    fetch_proposal_page::<RepairPage>(wiki_id, title, rev_id)
+        .await
+        .map(|page| page.proposals)
+}
+
+async fn fetch_proposal_page<T: serde::de::DeserializeOwned>(
+    wiki_id: &str,
+    title: &str,
+    rev_id: u64,
+) -> Result<T, String> {
     let request = BareUrlProposalsRequest {
         wiki_id: wiki_id.to_string(),
         title: title.to_string(),
@@ -115,4 +154,37 @@ pub async fn apply_bare_url_proposal(
 
     serde_json::from_slice(&bytes)
         .map_err(|error| format!("parse bare-url apply response: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn repair_projection_preserves_decline_validation_and_proposals() {
+        let response = BareUrlProposalsResponse {
+            proposals: vec![BareUrlProposal {
+                locator: sp42_core::WikitextNodeLocator {
+                    kind: sp42_core::WikitextNodeKind::Reference,
+                    ordinal: 3,
+                    expected_text: "old".into(),
+                },
+                url: "https://example.org".into(),
+                current_anchor: "old".into(),
+                replacement_wikitext: "new".into(),
+            }],
+            declined: vec![BareUrlDeclined {
+                ordinal: 1,
+                url: "https://example.org/missing".into(),
+                reason: sp42_core::BareUrlDeclineReason::MetadataUnavailable,
+            }],
+        };
+        let json = serde_json::to_string(&response).unwrap();
+        let checked = serde_json::from_str::<RepairPage>(&json).unwrap();
+        assert_eq!(checked.proposals, response.proposals);
+        assert!(serde_json::from_str::<RepairPage>(r#"{"proposals":[]}"#).is_ok());
+        let invalid = json.replace("metadata-unavailable", "unknown-reason");
+        assert!(serde_json::from_str::<RepairPage>(&invalid).is_err());
+    }
 }

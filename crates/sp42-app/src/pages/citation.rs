@@ -6,13 +6,13 @@ use crate::pages::{accepted_notice, refusal_detail};
 use leptos::prelude::*;
 use sp42_citation::{
     FindingGroup, finding_is_problem, page_verification_report_to_document, panel_agreement_label,
-    render_page_verification_text, source_unavailable_detail,
+    source_unavailable_detail,
 };
 use sp42_core::{
     CitationConcernKind, CitationFinding, CitationVerdict, CitoidMetadata, GroundingStatus,
     PageVerificationReport, ReverifyFindingResponse, SupportLevel, parse_page_target,
 };
-use sp42_reporting::ReportSection;
+use sp42_reporting::{ReportSection, render_report_document_text};
 use sp42_ui::{
     Button, ButtonProps, ButtonSurface, ButtonType, CommandBar, CommandBarProps, CommandTitle,
     CommandTitleProps, DataPanel, DataPanelProps, Density, DiffEditPanel, DiffEditPanelProps,
@@ -44,12 +44,6 @@ use report::LoadedReport;
 /// A re-verify result to fold into the page report: the card's stable identity
 /// (`ref_id`, `use_site_ordinal`) plus its freshly re-verified finding.
 type ReverifyTarget = (String, u32, ReverifyFindingResponse);
-
-/// Context handle the action row uses to fold a re-verify result into the page-level report, so a
-/// verdict change regroups the card (and updates the section counts/colors) rather than only
-/// refreshing the card in place. Provided by [`PageReportView`].
-#[derive(Clone, Copy)]
-struct ReverifyApply(Callback<ReverifyTarget>);
 
 async fn verify_page(
     ticket: &ReadTicket,
@@ -184,12 +178,15 @@ pub fn CitationSurface() -> impl IntoView {
                 })
             )}
 
-            {move || match report.get() {
-                LoadState::Failed(error) => StatusRegion(
-                    StatusRegionProps::new(ui_children(move || view! { {error} }.into_any()))
-                        .with_tone(Tone::Danger),
-                ).into_any(),
-                LoadState::Ready(current_report) => view! { <PageReportView loaded=current_report state=report /> }.into_any(),
+            {move || report.with(|state| match state {
+                LoadState::Failed(error) => {
+                    let error = error.clone();
+                    StatusRegion(
+                        StatusRegionProps::new(ui_children(move || view! { {error} }.into_any()))
+                            .with_tone(Tone::Danger),
+                    ).into_any()
+                },
+                LoadState::Ready(loaded) => page_report_view(loaded, report),
                 LoadState::Loading => sp42_ui::LoadingRegion(
                     sp42_ui::LoadingRegionProps::new("Verifying citations...")
                 ).into_any(),
@@ -200,26 +197,23 @@ pub fn CitationSurface() -> impl IntoView {
                     .into_any()
                 })))
                 .into_any(),
-            }}
+            })}
         }
         .into_any()
     })))
 }
 
-#[component]
-fn PageReportView(loaded: LoadedReport, state: RwSignal<LoadState<LoadedReport>>) -> impl IntoView {
+fn page_report_view(loaded: &LoadedReport, state: RwSignal<LoadState<LoadedReport>>) -> AnyView {
     provide_context(repair::ProposalReads::new());
     let identity = loaded.identity.clone();
-    provide_context(ReverifyApply(Callback::new(
-        move |(ref_id, ordinal, fresh): ReverifyTarget| {
-            state.maybe_update(|current| match current {
-                LoadState::Ready(active) => active.apply(&identity, ref_id, ordinal, fresh),
-                LoadState::Idle | LoadState::Loading | LoadState::Failed(_) => false,
-            });
-        },
-    )));
+    let reverify_apply = Callback::new(move |(ref_id, ordinal, fresh): ReverifyTarget| {
+        state.maybe_update(|current| match current {
+            LoadState::Ready(active) => active.apply(&identity, ref_id, ordinal, fresh),
+            LoadState::Idle | LoadState::Loading | LoadState::Failed(_) => false,
+        });
+    });
     let report = &loaded.report;
-    let stats = report.stats.clone();
+    let stats = &report.stats;
     let title = report.title.clone();
     let wiki = report.wiki_id.clone();
     let rev = report.rev_id;
@@ -242,41 +236,48 @@ fn PageReportView(loaded: LoadedReport, state: RwSignal<LoadState<LoadedReport>>
         failures = stats.extraction_failures,
     );
 
-    // Bucket findings into actionable groups (problems first). Each non-empty group
-    // becomes a labelled, collapsible section, so the eye scans section headers —
-    // not a verdict column buried inside per-card detail. Document order is kept
-    // within each group.
-    let mut findings = report.findings.clone();
-    findings.sort_by_key(|finding| finding.use_site_ordinal);
-    let total = findings.len();
-    let problem_count = findings
+    let total = report.findings.len();
+    let problem_count = report
+        .findings
         .iter()
         .filter(|finding| finding_is_problem(finding))
         .count();
-    let grouped: Vec<(FindingGroup, Vec<(CitationFinding, u64)>)> = FindingGroup::ALL
-        .into_iter()
-        .filter_map(|group| {
-            let items: Vec<_> = findings
-                .iter()
-                .filter(|finding| FindingGroup::of(finding) == group)
-                .map(|finding| (finding.clone(), loaded.action_revision(finding)))
-                .collect();
-            (!items.is_empty()).then_some((group, items))
+    let grouped: Vec<_> = loaded
+        .groups()
+        .map(|(group, items)| {
+            let cards = items
+                .into_iter()
+                .map(|finding| {
+                    let article_url = article_anchor_url(&wiki, &title, rev, &finding.ref_id);
+                    let card = finding_card(finding, article_url);
+                    let actions = finding_has_action_row(finding).then(|| {
+                        finding_action_row(
+                            finding,
+                            &wiki,
+                            &title,
+                            loaded.action_revision(finding),
+                            reverify_apply,
+                        )
+                    });
+                    view! { {card} {actions} }.into_any()
+                })
+                .collect::<Vec<_>>();
+            (group, cards)
         })
         .collect();
 
-    // Skipped / extraction-failure sections render fine as the shared text lines.
-    let other_sections: Vec<ReportSection> = page_verification_report_to_document(report)
+    let document = page_verification_report_to_document(report);
+    let report_text = render_report_document_text(&document);
+    let other_sections: Vec<ReportSection> = document
         .sections
         .into_iter()
         .filter(|section| section.name != "Findings")
         .collect();
-    let report_text = render_page_verification_text(report);
 
     InventoryShell(InventoryShellProps::new(ui_children(move || {
         view! {
             {InventoryHeader(
-                InventoryHeaderProps::new(format!("{wiki} · rev {rev}"), title.clone())
+                InventoryHeaderProps::new(format!("{wiki} · rev {rev}"), title)
                     .with_actions(ui_children(move || view! {
                         {Inline(InlineProps::new(ui_children(move || view! {
                             {chips
@@ -292,7 +293,7 @@ fn PageReportView(loaded: LoadedReport, state: RwSignal<LoadState<LoadedReport>>
                         }.into_any())).with_gap(Gap::Small))}
                     }.into_any()))
             )}
-            {MetaText(MetaTextProps::new(ui_children(move || view! { {meta_line.clone()} }.into_any())))}
+            {MetaText(MetaTextProps::new(ui_children(move || view! { {meta_line} }.into_any())))}
             {MetaText(MetaTextProps::new(ui_children(move || {
                 view! { {format!("{problem_count} of {total} citation(s) need attention")} }.into_any()
             })))}
@@ -304,9 +305,6 @@ fn PageReportView(loaded: LoadedReport, state: RwSignal<LoadState<LoadedReport>>
                         <FindingGroupSection
                             group=group
                             findings=items
-                            wiki_id=wiki.clone()
-                            title=title.clone()
-                            rev_id=rev
                         />
                     })
                     .collect_view()}
@@ -322,20 +320,14 @@ fn PageReportView(loaded: LoadedReport, state: RwSignal<LoadState<LoadedReport>>
             {RawReportDisclosure(RawReportDisclosureProps::new("Raw text report", report_text))}
         }
         .into_any()
-    })))
+    }))).into_any()
 }
 
 /// One verdict-group section: a collapsible block whose header names the group and
 /// count, color-coded by a left border. Problem groups open by default; the
 /// confirmed-`Supported` group starts collapsed.
 #[component]
-fn FindingGroupSection(
-    group: FindingGroup,
-    findings: Vec<(CitationFinding, u64)>,
-    wiki_id: String,
-    title: String,
-    rev_id: u64,
-) -> impl IntoView {
+fn FindingGroupSection(group: FindingGroup, findings: Vec<AnyView>) -> impl IntoView {
     let count = findings.len();
     let open = !group.collapsed_by_default();
     let tone = group_tone(group);
@@ -359,22 +351,7 @@ fn FindingGroupSection(
             ui_children(move || {
                 view! {
                     {ResultList(ResultListProps::new(ui_children(move || view! {
-                {findings
-                    .into_iter()
-                    .map(|(finding, action_revision)| {
-                        let article_url =
-                            article_anchor_url(&wiki_id, &title, rev_id, &finding.ref_id);
-                        view! {
-                            <FindingCardContainer
-                                finding=finding
-                                article_url=article_url
-                                wiki_id=wiki_id.clone()
-                                title=title.clone()
-                                rev_id=action_revision
-                            />
-                        }
-                    })
-                    .collect_view()}
+                        {findings}
                     }.into_any())))}
                 }
                 .into_any()
@@ -403,38 +380,6 @@ fn article_anchor_url(wiki_id: &str, title: &str, rev_id: u64, ref_id: &str) -> 
     }
     url.set_fragment(Some(ref_id));
     Some(url.to_string())
-}
-
-/// Owns the mutable, re-verifiable copy of one finding (PRD-0014): renders the
-/// read-only `FindingCard` plus, beneath it, the action row for
-/// `Partial`/`NotSupported` verdicts. Re-verify replaces the signal in place,
-/// so both re-render with the fresh result without touching the page-level
-/// report signal.
-#[component]
-fn FindingCardContainer(
-    finding: CitationFinding,
-    article_url: Option<String>,
-    wiki_id: String,
-    title: String,
-    rev_id: u64,
-) -> impl IntoView {
-    let current = RwSignal::new(finding);
-
-    view! {
-        {move || view! { <FindingCard finding=current.get() article_url=article_url.clone() /> }}
-        {move || {
-            finding_has_action_row(&current.get()).then(|| {
-                view! {
-                    <FindingActionRow
-                        finding=current
-                        wiki_id=wiki_id.clone()
-                        title=title.clone()
-                        rev_id=rev_id
-                    />
-                }
-            })
-        }}
-    }
 }
 
 /// Which flow "Fix citation" routes to (PRD-0014, Resolved question 1):
@@ -529,27 +474,26 @@ fn resolve_concern_kind(
 /// always-available Re-verify control. None is pre-selected or defaulted;
 /// each opens its own propose/preview step inline, terminating in the same
 /// operator-confirmed apply every other action in this domain uses.
-#[component]
-fn FindingActionRow(
-    finding: RwSignal<CitationFinding>,
-    wiki_id: String,
-    title: String,
+fn finding_action_row(
+    finding: &CitationFinding,
+    wiki_id: &str,
+    title: &str,
     rev_id: u64,
-) -> impl IntoView {
+    reverify_apply: Callback<ReverifyTarget>,
+) -> AnyView {
     let row = Row::new();
     let reverify = ReadSlot::new();
     // Pending and rejected actions keep the panel mounted, preserving user input.
     let open = Memo::new(move |_| row.panel());
-    // Present when rendered inside the page (always, in practice); absent only in an isolated
-    // component render. When present, Re-verify folds its result into the page report so the card
-    // regroups; when absent, we fall back to refreshing the card's local signal in place.
-    let reverify_apply = use_context::<ReverifyApply>();
-    // The revision subsequent Edit/Fix/Flag actions from this row anchor to. Seeded with the
-    // report's revision, but a successful Re-verify (which runs against the *latest* revision)
-    // advances it to the revision actually verified — otherwise a later confirmed action would
-    // carry a stale `baserevid` and could hit an edit conflict or anchor to the wrong revision.
-    let (base_rev_id, set_base_rev_id) = signal(rev_id);
-    let ordinal = finding.get_untracked().use_site_ordinal;
+    // A successful re-verification replaces this row via the report, including
+    // its action revision. No card needs its own mutable copy of the evidence.
+    let request = StoredValue::new(actions::reverify_request(wiki_id, title, finding));
+    let target_claim = StoredValue::new(finding.claim.clone());
+    let route = fix_citation_route(finding);
+    let suggested = suggested_concern_kind(finding);
+    let ordinal = finding.use_site_ordinal;
+    let wiki_id = wiki_id.to_owned();
+    let title = title.to_owned();
     let edit_textarea_id = format!("sp42-citation-edit-{ordinal}");
     let reason_textarea_id = format!("sp42-citation-reason-{ordinal}");
     let concern_select_id = format!("sp42-citation-concern-{ordinal}");
@@ -557,11 +501,7 @@ fn FindingActionRow(
     Stack(StackProps::new(ui_children(move || {
         view! {
             {
-                let wiki_id = wiki_id.clone();
-                let title = title.clone();
                 Inline(InlineProps::new(ui_children(move || {
-                    let wiki_id = wiki_id.clone();
-                    let title = title.clone();
                     view! {
                         {Button(
                             ButtonProps::new("Edit article text")
@@ -596,8 +536,8 @@ fn FindingActionRow(
                                 .with_density(Density::Compact)
                                 .with_disabled(Signal::derive(move || row.working()))
                                 .on_click(move |_| {
-                                    let current = finding.get_untracked();
-                                    if current.ref_id.is_empty() {
+                                    let request = request.get_value();
+                                    if request.ref_id.is_empty() {
                                         row.send(Command::Notice(
                                             "Re-verify needs an existing citation reference on the page."
                                                 .to_string(),
@@ -606,9 +546,7 @@ fn FindingActionRow(
                                     }
                                     // The card's stable identity in the page report, used to fold
                                     // the fresh verdict back in (and regroup) on success.
-                                    let apply_ref_id = current.ref_id.clone();
-                                    let apply_ordinal = current.use_site_ordinal;
-                                    let request = actions::reverify_request(&wiki_id, &title, &current);
+                                    let apply_ref_id = request.ref_id.clone();
                                     if !row.send(Command::Start(Operation::Reverify)) {
                                         return;
                                     }
@@ -620,15 +558,7 @@ fn FindingActionRow(
                                                 if !row.send(Command::Finish(Operation::Reverify, Ok("Re-verified.".into()))) {
                                                     return;
                                                 }
-                                                match reverify_apply {
-                                                    Some(apply) => {
-                                                        apply.0.try_run((apply_ref_id, apply_ordinal, response));
-                                                    }
-                                                    None => {
-                                                        set_base_rev_id.set(response.rev_id);
-                                                        finding.set(response.finding);
-                                                    }
-                                                }
+                                                reverify_apply.try_run((apply_ref_id, ordinal, response));
                                             }
                                             Err(error) => {
                                                 row.send(Command::Finish(Operation::Reverify, Err(format!("Re-verify error: {error}"))));
@@ -682,7 +612,7 @@ fn FindingActionRow(
                                                 .with_density(Density::Compact)
                                                 .with_disabled(Signal::derive(move || row.working()))
                                                 .on_click(move |_| {
-                                                    let claim = finding.get_untracked().claim.clone();
+                                                    let claim = target_claim.get_value();
                                                     let replacement = textarea_value(&edit_id_for_save);
                                                     if replacement.trim().is_empty() {
                                                         row.send(Command::Notice(
@@ -694,7 +624,7 @@ fn FindingActionRow(
                                                     let request = actions::claim_request(
                                                         &wiki_id,
                                                         &title,
-                                                        base_rev_id.get_untracked(),
+                                                        rev_id,
                                                         claim,
                                                         actions::ClaimAction::Edit { replacement },
                                                     );
@@ -735,18 +665,17 @@ fn FindingActionRow(
                         view! {
                             <FixCitationPanel
                                 generation=generation
-                                finding=finding
+                                route=route
+                                source_url=request.with_value(|target| target.source_url.clone())
                                 wiki_id=wiki_id.clone()
                                 title=title.clone()
-                                rev_id=base_rev_id.get_untracked()
+                                rev_id=rev_id
                                 row=row
                             />
                         }
                             .into_any()
                     }
                     OpenPanel::FlagCitation => {
-                        let current = finding.get();
-                        let suggested = suggested_concern_kind(&current);
                         let suggested_value =
                             suggested.map(CitationConcernKind::label).unwrap_or_default();
                         let concern_select_id = concern_select_id.clone();
@@ -788,11 +717,10 @@ fn FindingActionRow(
                                                         .with_density(Density::Compact)
                                                         .with_disabled(Signal::derive(move || row.working()))
                                                         .on_click(move |_| {
-                                                            let current = finding.get_untracked();
                                                             let kind = resolve_concern_kind(
                                                                 select_value(&concern_select_for_confirm)
                                                                     .as_deref(),
-                                                                suggested_concern_kind(&current),
+                                                                suggested,
                                                             );
                                                             let Some(kind) = kind else {
                                                                 row.send(Command::Notice(
@@ -801,7 +729,8 @@ fn FindingActionRow(
                                                                 ));
                                                                 return;
                                                             };
-                                                            if current.claim.trim().is_empty() {
+                                                            let claim = target_claim.get_value();
+                                                            if claim.trim().is_empty() {
                                                                 row.send(Command::Notice(
                                                                     "This finding has no claim text to flag."
                                                                         .to_string(),
@@ -812,8 +741,8 @@ fn FindingActionRow(
                                                             let request = actions::claim_request(
                                                                 &wiki_id,
                                                                 &title,
-                                                                base_rev_id.get_untracked(),
-                                                                current.claim,
+                                                                rev_id,
+                                                                claim,
                                                                 actions::ClaimAction::Flag { kind, reason },
                                                             );
                                                             if !row.send(Command::Start(Operation::Flag)) {
@@ -861,7 +790,7 @@ fn FindingActionRow(
             }
         }
         .into_any()
-    })).with_gap(Gap::Small))
+    })).with_gap(Gap::Small)).into_any()
 }
 
 /// "Fix citation" (PRD-0014): routes to PRD-0008's bare-URL repair replace
@@ -871,14 +800,13 @@ fn FindingActionRow(
 #[component]
 fn FixCitationPanel(
     generation: u64,
-    finding: RwSignal<CitationFinding>,
+    route: FixCitationRoute,
+    source_url: Option<String>,
     wiki_id: String,
     title: String,
     rev_id: u64,
     row: Row,
 ) -> impl IntoView {
-    let route = fix_citation_route(&finding.get_untracked());
-
     match route {
         FixCitationRoute::AlreadyFormatted => {
             Stack(StackProps::new(ui_children(move || {
@@ -924,7 +852,12 @@ fn FixCitationPanel(
         }
         FixCitationRoute::Replace => {
             let proposal = RwSignal::new(RepairState::Loading);
-            let source_url = actions::source_url(&finding.get_untracked());
+            let Some(source_url) = source_url else {
+                return StatusRegion(
+                    StatusRegionProps::new(ui_children(|| view! { "This citation has no source URL to repair." }.into_any()))
+                        .with_tone(Tone::Danger),
+                ).into_any();
+            };
             leptos::task::spawn_local_scoped_with_cancellation(async move {
                 if let Some(result) = row.proposals.for_source(generation, wiki_id, title, rev_id, &source_url).await {
                     proposal.maybe_update(|state| state.loaded(result).is_ok());
@@ -1007,13 +940,12 @@ fn FixCitationPanel(
     }
 }
 
-#[component]
-fn FindingCard(finding: CitationFinding, article_url: Option<String>) -> impl IntoView {
+fn finding_card(finding: &CitationFinding, article_url: Option<String>) -> AnyView {
     // The verdict is carried by the enclosing group section + color, so the card
     // leads with the claim (the thing to check) and keeps the long evidence quote
     // behind a disclosure so rows stay compact while scanning.
     let agreement = panel_agreement_label(finding.agreement);
-    let reason = source_unavailable_detail(&finding);
+    let reason = source_unavailable_detail(finding);
     // A located-fuzzy match is the one grounding nuance the group title does not
     // capture (it lives in the Supported/Partial group but is weaker), so flag it.
     let fuzzy = matches!(finding.grounding_status, GroundingStatus::LocatedFuzzy);
@@ -1032,7 +964,7 @@ fn FindingCard(finding: CitationFinding, article_url: Option<String>) -> impl In
     // Start the evidence expanded when the action row is about to sit right
     // beneath it, so the claim and located passage render side by side
     // instead of behind an extra click (PRD-0014 DoD).
-    let evidence_open = finding_has_action_row(&finding);
+    let evidence_open = finding_has_action_row(finding);
 
     ResultCard(ResultCardProps::new(ui_children(move || {
         view! {
@@ -1047,7 +979,7 @@ fn FindingCard(finding: CitationFinding, article_url: Option<String>) -> impl In
                         )}
                         {(!ref_id.is_empty()).then(|| {
                             MetaText(MetaTextProps::new(ui_children(move || {
-                                view! { {ref_id.clone()} }.into_any()
+                                view! { {ref_id} }.into_any()
                             })))
                         })}
                     }
@@ -1069,7 +1001,7 @@ fn FindingCard(finding: CitationFinding, article_url: Option<String>) -> impl In
             )}
 
             {Text(
-                TextProps::new(ui_children(move || view! { {claim.clone()} }.into_any()))
+                TextProps::new(ui_children(move || view! { {claim} }.into_any()))
                     .with_element(TextElement::Paragraph)
             )}
 
@@ -1088,7 +1020,7 @@ fn FindingCard(finding: CitationFinding, article_url: Option<String>) -> impl In
 
             {MetaText(MetaTextProps::new(ui_children(move || {
                 view! {
-                    {Link(LinkProps::new(url.clone(), url.clone()).external())}
+                    {Link(LinkProps::new(url.clone(), url).external())}
                 }
                 .into_any()
             })))}
@@ -1136,6 +1068,7 @@ fn FindingCard(finding: CitationFinding, article_url: Option<String>) -> impl In
         }
         .into_any()
     })))
+    .into_any()
 }
 
 /// A one-line bibliographic summary from Citoid metadata (title · author ·
@@ -1283,6 +1216,34 @@ mod action_row_tests {
             book_scan: None,
             schema_version: 1,
         }
+    }
+
+    #[wasm_bindgen_test]
+    fn grouping_borrows_original_evidence_and_preserves_document_order_within_groups() {
+        let mut last = finding(CitationVerdict::Judged(SupportLevel::Partial));
+        last.use_site_ordinal = 9;
+        last.source_excerpt = Some("evidence".repeat(80));
+        let first = finding(CitationVerdict::Judged(SupportLevel::Partial));
+        let urgent = finding(CitationVerdict::Judged(SupportLevel::NotSupported));
+        let loaded = super::LoadedReport::new(sp42_core::PageVerificationReport {
+            wiki_id: "enwiki".into(),
+            title: "Title".into(),
+            rev_id: 15,
+            findings: vec![last, first, urgent],
+            skipped: vec![],
+            extraction_failures: vec![],
+            book_resolutions: vec![],
+            stats: Default::default(),
+        });
+        let groups: Vec<_> = loaded.groups().collect();
+        let original = &loaded.report.findings;
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].0, super::FindingGroup::NotSupported);
+        assert_eq!(groups[1].0, super::FindingGroup::Partial);
+        assert_eq!(original[0].use_site_ordinal, 9);
+        assert!(std::ptr::eq(groups[0].1[0], &original[2]));
+        assert!(std::ptr::eq(groups[1].1[0], &original[1]));
+        assert!(std::ptr::eq(groups[1].1[1], &original[0]));
     }
 
     #[wasm_bindgen_test]

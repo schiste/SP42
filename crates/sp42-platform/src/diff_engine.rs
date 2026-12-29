@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use similar::{ChangeTag, TextDiff};
 
 use crate::types::ScoringSignalParameters;
+use crate::wikitext_syntax::parse_section_heading;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum DiffMode {
@@ -949,20 +950,6 @@ fn build_section_index(text: &str) -> Vec<(usize, String)> {
         .collect()
 }
 
-fn parse_section_heading(line: &str) -> Option<String> {
-    let trimmed = line.trim();
-    if trimmed.len() < 4 {
-        return None;
-    }
-    let prefix = trimmed.chars().take_while(|ch| *ch == '=').count();
-    let suffix = trimmed.chars().rev().take_while(|ch| *ch == '=').count();
-    if prefix < 2 || prefix != suffix {
-        return None;
-    }
-    let heading = trimmed[prefix..trimmed.len() - suffix].trim();
-    (!heading.is_empty()).then(|| heading.to_string())
-}
-
 fn resolve_section_label(
     span: Option<&DiffLineSpan>,
     sections: &[(usize, String)],
@@ -1128,19 +1115,10 @@ fn normalized_change_text(hunk: &DiffHunk) -> Option<String> {
         DiffHunkKind::Modification => return None,
     };
 
-    let normalized_lines = hunk
-        .segments
-        .iter()
-        .filter(|segment| segment.kind == relevant_kind)
-        .flat_map(|segment| segment.text.lines())
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect::<Vec<_>>();
-
-    let line_count = normalized_lines.len();
-    let joined = normalized_lines.join("\n");
-    if line_count < 2 && joined.chars().count() < 80 {
+    let joined = normalized_hunk_side_text(hunk, relevant_kind)?;
+    // Empty lines have already been trimmed out, so a separator means
+    // at least two normalized lines.
+    if !joined.contains('\n') && joined.chars().count() < 80 {
         return None;
     }
     Some(joined)
@@ -1674,6 +1652,22 @@ mod tests {
 
         assert_eq!(diff.hunks.len(), 1);
         assert!(diff.hunks[0].markers.contains(&DiffMarker::References));
+    }
+
+    #[test]
+    fn a_separator_line_is_not_a_heading_or_a_section_boundary() {
+        let diff = diff_lines("== État ==\nold\n", "== État ==\n====\n");
+        assert_eq!(diff.hunks[0].section.after.as_deref(), Some("État"));
+        assert!(!diff.hunks[0].markers.contains(&DiffMarker::Heading));
+    }
+
+    #[test]
+    fn move_signatures_require_two_nonempty_lines_or_eighty_characters() {
+        let signature =
+            |after: &str| super::normalized_change_text(&diff_lines("", after).hunks[0]);
+        assert_eq!(signature("  A  \n  \nB"), Some("a\nb".into()));
+        assert_eq!(signature(&"é".repeat(79)), None);
+        assert_eq!(signature(&"é".repeat(80)), Some("é".repeat(80)));
     }
 
     #[test]

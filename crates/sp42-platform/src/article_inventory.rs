@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::media_diff::{MediaReference, extract_media_references};
+use crate::wikitext_syntax::parse_section_heading;
 
 const PREVIEW_LIMIT: usize = 140;
 
@@ -242,17 +243,6 @@ fn extract_section_headings(wikitext: &str) -> Vec<String> {
         .lines()
         .filter_map(parse_section_heading)
         .collect::<Vec<_>>()
-}
-
-fn parse_section_heading(line: &str) -> Option<String> {
-    let trimmed = line.trim();
-    let prefix = trimmed.chars().take_while(|ch| *ch == '=').count();
-    let suffix = trimmed.chars().rev().take_while(|ch| *ch == '=').count();
-    if prefix < 2 || prefix != suffix || trimmed.len() <= prefix + suffix {
-        return None;
-    }
-    let heading = trimmed[prefix..trimmed.len() - suffix].trim();
-    (!heading.is_empty()).then(|| heading.to_string())
 }
 
 fn extract_bare_urls(value: &str) -> Vec<String> {

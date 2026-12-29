@@ -66,6 +66,7 @@ pub mod user_analyzer;
 pub mod wiki_storage;
 pub mod wikibase;
 pub mod wikitext_editor;
+mod wikitext_syntax;
 
 pub use action_contracts::{
     ActionResponseSummary, CitationConcernKind, PatrolRequest, RollbackRequest,

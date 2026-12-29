@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::wikitext_syntax::{split_top_level_once, split_top_level_segments};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MediaDiffKind {
     Added,
@@ -299,83 +301,6 @@ fn extract_template_bodies(wikitext: &str) -> Vec<&str> {
     }
 
     bodies
-}
-
-fn split_top_level_segments(text: &str, delimiter: u8) -> Vec<&str> {
-    let mut segments = Vec::new();
-    let mut segment_start = 0usize;
-    let mut brace_depth = 0usize;
-    let mut bracket_depth = 0usize;
-    let bytes = text.as_bytes();
-    let mut index = 0usize;
-
-    while index < bytes.len() {
-        match bytes[index] {
-            b'{' if index + 1 < bytes.len() && bytes[index + 1] == b'{' => {
-                brace_depth += 1;
-                index += 2;
-            }
-            b'}' if index + 1 < bytes.len() && bytes[index + 1] == b'}' => {
-                brace_depth = brace_depth.saturating_sub(1);
-                index += 2;
-            }
-            b'[' if index + 1 < bytes.len() && bytes[index + 1] == b'[' => {
-                bracket_depth += 1;
-                index += 2;
-            }
-            b']' if index + 1 < bytes.len() && bytes[index + 1] == b']' => {
-                bracket_depth = bracket_depth.saturating_sub(1);
-                index += 2;
-            }
-            byte if byte == delimiter && brace_depth == 0 && bracket_depth == 0 => {
-                segments.push(&text[segment_start..index]);
-                segment_start = index + 1;
-                index += 1;
-            }
-            _ => {
-                index += 1;
-            }
-        }
-    }
-
-    segments.push(&text[segment_start..]);
-    segments
-}
-
-fn split_top_level_once(text: &str, delimiter: u8) -> Option<(&str, &str)> {
-    let mut brace_depth = 0usize;
-    let mut bracket_depth = 0usize;
-    let bytes = text.as_bytes();
-    let mut index = 0usize;
-
-    while index < bytes.len() {
-        match bytes[index] {
-            b'{' if index + 1 < bytes.len() && bytes[index + 1] == b'{' => {
-                brace_depth += 1;
-                index += 2;
-            }
-            b'}' if index + 1 < bytes.len() && bytes[index + 1] == b'}' => {
-                brace_depth = brace_depth.saturating_sub(1);
-                index += 2;
-            }
-            b'[' if index + 1 < bytes.len() && bytes[index + 1] == b'[' => {
-                bracket_depth += 1;
-                index += 2;
-            }
-            b']' if index + 1 < bytes.len() && bytes[index + 1] == b']' => {
-                bracket_depth = bracket_depth.saturating_sub(1);
-                index += 2;
-            }
-            byte if byte == delimiter && brace_depth == 0 && bracket_depth == 0 => {
-                return Some((&text[..index], &text[index + 1..]));
-            }
-            _ => {
-                index += 1;
-            }
-        }
-    }
-
-    None
 }
 
 fn normalize_template_name(raw_name: &str) -> String {

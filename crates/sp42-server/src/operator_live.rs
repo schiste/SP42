@@ -142,9 +142,7 @@ pub(crate) fn build_live_operator_finalization(
         },
     );
     let mut notes = build_live_operator_notes(
-        &assembly.queue_state.query,
-        &assembly.queue_state.backlog_status,
-        &assembly.queue_state.queue,
+        &assembly.queue_state,
         assembly.selected_review.scoring_context.as_ref(),
         assembly.selected_review.diff.as_ref(),
         assembly.selected_review.review_workbench.as_ref(),

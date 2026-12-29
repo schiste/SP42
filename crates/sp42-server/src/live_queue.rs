@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use axum::http::HeaderMap;
 use sp42_coordination::{CoordinationRoomSummary, CoordinationStateSummary};
@@ -64,6 +64,7 @@ pub(crate) struct LiveOperatorBootstrap {
 }
 
 pub(crate) struct LiveQueueState {
+    trusted_user_count: usize,
     pub(crate) query: LiveOperatorQuery,
     pub(crate) next_continue: Option<String>,
     pub(crate) backlog_status: BacklogRuntimeStatus,
@@ -291,6 +292,7 @@ fn queue_state_from_supervisor(
         .map_err(|error| format!("queue build failed: {error}"))?;
     let queue = filter_live_operator_queue(rebuilt_queue, &query);
     Ok(LiveQueueState {
+        trusted_user_count: policy.trusted_usernames.len(),
         query,
         next_continue: snapshot.batch.next_continue.clone(),
         backlog_status: snapshot.status.backlog_status.clone().unwrap_or_else(|| {
@@ -370,17 +372,15 @@ async fn queue_state_from_recentchanges(
             .map_err(|_| "backlog runtime apply failed".to_owned())?;
         (batch, runtime.status())
     };
+    let policy = live_queue_policy_from_public_context(public_context);
     let queue = filter_live_operator_queue(
-        build_ranked_queue_with_policy(
-            batch.events,
-            &config.scoring,
-            &live_queue_policy_from_public_context(public_context),
-        )
-        .map_err(|error| format!("queue build failed: {error}"))?,
+        build_ranked_queue_with_policy(batch.events, &config.scoring, &policy)
+            .map_err(|error| format!("queue build failed: {error}"))?,
         &query,
     );
 
     Ok(LiveQueueState {
+        trusted_user_count: policy.trusted_usernames.len(),
         query,
         next_continue: batch.next_continue,
         backlog_status,
@@ -537,14 +537,18 @@ pub(crate) async fn load_selected_review_state(
 }
 
 pub(crate) fn build_live_operator_notes(
-    query: &LiveOperatorQuery,
-    backlog_status: &BacklogRuntimeStatus,
-    queue: &[QueuedEdit],
+    state: &LiveQueueState,
     scoring_context: Option<&sp42_core::ScoringContext>,
     diff: Option<&sp42_core::StructuredDiff>,
     review_workbench: Option<&sp42_core::ReviewWorkbench>,
     public_context: &LiveOperatorPublicContextState,
 ) -> Vec<String> {
+    let LiveQueueState {
+        query,
+        backlog_status,
+        queue,
+        ..
+    } = state;
     let mut notes =
         vec!["Queue and selected review are built from live recent changes.".to_string()];
     notes.push(format!(
@@ -595,9 +599,7 @@ pub(crate) fn build_live_operator_notes(
     if queue.is_empty() {
         notes.push("No edits matched the current live filter set.".to_string());
     }
-    let trusted_user_count = live_queue_policy_from_public_context(public_context)
-        .trusted_usernames
-        .len();
+    let trusted_user_count = state.trusted_user_count;
     if trusted_user_count > 0 {
         notes.push(format!(
             "Trusted-user suppression is active for {trusted_user_count} public usernames."
@@ -623,11 +625,13 @@ fn build_live_operator_heuristic_provenance(
     queue: &[QueuedEdit],
     public_context: &LiveOperatorPublicContextState,
 ) -> Vec<LiveOperatorHeuristicProvenance> {
+    let trusted = trusted_sources(public_context);
+    let rule_sources = applied_rule_sources(public_context);
     queue
         .iter()
         .map(|item| {
-            let matched_trusted_sources = matched_trusted_sources_for_item(item, public_context);
-            let applied_rule_sources = applied_rule_sources(public_context);
+            let matched_trusted_sources = matched_trusted_sources(&item.event.performer, &trusted);
+            let applied_rule_sources = rule_sources.clone();
             let duplicate_cluster_size = duplicate_cluster_size_for_item(item);
             let obvious_vandalism = FlagState::from(has_signal(
                 item,
@@ -715,46 +719,44 @@ fn applied_rule_sources(public_context: &LiveOperatorPublicContextState) -> Vec<
     sources
 }
 
-fn matched_trusted_sources_for_item(
-    item: &QueuedEdit,
-    public_context: &LiveOperatorPublicContextState,
-) -> Vec<String> {
-    if !item.event.performer.is_registered() {
-        return Vec::new();
-    }
+struct TrustedSource<'a> {
+    name: String,
+    users: HashSet<&'a str>,
+}
 
-    let username = item.event.performer.stable_label();
+fn trusted_sources(context: &LiveOperatorPublicContextState) -> Vec<TrustedSource<'_>> {
     let mut sources = Vec::new();
-    if let Some(team) =
-        public_context
-            .active_team
-            .as_ref()
-            .and_then(|resolved| match &resolved.payload {
-                PublicStorageDocumentData::Team(value) => Some(value),
-                _ => None,
-            })
-        && team
-            .trusted_users
-            .iter()
-            .any(|candidate| candidate == username)
+    if let Some(resolved) = &context.active_team
+        && let PublicStorageDocumentData::Team(team) = &resolved.payload
     {
-        sources.push(format!("team:{}", team.slug));
+        sources.push(TrustedSource {
+            name: format!("team:{}", team.slug),
+            users: team.trusted_users.iter().map(String::as_str).collect(),
+        });
     }
-    if let Some(rule_set) = public_context
-        .active_rule_set
-        .as_ref()
-        .and_then(|resolved| match &resolved.payload {
-            PublicStorageDocumentData::RuleSet(value) => Some(value),
-            _ => None,
-        })
-        && rule_set
-            .trusted_users
-            .iter()
-            .any(|candidate| candidate == username)
+    if let Some(resolved) = &context.active_rule_set
+        && let PublicStorageDocumentData::RuleSet(rule_set) = &resolved.payload
     {
-        sources.push(format!("rule_set:{}", rule_set.slug));
+        sources.push(TrustedSource {
+            name: format!("rule_set:{}", rule_set.slug),
+            users: rule_set.trusted_users.iter().map(String::as_str).collect(),
+        });
     }
     sources
+}
+
+fn matched_trusted_sources(
+    performer: &sp42_core::EditorIdentity,
+    sources: &[TrustedSource<'_>],
+) -> Vec<String> {
+    let sp42_core::EditorIdentity::Registered { username } = performer else {
+        return Vec::new();
+    };
+    sources
+        .iter()
+        .filter(|source| source.users.contains(username.as_str()))
+        .map(|source| source.name.clone())
+        .collect()
 }
 
 fn duplicate_cluster_size_for_item(item: &QueuedEdit) -> Option<u32> {
@@ -926,6 +928,21 @@ pub(crate) fn finalize_live_operator_view(
 #[cfg(test)]
 mod tests {
     use super::{LiveOperatorPublicContextState, LiveOperatorQuery, queue_state_from_supervisor};
+
+    #[test]
+    fn trust_provenance_preserves_source_order_and_exact_registration() {
+        use super::{TrustedSource, matched_trusted_sources};
+        let sources = ["team:one", "rule_set:two"].map(|name| TrustedSource {
+            name: name.into(),
+            users: std::collections::HashSet::from(["Alice", "Alice", "~Alice"]),
+        });
+        assert_eq!(
+            matched_trusted_sources(&"Alice".into(), &sources),
+            ["team:one", "rule_set:two"]
+        );
+        assert!(matched_trusted_sources(&"alice".into(), &sources).is_empty());
+        assert!(matched_trusted_sources(&"~Alice".into(), &sources).is_empty());
+    }
 
     #[test]
     fn live_filters_round_trip_through_the_http_extractor() {

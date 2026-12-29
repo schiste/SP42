@@ -1,6 +1,7 @@
 //! Per-process admission for overlapping requests. Only the short registration
 //! and release operations hold the table lock. Each resource has its own FIFO.
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::sync::{Arc, Mutex};
 
 use sp42_core::{ActionError, BareUrlApplyRequest, SessionActionExecutionRequest};
@@ -11,6 +12,19 @@ enum Key {
     Open(String),
     Audit { wiki_id: String, title: String },
     Mutation(Vec<u8>),
+}
+
+// Hash once before locking. A hash collision still compares the full key.
+#[derive(Eq, PartialEq)]
+struct QueueKey {
+    hash: u64,
+    key: Key,
+}
+
+impl Hash for QueueKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
 }
 
 // The variant, session and every typed field are compared. Never log the key.
@@ -28,18 +42,22 @@ struct Queue {
 
 #[derive(Default)]
 pub(crate) struct OperationLocks {
-    queues: Mutex<HashMap<Arc<Key>, Queue>>,
+    hashes: RandomState,
+    queues: Mutex<HashMap<Arc<QueueKey>, Queue>>,
 }
 
 pub(crate) struct Permit<'a> {
     owner: &'a OperationLocks,
-    key: Arc<Key>,
+    key: Arc<QueueKey>,
     guard: Option<OwnedMutexGuard<()>>,
 }
 
 impl OperationLocks {
     fn register(&self, key: Key) -> (Permit<'_>, Arc<AsyncMutex<()>>) {
-        let key = Arc::new(key);
+        let key = Arc::new(QueueKey {
+            hash: self.hashes.hash_one(&key),
+            key,
+        });
         let mut queues = self.queues.lock().expect("operation queue poisoned");
         let queue = queues.entry(key.clone()).or_default();
         queue.users += 1;
@@ -111,6 +129,16 @@ impl Drop for Permit<'_> {
 #[cfg(test)]
 mod tests {
     use super::OperationLocks;
+
+    #[test]
+    fn cached_hash_collisions_do_not_coalesce_distinct_mutations() {
+        let key = |byte| super::QueueKey {
+            hash: 7,
+            key: super::Key::Mutation(vec![byte]),
+        };
+        let keys = std::collections::HashSet::from([key(1), key(2), key(1)]);
+        assert_eq!(keys.len(), 2);
+    }
 
     #[tokio::test]
     async fn cancelling_an_open_waiter_releases_its_registration() {

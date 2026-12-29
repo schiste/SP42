@@ -1,5 +1,5 @@
 use leptos::prelude::*;
-use sp42_core::{DevAuthCapabilityReport, SessionActionKind};
+use sp42_core::SessionActionKind;
 use sp42_live::{LiveOperatorActionPreflight, LiveOperatorActionRecommendation};
 use sp42_ui::{
     Button, ButtonProps, ButtonState, ButtonSurface, ButtonType, Density, Size, Spacer, Text,
@@ -11,7 +11,6 @@ use super::ui_children;
 #[component]
 pub fn ActionBar(
     preflight: LiveOperatorActionPreflight,
-    capabilities: DevAuthCapabilityReport,
     has_selection: Signal<bool>,
     action_pending: Signal<bool>,
     on_action: Callback<SessionActionKind>,
@@ -19,28 +18,14 @@ pub fn ActionBar(
 ) -> impl IntoView {
     let recommended = preflight.recommended_kind;
 
-    let rollback = find_recommendation(&preflight, SessionActionKind::Rollback);
-    let patrol = find_recommendation(&preflight, SessionActionKind::Patrol);
-    let undo = find_recommendation(&preflight, SessionActionKind::Undo);
+    let rollback_available = action_available(&preflight, SessionActionKind::Rollback);
+    let patrol_available = action_available(&preflight, SessionActionKind::Patrol);
+    let undo_available = action_available(&preflight, SessionActionKind::Undo);
 
-    // Use preflight availability when present, fall back to raw capabilities
-    let rollback_available = rollback
-        .as_ref()
-        .map_or(capabilities.capabilities.moderation.can_rollback, |r| {
-            r.available
-        });
-    let patrol_available = patrol
-        .as_ref()
-        .map_or(capabilities.capabilities.moderation.can_patrol, |r| {
-            r.available
-        });
-    let undo_available = undo
-        .as_ref()
-        .map_or(capabilities.capabilities.editing.can_undo, |r| r.available);
-
-    let rollback_title = tooltip_from_reasons(rollback.as_ref());
-    let patrol_title = tooltip_from_reasons(patrol.as_ref());
-    let undo_title = tooltip_from_reasons(undo.as_ref());
+    let tooltip = |kind| tooltip_from_reasons(find_recommendation(&preflight, kind));
+    let rollback_title = tooltip(SessionActionKind::Rollback);
+    let patrol_title = tooltip(SessionActionKind::Patrol);
+    let undo_title = tooltip(SessionActionKind::Undo);
 
     let preflight_notes = preflight.notes.join(" ");
 
@@ -129,15 +114,20 @@ fn recommend_when(props: ButtonProps, recommended: bool) -> ButtonProps {
     }
 }
 
+pub(crate) fn action_available(
+    preflight: &LiveOperatorActionPreflight,
+    kind: SessionActionKind,
+) -> bool {
+    preflight.selected_rev_id.is_some()
+        && find_recommendation(preflight, kind)
+            .is_some_and(|recommendation| recommendation.available)
+}
+
 fn find_recommendation(
     preflight: &LiveOperatorActionPreflight,
     kind: SessionActionKind,
-) -> Option<LiveOperatorActionRecommendation> {
-    preflight
-        .recommendations
-        .iter()
-        .find(|r| r.kind == kind)
-        .cloned()
+) -> Option<&LiveOperatorActionRecommendation> {
+    preflight.recommendations.iter().find(|r| r.kind == kind)
 }
 
 fn tooltip_from_reasons(recommendation: Option<&LiveOperatorActionRecommendation>) -> String {
@@ -186,6 +176,28 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
+    fn disabled_missing_and_unselected_actions_are_unavailable() {
+        let mut preflight = test_preflight();
+        assert!(!super::action_available(
+            &preflight,
+            SessionActionKind::Rollback
+        ));
+        assert!(!super::action_available(
+            &preflight,
+            SessionActionKind::Undo
+        ));
+        assert!(super::action_available(
+            &preflight,
+            SessionActionKind::Patrol
+        ));
+        preflight.selected_rev_id = None;
+        assert!(!super::action_available(
+            &preflight,
+            SessionActionKind::Patrol
+        ));
+    }
+
+    #[wasm_bindgen_test]
     fn find_recommendation_returns_matching_kind() {
         let preflight = test_preflight();
 
@@ -207,7 +219,7 @@ mod tests {
         let preflight = test_preflight();
         let patrol = find_recommendation(&preflight, SessionActionKind::Patrol);
 
-        let tooltip = tooltip_from_reasons(patrol.as_ref());
+        let tooltip = tooltip_from_reasons(patrol);
         assert_eq!(tooltip, "edit is unpatrolled; user can patrol");
     }
 

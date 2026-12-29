@@ -528,7 +528,7 @@ pub(super) fn DiffPane(
 
 #[component]
 pub(super) fn ActionFooter(
-    view_data: ReadSignal<Option<LiveOperatorView>>,
+    preflight: Memo<Option<sp42_live::LiveOperatorActionPreflight>>,
     queue: Memo<Vec<QueuedEdit>>,
     review_note: ReadSignal<String>,
     set_review_note: WriteSignal<String>,
@@ -539,17 +539,9 @@ pub(super) fn ActionFooter(
 ) -> impl IntoView {
     view! {
         {move || {
-            let has_view = view_data.get().is_some();
-            let has_queue = !queue.get().is_empty();
-            if has_view || has_queue {
-                let preflight = view_data
-                    .get()
-                    .map(|view| view.action_preflight.clone())
-                    .unwrap_or_default();
-                let capabilities = view_data
-                    .get()
-                    .map(|view| view.capabilities.clone())
-                    .unwrap_or_default();
+            let decision = preflight.get();
+            if decision.is_some() || !queue.get().is_empty() {
+                let preflight = decision.unwrap_or_default();
                 ActionBarShell(ActionBarShellProps::new(ui_children(move || {
                     view! {
                         {TextInput(
@@ -570,7 +562,6 @@ pub(super) fn ActionFooter(
                         )}
                         <ActionBar
                             preflight=preflight
-                            capabilities=capabilities
                             has_selection=Signal::derive(move || has_selection.get())
                             action_pending=Signal::derive(move || action_pending.get())
                             on_action=submit_action

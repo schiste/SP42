@@ -67,6 +67,21 @@ pub(crate) fn format_http_error(context: &str, status: u16, body: &[u8]) -> Stri
     }
 }
 
+/// Extract only the numeric status from a formatted HTTP failure for public
+/// diagnostics. The request context, response body and transport errors can
+/// contain sensitive details and must stay with the original caller.
+pub(super) fn diagnostic_status(error: &str) -> Option<u16> {
+    let (_, response) = error.split_once(": HTTP ")?;
+    let status = response.split(':').next()?;
+    if status.len() != 3 || !status.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    status
+        .parse()
+        .ok()
+        .filter(|code| (100..=599).contains(code))
+}
+
 #[cfg(target_arch = "wasm32")]
 async fn request_bytes(builder: RequestBuilder, context: &str) -> Result<Vec<u8>, String> {
     let request = include_credentials(builder)
@@ -178,6 +193,15 @@ mod tests {
         let message = format_http_error("fetch demo", 418, b"teapot");
 
         assert_eq!(message, "fetch demo: HTTP 418: teapot");
+    }
+
+    #[wasm_bindgen_test]
+    fn public_diagnostics_extract_only_http_status() {
+        let message = format_http_error("fetch canary", 403, b"private body: HTTP 404");
+        assert_eq!(super::diagnostic_status(&message), Some(403));
+        assert_eq!(super::diagnostic_status("transport failure"), None);
+        assert_eq!(super::diagnostic_status("request: HTTP 403canary"), None);
+        assert_eq!(super::diagnostic_status("request: HTTP 999"), None);
     }
 
     // Only a 401 invokes the single re-gate handler; other errors and successes

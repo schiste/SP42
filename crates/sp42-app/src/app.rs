@@ -10,6 +10,7 @@ use sp42_ui::{
 };
 
 use crate::components::ui_children;
+use crate::pages::LoadState;
 use crate::platform::auth::{
     AuthSession, begin_login, bootstrap_local_session, fetch_auth_session, logout,
     save_local_credentials,
@@ -32,6 +33,24 @@ enum AuthState {
     Ready(AuthSession),
 }
 
+impl AuthState {
+    fn should_replace(&self, next: &AuthSession) -> bool {
+        match self {
+            Self::Loading | Self::Unavailable => true,
+            // Refresh login metadata on every unauthenticated probe. For a live
+            // workspace keep UI state only while identity and permissions agree.
+            Self::Ready(current) => {
+                use std::collections::BTreeSet;
+                !next.authenticated
+                    || !current.authenticated
+                    || current.username != next.username
+                    || current.scopes.iter().collect::<BTreeSet<_>>()
+                        != next.scopes.iter().collect()
+            }
+        }
+    }
+}
+
 /// Root gate: SP42 requires a Wikimedia login (ADR-0014). Fetch the session on
 /// mount; render the workspace when authenticated, otherwise the login screen.
 #[component]
@@ -39,17 +58,9 @@ pub fn App() -> impl IntoView {
     let (auth, set_auth) = signal(AuthState::Loading);
 
     let refresh = Action::new_local(move |(): &()| async move {
-        let was_authed =
-            matches!(auth.get_untracked(), AuthState::Ready(ref session) if session.authenticated);
         match fetch_auth_session().await {
             Ok(session) => {
-                // Re-render the gate whenever we're unauthenticated — the
-                // login-gate metadata (oauth_client_ready / local_token_available /
-                // route paths) can change after local setup or a server restart —
-                // and on the first transition into authenticated. Skip redundant
-                // updates only while staying authenticated, so the workspace isn't
-                // remounted (and reset) on every periodic probe. Codex review #90.
-                if !session.authenticated || !was_authed {
+                if auth.with_untracked(|current| current.should_replace(&session)) {
                     set_auth.set(AuthState::Ready(session));
                 }
             }
@@ -258,7 +269,7 @@ fn LocalSetupPanel() -> impl IntoView {
     let (token, set_token) = signal(String::new());
     let (key, set_key) = signal(String::new());
     let (secret, set_secret) = signal(String::new());
-    let (result, set_result) = signal(None::<Result<String, String>>);
+    let result = RwSignal::new(LoadState::<String>::Idle);
 
     let save = Action::new_local(move |(): &()| async move {
         let submitted_token = token.get_untracked();
@@ -269,7 +280,7 @@ fn LocalSetupPanel() -> impl IntoView {
             set_token.update(|value| clear_saved_credential(value, &submitted_token));
             set_secret.update(|value| clear_saved_credential(value, &submitted_secret));
         }
-        set_result.set(Some(outcome));
+        LoadState::resolve(result, outcome);
     });
 
     GateCard(GateCardProps::new(ui_children(move || {
@@ -299,7 +310,7 @@ fn LocalSetupPanel() -> impl IntoView {
             <form
                 on:submit=move |ev| {
                     ev.prevent_default();
-                    save.dispatch_local(());
+                    LoadState::dispatch(result, save);
                 }
             >
                 {Stack(StackProps::new(ui_children(move || view! {
@@ -343,13 +354,14 @@ fn LocalSetupPanel() -> impl IntoView {
                     ))}
                     {Button(
                         ButtonProps::new("Save to .env.wikimedia.local")
+                            .with_disabled(Signal::derive(move || result.with(LoadState::is_loading)))
                             .with_type(ButtonType::Submit)
                             .with_tone(Tone::Success)
                     )}
                 }.into_any())).with_gap(Gap::Small))}
             </form>
             {move || match result.get() {
-                Some(Ok(file)) => Text(
+                LoadState::Ready(file) => Text(
                     TextProps::new(ui_children(move || {
                         view! {
                             "Saved to " {file}
@@ -362,14 +374,14 @@ fn LocalSetupPanel() -> impl IntoView {
                     .with_element(TextElement::Paragraph),
                 )
                 .into_any(),
-                Some(Err(error)) => Text(
+                LoadState::Failed(error) => Text(
                     TextProps::new(ui_children(move || view! { {error} }.into_any()))
                         .with_tone(Tone::Danger)
                         .with_size(sp42_ui::Size::Small)
                         .with_element(TextElement::Paragraph),
                 )
                 .into_any(),
-                None => ().into_any(),
+                LoadState::Idle | LoadState::Loading => ().into_any(),
             }}
         }
         .into_any()
@@ -601,6 +613,27 @@ fn set_workspace_hash(view: WorkspaceView) {
 mod tests {
     use super::clear_saved_credential;
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn stable_session_probes_keep_the_workspace_but_identity_or_scope_changes_reset_it() {
+        let mut next = super::AuthSession {
+            authenticated: true,
+            username: Some("Alice".to_string()),
+            scopes: vec!["read".into(), "edit".into()],
+            ..Default::default()
+        };
+        let current = super::AuthState::Ready(next.clone());
+        next.scopes.reverse();
+        assert!(!current.should_replace(&next));
+        next.username = Some("Bob".to_string());
+        assert!(current.should_replace(&next));
+        next.username = Some("Alice".to_string());
+        next.scopes.pop();
+        assert!(current.should_replace(&next));
+        next.authenticated = false;
+        assert!(current.should_replace(&next));
+        assert!(super::AuthState::Ready(next.clone()).should_replace(&next));
+    }
 
     #[wasm_bindgen_test]
     fn wiki_picker_rejects_partially_invalid_lists() {

@@ -11,6 +11,7 @@ use sp42_ui::{
     TextWeight, Tone, Width,
 };
 
+use super::LoadState;
 use crate::components::ui_children;
 use crate::platform::article::fetch_article_inventory;
 use crate::platform::config::selected_wiki_id;
@@ -19,33 +20,19 @@ use crate::platform::config::selected_wiki_id;
 pub fn ArticleSurface() -> impl IntoView {
     let (wiki_id, set_wiki_id) = signal(selected_wiki_id());
     let (title, set_title) = signal(String::new());
-    let (inventory, set_inventory) = signal(None::<ArticleInventory>);
-    let (load_error, set_load_error) = signal(None::<String>);
-    let (loading, set_loading) = signal(false);
+    let inventory = RwSignal::new(LoadState::<ArticleInventory>::Idle);
 
     let load_action = Action::new_local(move |_: &()| {
         let wiki = wiki_id.get_untracked();
         let article_title = title.get_untracked();
         async move {
             let trimmed_title = article_title.trim().to_string();
-            if trimmed_title.is_empty() {
-                set_load_error.set(Some(
-                    "Enter an article title before loading inventory.".to_string(),
-                ));
-                set_inventory.set(None);
-                return;
-            }
-
-            set_loading.set(true);
-            set_load_error.set(None);
-            match fetch_article_inventory(&wiki, &trimmed_title).await {
-                Ok(next_inventory) => set_inventory.set(Some(next_inventory)),
-                Err(error) => {
-                    set_inventory.set(None);
-                    set_load_error.set(Some(error));
-                }
-            }
-            set_loading.set(false);
+            let result = if trimmed_title.is_empty() {
+                Err("Enter an article title before loading inventory.".to_string())
+            } else {
+                fetch_article_inventory(&wiki, &trimmed_title).await
+            };
+            LoadState::resolve(inventory, result);
         }
     });
 
@@ -87,35 +74,31 @@ pub fn ArticleSurface() -> impl IntoView {
                             .with_type(ButtonType::Submit)
                             .with_tone(Tone::Success)
                             .with_density(Density::Compact)
-                            .with_disabled(Signal::derive(move || loading.get()))
+                            .with_disabled(Signal::derive(move || inventory.with(LoadState::is_loading)))
                     )}
                 }.into_any()))
                 .on_submit(move |ev| {
                     ev.prevent_default();
-                    load_action.dispatch_local(());
+                    LoadState::dispatch(inventory, load_action);
                 })
             )}
 
-            {move || {
-                if let Some(error) = load_error.get() {
-                    return StatusRegion(
-                        StatusRegionProps::new(ui_children(move || view! { {error} }.into_any()))
-                            .with_tone(Tone::Danger),
-                    )
-                    .into_any();
-                }
-                if let Some(next_inventory) = inventory.get() {
-                    return view! {
-                        <ArticleInventoryView inventory=next_inventory />
-                    }.into_any();
-                }
-                StatusRegion(StatusRegionProps::new(ui_children(|| {
+            {move || match inventory.get() {
+                LoadState::Failed(error) => StatusRegion(
+                    StatusRegionProps::new(ui_children(move || view! { {error} }.into_any()))
+                        .with_tone(Tone::Danger),
+                ).into_any(),
+                LoadState::Ready(next_inventory) => view! { <ArticleInventoryView inventory=next_inventory /> }.into_any(),
+                LoadState::Loading => sp42_ui::LoadingRegion(
+                    sp42_ui::LoadingRegionProps::new("Loading article inventory...")
+                ).into_any(),
+                LoadState::Idle => StatusRegion(StatusRegionProps::new(ui_children(|| {
                     view! {
                         "Load an article to see sections, citations, templates, categories, media references, and cross-project links."
                     }
                     .into_any()
                 })))
-                .into_any()
+                .into_any(),
             }}
         }
         .into_any()

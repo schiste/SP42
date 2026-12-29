@@ -15,6 +15,8 @@ PAIRS = [
     (r'\bnew (?:Intersection|Resize|Mutation)Observer\(', '.disconnect()'),
     (r'\bURL\.createObjectURL\(', 'URL.revokeObjectURL('),
     (r'\brequestAnimationFrame\(', 'cancelAnimationFrame('),
+    (r'\bsetInterval\(', 'clearInterval('),
+    (r'\bnew BroadcastChannel\(', '.close()'),
 ]
 RULES = [
     (r'\.forget\(\)', 'keep a scoped owner'),
@@ -37,12 +39,18 @@ def findings(path, source):
             if cleanup not in source:
                 yield line(match), f'missing {cleanup}'
     for match in re.finditer(r'\.addEventListener\(\s*["\x27]([^"\x27]+)["\x27]', source):
+        registration = source[match.end():].split('.addEventListener(', 1)[0]
+        if re.search(r',\s*\{\s*once:\s*true\s*\}\s*\)', registration):
+            continue
         # The worker owns its global listeners for the entire worker lifetime.
         if path.name != 'sw.js' and not re.search(
             r'\.removeEventListener\(\s*["\x27]' + re.escape(match[1]) + r'["\x27]', source
         ):
             yield line(match), f'unpaired {match[1]} listener'
     if 'sp42-server' in path.parts:
+        if path.name == 'review_routes.rs' and 'notify.notified()' in source:
+            if 'shutdown.listen()' not in source:
+                yield 1 + source[:source.find('notify.notified()')].count('\n'), 'review long poll blocks shutdown'
         for match in re.finditer(r'axum::serve\(', source):
             if path.name == 'main.rs' and '.with_graceful_shutdown(' not in source:
                 yield line(match), 'server lacks a graceful drain'
@@ -62,10 +70,11 @@ def main():
             assert list(findings(Path('view.rs'), bad)), bad
         ok = 'x.set_onerror(Some(&cb)); x.set_onerror(None);'
         assert not list(findings(Path('adapter.rs'), ok))
+        assert not list(findings(Path('index.html'), 'x.addEventListener("load", f, {once: true})'))
         assert list(findings(Path('sp42-server/src/main.rs'), 'axum::serve(listener, app)'))
         print('Resource self-test passed')
         return
-    files = subprocess.check_output(['git', 'ls-files', 'crates/*/src/*.rs', 'crates/*.js'], text=True)
+    files = subprocess.check_output(['git', 'ls-files', 'crates/*/src/*.rs', 'crates/*.js', 'index.html'], text=True)
     total = 0
     for path in map(Path, files.splitlines()):
         for line, issue in findings(path, path.read_text()):

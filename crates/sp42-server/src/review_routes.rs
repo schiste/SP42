@@ -73,7 +73,7 @@ async fn publish_review_signal(state: &AppState, session: &sp42_core::ReviewSess
                     &session.wiki_id,
                     CoordinationEnvelope {
                         sender_id: SERVER_SENDER_ID,
-                        payload,
+                        payload: payload.into(),
                     },
                 )
                 .await;
@@ -205,6 +205,7 @@ pub(crate) async fn get_review_sessions(State(state): State<AppState>) -> impl I
         .values()
         .map(|entry| entry.session.snapshot())
         .collect();
+    drop(store);
     sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at_ms));
     Json(ReviewSessionsResponse {
         contract_version: REVIEW_SESSION_CONTRACT_VERSION,

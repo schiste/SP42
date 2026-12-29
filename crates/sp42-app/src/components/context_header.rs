@@ -16,24 +16,7 @@ use super::{
 #[component]
 pub fn ContextHeader(edit: Option<QueuedEdit>) -> impl IntoView {
     let Some(edit) = edit else {
-        return ContextShell(ContextShellProps::new(ui_children(|| {
-            view! {
-                {ContextBar(ContextBarProps::new(ui_children(|| {
-                    view! {
-                        {Text(
-                            TextProps::new(ui_children(|| {
-                                view! { "Select an edit to see context." }.into_any()
-                            }))
-                            .with_tone(Tone::Muted)
-                            .with_size(Size::Small),
-                        )}
-                    }
-                    .into_any()
-                })))}
-            }
-            .into_any()
-        })))
-        .into_any();
+        return empty_context();
     };
 
     let (show_score_details, set_show_score_details) = signal(false);
@@ -42,12 +25,7 @@ pub fn ContextHeader(edit: Option<QueuedEdit>) -> impl IntoView {
     });
 
     let score = edit.score.total;
-    let user_label = edit.event.performer.stable_label().to_owned();
-    let user_type = match &edit.event.performer {
-        EditorIdentity::Registered { .. } => "registered",
-        EditorIdentity::Anonymous { .. } => "IP",
-        EditorIdentity::Temporary { .. } => "temp",
-    };
+    let editor = editor_label(&edit.event.performer);
     let delta = edit.event.byte_delta;
 
     let top_signals: Vec<_> = edit
@@ -66,7 +44,7 @@ pub fn ContextHeader(edit: Option<QueuedEdit>) -> impl IntoView {
     let rev_id = edit.event.rev_id;
     let old_rev_id = edit.event.old_rev_id.unwrap_or(0);
     let diff_url = format!("{base}/w/index.php?diff={rev_id}&oldid={old_rev_id}");
-    let score_contributions = edit.score.contributions.clone();
+    let score_contributions = edit.score.contributions;
 
     ContextShell(ContextShellProps::new(ui_children(move || {
         view! {
@@ -82,30 +60,12 @@ pub fn ContextHeader(edit: Option<QueuedEdit>) -> impl IntoView {
                             }),
                     )}
                     {Separator()}
-                    {Inline(
-                        InlineProps::new(ui_children(move || {
-                            view! {
-                                {Text(
-                                    TextProps::new(ui_children(move || {
-                                        view! { {user_label} }.into_any()
-                                    }))
-                                    .with_size(Size::Small),
-                                )}
-                                {Text(
-                                    TextProps::new(ui_children(move || {
-                                        view! { {format!("({user_type})")} }.into_any()
-                                    }))
-                                    .with_tone(Tone::Muted)
-                                    .with_size(Size::Small),
-                                )}
-                            }
-                            .into_any()
-                        }))
-                        .with_gap(Gap::XSmall),
-                    )}
+                    {editor}
                     {Separator()}
                     {DeltaText(DeltaTextProps::new(delta).with_suffix(" bytes"))}
-                    {if !top_signals.is_empty() {
+                    {if top_signals.is_empty() {
+                        ().into_any()
+                    } else {
                         view! {
                             {Separator()}
                             {Text(
@@ -117,8 +77,6 @@ pub fn ContextHeader(edit: Option<QueuedEdit>) -> impl IntoView {
                             )}
                         }
                         .into_any()
-                    } else {
-                        ().into_any()
                     }}
                     {Spacer()}
                     {Link(LinkProps::new("View on wiki", diff_url).external())}
@@ -148,4 +106,55 @@ pub fn ContextHeader(edit: Option<QueuedEdit>) -> impl IntoView {
         .into_any()
     })))
     .into_any()
+}
+
+fn empty_context() -> AnyView {
+    ContextShell(ContextShellProps::new(ui_children(|| {
+        view! {
+            {ContextBar(ContextBarProps::new(ui_children(|| {
+                view! {
+                    {Text(
+                        TextProps::new(ui_children(|| {
+                            view! { "Select an edit to see context." }.into_any()
+                        }))
+                        .with_tone(Tone::Muted)
+                        .with_size(Size::Small),
+                    )}
+                }
+                .into_any()
+            })))}
+        }
+        .into_any()
+    })))
+    .into_any()
+}
+
+fn editor_label(performer: &EditorIdentity) -> impl IntoView + use<> {
+    let user_label = performer.stable_label().to_owned();
+    let user_type = match performer {
+        EditorIdentity::Registered { .. } => "registered",
+        EditorIdentity::Anonymous { .. } => "IP",
+        EditorIdentity::Temporary { .. } => "temp",
+    };
+    Inline(
+        InlineProps::new(ui_children(move || {
+            view! {
+                {Text(
+                    TextProps::new(ui_children(move || {
+                        view! { {user_label} }.into_any()
+                    }))
+                    .with_size(Size::Small),
+                )}
+                {Text(
+                    TextProps::new(ui_children(move || {
+                        view! { {format!("({user_type})")} }.into_any()
+                    }))
+                    .with_tone(Tone::Muted)
+                    .with_size(Size::Small),
+                )}
+            }
+            .into_any()
+        }))
+        .with_gap(Gap::XSmall),
+    )
 }

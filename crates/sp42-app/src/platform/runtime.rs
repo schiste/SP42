@@ -90,8 +90,7 @@ async fn fetch_response(
     .map_err(transport)?;
 
     let status = response.status();
-    let body = response
-        .binary()
+    let body = super::http::response_body(&response)
         .await
         .map_err(|error| HttpClientError::InvalidResponse {
             message: error.to_string(),

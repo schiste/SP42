@@ -705,3 +705,47 @@ All 16 static findings cleared (0.56 s on the repeat run). The workspace build, 
 The new Chromium test failed on the previous worker because it deleted another application's cache. With the new worker two synthetic identities shared only public shell assets. Separate browser fixtures checked forced reauthorization failure, restored and switched accounts, draft disposal, ten rapid logout attempts, retry and existing performance and payload scenarios. Server checks included ten simultaneous readers, denial during warm enrichment, retry after failure, expiry, logout during a delayed fill, explicit refresh order, rotation and a second login. Inspection covered purge and commit lock order, late fills, weak denial callbacks, supervisor freshness, owner disposal, legacy keys and unchanged wire contracts. Miss-only boxed providers keep nested server futures below Clippy's limit.
 
 A stricter Wasm-target Clippy run outside the existing CI suite found 145 app diagnostics plus a target-specific checkpoint warning. They remain open for the final verification pass.
+
+## Final verification · Browser lint and diagnostic coverage
+
+### Evidence and gate
+
+The host workspace lint skips the Wasm-gated shell. A strict Wasm run at the cache checkpoint found 145 diagnostics in the app, including tests. Running with dependencies also exposed an unnecessary explicit drop on Wasm at `crates/sp42-types/src/traits/atomic_file.rs:27`. Preserve file closure before rename on native systems by using lexical scope. In the app, split lengthy functions and reduce argument groups, simplify unnecessary clones and branches and document errors at public boundaries. Keep component attributes, wire booleans and event ownership stable. Locations are relative to `crates/sp42-app/src`. Repeated lines indicate separate diagnostics.
+
+- `app.rs:165`
+- `components/action_bar.rs:13`
+- `components/context_header.rs:17,108`
+- `components/diff_viewer.rs:74,77,86,153,279,307,411,491,642,684,699,1007,1020,1096,1096,1148`
+- `components/filter_bar.rs:27,313`
+- `components/inspector_feed.rs:85`
+- `components/media_diff_gallery.rs:114`
+- `components/patrol_scenario_panel.rs:185`
+- `components/patrol_session_digest_panel.rs:71,144,260`
+- `components/queue_column.rs:87,96,263,263`
+- `components/rendered_highlight.rs:34,96,110,178,184,194`
+- `components/rendered_hunk_preview.rs:17,229,249,267,278,327`
+- `components/shell_state_panel.rs:12`
+- `components/style.rs:9`
+- `pages/article.rs:26`
+- `pages/citation.rs:93,102,216,366,368,476,942,1235,1260`
+- `pages/patrol.rs:30`
+- `pages/patrol/action_controller.rs:43,106,241`
+- `pages/patrol/keyboard_controller.rs:5,6,58`
+- `pages/patrol/load_controller.rs:80,205`
+- `pages/patrol/queue_controller.rs:158`
+- `pages/patrol/revision_artifacts.rs:336,559,675,703,724,725,743,754,755,778,795`
+- `pages/patrol/view_components.rs:303,355,496`
+- `platform/article.rs:7`
+- `platform/auth.rs:32,143,180,217,230,243,267,284,298,308,323`
+- `platform/bootstrap.rs:242`
+- `platform/citation.rs:21`
+- `platform/coordination.rs:189,202,215,228,254,264,276,286`
+- `platform/debug.rs:93,103,113,123,171,231,396`
+- `platform/eventstream.rs:1,4,9,11,29,80,81,110,110,129,143`
+- `platform/globals.rs:29,41,42,48,67`
+- `platform/live.rs:19,41,60,80,90,100,110`
+- `platform/mod.rs:21`
+- `platform/pwa.rs:42,535,567,620,662,703,796,829,847,868`
+- `platform/runtime.rs:349,392`
+
+A separate privacy review found that `pages/patrol/eventstream_controller.rs:58–63` logs the performer and title of each queued edit, potentially including IP addresses. Remove per-edit identifying diagnostics. Extend the configuration gate to detect sensitive fields inside browser console calls. Add a strict Wasm Clippy CI job step as a compiler backstop alongside the fast static checks.

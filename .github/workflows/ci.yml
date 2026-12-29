@@ -172,6 +172,8 @@ jobs:
         run: cargo ci-test
       - name: Clippy (pedantic = deny)
         run: cargo ci-clippy
+      - name: Clippy (Wasm shell and tests)
+        run: cargo ci-wasm-clippy
       - name: Docs
         run: cargo ci-doc
       - name: Layer check (ADR-0013 dependency direction)

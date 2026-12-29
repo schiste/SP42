@@ -2,6 +2,7 @@
 ci-build = ["build", "--workspace", "--all-targets", "--profile", "ci", "--locked"]
 ci-test = ["test", "--workspace", "--profile", "ci", "--locked"]
 ci-clippy = ["clippy", "--workspace", "--all-targets", "--all-features", "--profile", "ci", "--locked", "--", "-D", "warnings"]
+ci-wasm-clippy = ["clippy", "-p", "sp42-app", "--target", "wasm32-unknown-unknown", "--tests", "--profile", "ci", "--locked", "--", "-D", "warnings"]
 ci-doc = ["doc", "--workspace", "--no-deps", "--profile", "ci", "--locked"]
 timings = ["build", "--workspace", "--all-targets", "--profile", "ci", "--timings", "--locked"]
 

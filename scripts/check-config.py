@@ -17,6 +17,8 @@ CONFIG = {
 }
 ENV = re.compile(r'\b(?:env\s*::\s*vars?(?:_os)?\s*\(|(?:option_)?env!\s*\(\s*"(?!CARGO_|OUT_DIR))')
 LOG = re.compile(r'\b(?:trace|debug|info|warn|error)!\s*\((.*?)\)\s*(?:;|(?=\}))', re.S)
+CONSOLE = re.compile(r'\bconsole::(?:log|debug|info|warn|error)(?:_\d+)?\s*\((.*?)\)\s*;', re.S)
+BROWSER_PRIVATE = re.compile(r'\b(?:performer|stable_label|title|ip_address)\b')
 PRIVATE = re.compile(r'\b(?:session_id|username|actor|winning_actor|access_token|csrf_token|refresh_token|client_secret|authorization|cookie|verifier)\b|\?message\b')
 BUILD_ENV = re.compile(r'cargo::?rustc-env=([A-Z_0-9]+)')
 PUBLIC = {"SP42_WIKIMEDIA_CLIENT_APPLICATION_KEY", "SP42_WIKIMEDIA_OAUTH_CALLBACK_URL",
@@ -42,6 +44,9 @@ def findings(path, code):
                     yield match.start(), "private or unknown browser setting"
             if path not in CONFIG:
                 yield match.start(), "environment read outside configuration"
+        for match in CONSOLE.finditer(code):
+            if PRIVATE.search(match[1]) or BROWSER_PRIVATE.search(match[1]):
+                yield match.start(), "sensitive browser console field"
         for match in LOG.finditer(code):
             fields = re.sub(r'"(?:[^"\\]|\\.)*"', '', match[1])
             if PRIVATE.search(fields) or ("sp42-coordination/" in path and re.search(r"\breason\b", fields)):
@@ -49,6 +54,9 @@ def findings(path, code):
 
 
 def self_test():
+    assert list(findings("demo/src/view.rs", 'console::debug(&format!("{}", event.performer.stable_label()));'))
+    assert list(findings("demo/src/view.rs", 'console::warn_1(&format!("{username}").into());'))
+    assert not list(findings("demo/src/view.rs", 'console::warn("Stream disconnected");'))
     assert len(list(findings("demo/src/view.rs", 'env::var("X"); warn!(%session_id, "failed");'))) == 2
     assert not list(findings("sp42-server/src/config.rs", 'env::var("X"); info!(ok, "actor");'))
     assert list(findings("sp42-app/src/platform/config.rs", 'option_env!("SP42_SECRET")'))

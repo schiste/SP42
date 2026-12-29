@@ -80,7 +80,7 @@ fn push_rendered_highlight_phrases(
     raw: &str,
     fallback_only: bool,
 ) {
-    for line in split_highlight_text_lines(raw) {
+    for line in super::split_text_lines(raw) {
         for phrase in build_rendered_highlight_candidates(&line, fallback_only) {
             let dedupe_key = format!("{}:{}", phrase.whole_word_only as u8, phrase.text);
             if seen.insert(dedupe_key) {
@@ -88,16 +88,6 @@ fn push_rendered_highlight_phrases(
             }
         }
     }
-}
-
-fn split_highlight_text_lines(text: &str) -> Vec<String> {
-    if text.is_empty() {
-        return vec![String::new()];
-    }
-
-    text.split_inclusive('\n')
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
 }
 
 fn normalize_rendered_highlight_phrase(raw: &str) -> Option<String> {

@@ -27,7 +27,7 @@ use crate::components::rendered_hunk_preview::{
     create_rendered_hunk_preview_controller,
 };
 
-use super::ui_children;
+use super::{split_text_lines, ui_children};
 
 /// Action triggered from the diff context menu.
 #[derive(Debug, Clone)]
@@ -933,6 +933,39 @@ fn render_side_by_side_row(
     .into_any()
 }
 
+fn insert_context_menu(
+    enabled: bool,
+    menu_text: String,
+    set_menu_pos: WriteSignal<Option<(i32, i32, String)>>,
+) -> impl Fn(leptos::ev::MouseEvent) {
+    move |ev| {
+        if enabled {
+            ev.prevent_default();
+            #[cfg(target_arch = "wasm32")]
+            {
+                use wasm_bindgen::JsCast;
+                let selection = web_sys::window()
+                    .and_then(|w| {
+                        let f = js_sys::Reflect::get(&w, &"getSelection".into()).ok()?;
+                        let f = f.dyn_into::<js_sys::Function>().ok()?;
+                        let sel = f.call0(&w).ok()?;
+                        let text = sel.as_string().or_else(|| {
+                            sel.dyn_ref::<js_sys::Object>()
+                                .map(|o| o.to_string().as_string().unwrap_or_default())
+                        })?;
+                        if text.trim().is_empty() {
+                            None
+                        } else {
+                            Some(text)
+                        }
+                    })
+                    .unwrap_or_else(|| menu_text.trim().to_string());
+                set_menu_pos.set(Some((ev.client_x(), ev.client_y(), selection)));
+            }
+        }
+    }
+}
+
 fn render_side_by_side_cell(
     cell: Option<&SideBySideCell>,
     has_menu: bool,
@@ -960,32 +993,7 @@ fn render_side_by_side_cell(
     let is_insert = allow_insert_menu && cell.kind == DiffSegmentKind::Insert;
     let line_label = cell.line_label.clone();
 
-    let contextmenu = move |ev: leptos::ev::MouseEvent| {
-        if is_insert && has_menu {
-            ev.prevent_default();
-            #[cfg(target_arch = "wasm32")]
-            {
-                use wasm_bindgen::JsCast;
-                let selection = web_sys::window()
-                    .and_then(|w| {
-                        let f = js_sys::Reflect::get(&w, &"getSelection".into()).ok()?;
-                        let f = f.dyn_into::<js_sys::Function>().ok()?;
-                        let sel = f.call0(&w).ok()?;
-                        let text = sel.as_string().or_else(|| {
-                            sel.dyn_ref::<js_sys::Object>()
-                                .map(|o| o.to_string().as_string().unwrap_or_default())
-                        })?;
-                        if text.trim().is_empty() {
-                            None
-                        } else {
-                            Some(text)
-                        }
-                    })
-                    .unwrap_or_else(|| menu_text.trim().to_string());
-                set_menu_pos.set(Some((ev.client_x(), ev.client_y(), selection)));
-            }
-        }
-    };
+    let contextmenu = insert_context_menu(is_insert && has_menu, menu_text, set_menu_pos);
 
     DiffLine(
         DiffLineProps::new(
@@ -1081,16 +1089,6 @@ fn build_line_labels(span: Option<&DiffLineSpan>, diff_mode: DiffMode) -> Vec<St
             None => Vec::new(),
         },
     }
-}
-
-fn split_text_lines(text: &str) -> Vec<String> {
-    if text.is_empty() {
-        return vec![String::new()];
-    }
-
-    text.split_inclusive('\n')
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
 }
 
 fn split_inline_highlights_by_line(spans: &[InlineSpan]) -> Vec<Vec<InlineSpan>> {
@@ -1323,35 +1321,7 @@ fn render_segment_data(
                 }
             }
 
-            let contextmenu = {
-                let menu_text = menu_text.clone();
-                move |ev: leptos::ev::MouseEvent| {
-                    if is_insert && has_menu {
-                        ev.prevent_default();
-                        #[cfg(target_arch = "wasm32")]
-                        {
-                            use wasm_bindgen::JsCast;
-                            let selection = web_sys::window()
-                                .and_then(|w| {
-                                    let f = js_sys::Reflect::get(&w, &"getSelection".into()).ok()?;
-                                    let f = f.dyn_into::<js_sys::Function>().ok()?;
-                                    let sel = f.call0(&w).ok()?;
-                                    let text = sel.as_string().or_else(|| {
-                                        sel.dyn_ref::<js_sys::Object>()
-                                            .map(|o| o.to_string().as_string().unwrap_or_default())
-                                    })?;
-                                    if text.trim().is_empty() {
-                                        None
-                                    } else {
-                                        Some(text)
-                                    }
-                                })
-                                .unwrap_or_else(|| menu_text.trim().to_string());
-                            set_menu_pos.set(Some((ev.client_x(), ev.client_y(), selection)));
-                        }
-                    }
-                }
-            };
+            let contextmenu = insert_context_menu(is_insert && has_menu, menu_text.clone(), set_menu_pos);
             let dblclick = {
                 let original_for_edit = original_for_edit.clone();
                 move |_: leptos::ev::MouseEvent| {
@@ -1455,6 +1425,13 @@ mod tests {
         let action = super::inline_edit_action("old\n", Some(String::new())).unwrap();
         assert_eq!(action.original_text, "old");
         assert_eq!(action.new_text, "");
+    }
+
+    #[wasm_bindgen_test]
+    fn diff_and_highlight_lines_preserve_exact_endings_and_empty_cells() {
+        assert_eq!(super::split_text_lines(""), [""]);
+        assert_eq!(super::split_text_lines("a\r\n\nb"), ["a\r\n", "\n", "b"]);
+        assert_eq!(super::split_text_lines("é\n"), ["é\n"]);
     }
 
     #[wasm_bindgen_test]

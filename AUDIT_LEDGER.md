@@ -14,7 +14,7 @@ Green topics go directly to a worker. For Yellow topics, scope each turn to one 
 ## Wave 2 · Trust and architectural boundaries
 
 - [ ] #11 Configuration hygiene and secret isolation — Green · A–D verified locally for host and browser, Tauri CI and merge pending
-- [ ] #5 Type safety and boundary validation — Green
+- [ ] #5 Type safety and boundary validation — Green · A recorded
 - [ ] #12 Redundant defensive checks — Green
 - [ ] #14 Architectural layer violations — Red
 
@@ -224,3 +224,27 @@ Exclude build metadata, smoke tests, public Wikimedia client IDs, deliberate pro
 
 - Passed the workspace build, Clippy, formatting, 1,262 host tests and 92 Wasm tests. One live inference test still requires credentials. Seven invalid startup scenarios failed before bind without echoing the sentinel. Reviewed authentication ordering, public route and Serde contracts, success-only credential clearing and absence of raw upstream errors. Checked 18 credential-bearing Debug implementations. Individual configuration errors now use safe descriptions.
 - The source and built artifact checks now report zero in 0.23 s and 0.10 s. Gitleaks detected its synthetic token and passed the tracked snapshot in 1.68 s on a warm run. Under concurrent compilation the full snapshot scan took 4.54 s. The separate syntax checks remain below two seconds. Trunk produced 1,790,164 raw and 677,009 gzip bytes. Six Chromium paths passed with local fixtures. Native Tauri needs the GitHub Linux build environment.
+
+## #5 · Type safety and boundary validation
+
+### A · Manifest at 0f6ebc2
+
+Rust already uses concrete request types, Serde, denied warnings and pedantic Clippy. Focus on values that pass syntactic decoding but break a domain invariant. Paths start in `crates/`.
+
+| Location | Risk | Proposed action |
+|---|---|---|
+| `sp42-app/src/platform/eventstream.rs:29–73`, `pages/patrol/eventstream_controller.rs:149` | Wrapping namespace, byte delta and timestamp conversions. A missing prior revision drops new pages. | Deserialize a wire record and check numeric boundaries before creating events. |
+| `sp42-app/src/platform/auth.rs:115–131,184–189`, `app.rs:249–252` | An empty response can appear to be a guest session or successful save. | Require session flags and a positive save acknowledgement with a file name. |
+| `sp42-app/src/platform/live.rs:32–45`, `app.rs:524–536`, `platform/pwa.rs:647–668` | Filtering invalid elements creates partial lists. Unknown service worker messages can alter cache state. | Decode complete lists and restrict message variants before mutation. |
+| `sp42-server/src/coordination.rs:81–103,292–303`, `main.rs:1099–1127`, `sp42-coordination/src/state.rs:87–90` | Rejected frames can reach subscribers and affect presence. Actor encoding falls back to original bytes. | Validate room and review session before bookkeeping, reject rewrite failure and retain invalid-frame metrics. |
+| `sp42-server/src/action_routes.rs:271–318,1004–1047` | A later invalid patrol ID can fail after earlier writes. Invalid undo range reaches token fetching. | Check all IDs and the undo interval before executing any action. |
+| `sp42-server/src/main.rs:824–842`, `citation_routes.rs:254–270`, `revision_artifacts.rs:503–522,559–584` | JSON pointer lookups accept object keys in place of arrays. Malformed sections are silently omitted. | Use typed projections, positive resolved IDs, checked section indices and both supported HTML forms. |
+| `sp42-platform/src/liftwing.rs:95–96,148–160`, `media_diff.rs:238,247,310,350` | Rounding before range checks admits invalid probabilities. Character delimiter casts truncate. | Validate before narrowing. Express delimiters as bytes. |
+| `sp42-platform/src/wikibase.rs:669–689,714–735` | Malformed wrappers and null entries create empty entities. A redirect can inherit the wrong identity. | Require object entries, preserve the resolved identity and check claims. |
+| `sp42-citation/src/citation/search_inside.rs:165–189,354–365`, `openlibrary.rs:146–147,431–450` | Malformed results appear to be clean misses, potentially producing a false unsupported verdict. | Distinguish invalid responses from explicit unindexed, empty and missing records. |
+
+Preserve zero as the documented latest-revision sentinel where supported. Exclude typed callback conversions, alternate history wire forms, dynamic metadata and Parsoid selectors with actual property guards. No TypeScript, SQL or GraphQL layer was found. Keep public primitive wire IDs and narrow at the point of use.
+
+### #5 B · Regression checks
+
+- The boundary scan reproduced 11 violations in 0.23 s. It detects unchecked integer casts, premature float narrowing, untyped browser responses in the affected adapters, raw JavaScript parsing, MediaWiki page array pointer shortcuts and actor rewrite fallbacks. Fixtures include malformed and permitted forms. Unit tests cover semantic checks that cannot be inferred from syntax.

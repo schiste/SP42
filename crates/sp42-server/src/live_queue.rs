@@ -24,10 +24,11 @@ use sp42_patrol::{
 use sp42_reporting::{DebugSnapshot, DebugSnapshotInputs, build_debug_snapshot};
 
 use crate::action_routes::{action_history_report, action_status_report};
-use crate::revision_artifacts::{fetch_revision_diff, fetch_revision_media_diff};
+use crate::revision_artifacts::selected_artifacts;
 use crate::runtime_adapters::BearerHttpClient;
 use crate::runtime_status::{
-    ServerHealthStatus, lock_poll, persisted_stream_status, runtime_storage_for, server_readiness,
+    ServerHealthStatus, capability_cache_status, lock_poll, persisted_stream_status,
+    readiness_from_snapshot, runtime_storage_for,
 };
 use crate::session_runtime::{inspect_session, session_cookie_value, snapshot, snapshot_status};
 use crate::state::supervisor_snapshot_for_wiki;
@@ -55,6 +56,7 @@ impl LiveViewFilterParams {
 
 pub(crate) struct LiveOperatorBootstrap {
     pub(crate) config: WikiConfig,
+    pub(crate) session_count: usize,
     pub(crate) auth: DevAuthSessionStatus,
     pub(crate) action_status: ActionExecutionStatusReport,
     pub(crate) action_history: ActionExecutionHistoryReport,
@@ -129,7 +131,7 @@ pub(crate) async fn load_live_operator_bootstrap(
     use crate::http_errors::{gateway_error, unauthorized_error};
 
     // Keep authorization, the bearer and both action views tied to one identity.
-    let ((session, action_status, action_history), _) =
+    let ((session, action_status, action_history), session_count) =
         inspect_session(state, session_cookie_value(headers), true, |current| {
             (
                 current.map(|(id, stored)| snapshot(id.to_owned(), stored)),
@@ -151,6 +153,7 @@ pub(crate) async fn load_live_operator_bootstrap(
     Ok((
         LiveOperatorBootstrap {
             config,
+            session_count,
             auth: snapshot_status(state, session),
             action_status,
             action_history,
@@ -449,7 +452,7 @@ async fn selected_liftwing_risk(
 
 pub(crate) async fn load_selected_review_state(
     state: &AppState,
-    headers: &HeaderMap,
+    session_count: usize,
     wiki_id: &str,
     config: &WikiConfig,
     access_token: &str,
@@ -462,22 +465,19 @@ pub(crate) async fn load_selected_review_state(
             liftwing_probability: None,
         })
     });
-    let liftwing_risk = selected_liftwing_risk(state, config, access_token, selected).await;
+    let (liftwing_risk, artifacts, cache, (coordination, coordination_state)) = tokio::join!(
+        selected_liftwing_risk(state, config, access_token, selected),
+        selected_artifacts(state, access_token, config, selected),
+        capability_cache_status(state, state.default_wiki_id()),
+        state.coordination.snapshot_with_room(Some(wiki_id)),
+    );
     if let Some(probability) = liftwing_risk
         && let Some(context) = &mut scoring_context
     {
         context.liftwing_risk = Some(probability);
     }
-    let diff = if let Some(item) = selected {
-        fetch_revision_diff(state, access_token, config, item).await?
-    } else {
-        None
-    };
-    let media_diff = if let Some(item) = selected {
-        fetch_revision_media_diff(state, access_token, config, item).await?
-    } else {
-        None
-    };
+    let (diff, media_diff) =
+        artifacts?.map_or((None, None), |pair| (Some(pair.diff), pair.media_diff));
     // Diff hints are wikitext-only signals; entity content does not get
     // wikitext signal state populated (ADR-0016 Decision 5).
     let wikitext_signals = selected.is_none_or(|item| {
@@ -506,15 +506,14 @@ pub(crate) async fn load_selected_review_state(
         .map(|(item, context)| score_edit_with_context(&item.event, &config.scoring, context))
         .transpose()
         .map_err(|error| format!("selected edit scoring failed: {error}"))?;
-    let readiness = server_readiness(state, headers).await;
-    let coordination_state = state.coordination.room_state_summary(wiki_id).await;
-    let coordination_room = state
+    let readiness =
+        readiness_from_snapshot(state, auth.clone(), session_count, cache, coordination);
+    let coordination_room = readiness
         .coordination
-        .snapshot()
-        .await
         .rooms
-        .into_iter()
-        .find(|room| room.wiki_id == wiki_id);
+        .iter()
+        .find(|room| room.wiki_id == wiki_id)
+        .cloned();
     let review_workbench = selected.and_then(|item| {
         if let Ok(workbench) = build_review_workbench(
             config,

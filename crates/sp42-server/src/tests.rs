@@ -2321,6 +2321,99 @@ async fn operator_runtime_failures_do_not_reveal_storage_paths() {
 }
 
 #[tokio::test]
+async fn selected_missing_pair_is_read_once_alongside_risk() {
+    let state = test_state();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let calls = Arc::new(AtomicU64::new(0));
+    let count = calls.clone();
+    let app = Router::new().fallback(move |request: axum::extract::Request| {
+        let barrier = barrier.clone();
+        let count = count.clone();
+        async move {
+            let index = count.fetch_add(1, Ordering::SeqCst);
+            if index < 2 {
+                barrier.wait().await;
+            }
+            if request.uri().path() == "/risk" {
+                Json(serde_json::json!({"probability": 0.75}))
+            } else {
+                Json(serde_json::json!({"query":{"pages":[]}}))
+            }
+        }
+    });
+    let (url, _server) = spawn_test_server(app).await;
+    let mut config = state.wiki_registry.default_config();
+    config.liftwing_url = Some(format!("{url}/risk").parse().unwrap());
+    config.api_url = format!("{url}/api").parse().unwrap();
+    let event = sp42_live::StreamIngestor::from_config(&config)
+        .ingest(include_str!(
+            "../../../fixtures/frwiki_recentchange_edit.json"
+        ))
+        .unwrap()
+        .unwrap();
+    let queue = sp42_core::build_ranked_queue([event], &config.scoring).unwrap();
+    let auth = crate::session_runtime::snapshot_status(&state, None);
+    let _peer = state.coordination.connect_client(&config.wiki_id).await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        crate::live_queue::load_selected_review_state(
+            &state,
+            0,
+            &config.wiki_id,
+            &config,
+            "fixture",
+            &auth,
+            queue.first(),
+        ),
+    )
+    .await
+    .expect("risk and diff must overlap")
+    .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(result.scoring_context.unwrap().liftwing_risk, Some(0.75));
+    assert!(result.diff.is_none() && result.media_diff.is_none());
+    assert!(result.coordination_state.is_some());
+    assert_eq!(
+        result.coordination_room.as_ref(),
+        result.readiness.coordination.rooms.first()
+    );
+}
+
+#[tokio::test]
+async fn rendered_hunk_requests_overlap_and_keep_revision_order() {
+    let state = test_state();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let app = Router::new().fallback(
+        move |axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>| {
+            let barrier = barrier.clone();
+            async move {
+                if let Some(oldid) = query.get("oldid") {
+                    barrier.wait().await;
+                    Json(serde_json::json!({"parse":{"text":oldid}}))
+                } else {
+                    Json(mock_api_response(&query))
+                }
+            }
+        },
+    );
+    let (url, _server) = spawn_test_server(app).await;
+    let mut config = state.wiki_registry.default_config();
+    config.api_url = format!("{url}/api").parse().unwrap();
+    let preview = tokio::time::timeout(
+        Duration::from_secs(3),
+        crate::revision_artifacts::fetch_rendered_hunk_preview_by_ids(
+            &state, "fixture", &config, 123_456, 123_455, 0,
+        ),
+    )
+    .await
+    .expect("before and after must overlap")
+    .unwrap()
+    .unwrap();
+    assert_eq!(preview.before.html(), "123455");
+    assert_eq!(preview.after.html(), "123456");
+}
+
+#[tokio::test]
 async fn selected_scoring_failure_is_not_an_absent_score() {
     let state = test_state();
     let mut config = state.wiki_registry.default_config();
@@ -2339,7 +2432,7 @@ async fn selected_scoring_failure_is_not_an_absent_score() {
     let auth = crate::session_runtime::current_status(&state, &headers, false).await;
     let result = crate::live_queue::load_selected_review_state(
         &state,
-        &headers,
+        0,
         &config.wiki_id,
         &config,
         "fixture",

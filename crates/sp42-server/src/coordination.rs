@@ -167,19 +167,31 @@ impl CoordinationRegistry {
     }
 
     pub async fn snapshot(&self) -> CoordinationSnapshot {
+        self.snapshot_with_room(None).await.0
+    }
+
+    pub(crate) async fn snapshot_with_room(
+        &self,
+        selected: Option<&str>,
+    ) -> (CoordinationSnapshot, Option<CoordinationStateSummary>) {
         let current_time_ms = self.current_time_ms();
         let mut rooms = self.rooms.write().await;
         prune_inactive_rooms(&mut rooms, current_time_ms);
         for room in rooms.values_mut() {
             prune_stale_presence(room, current_time_ms);
         }
-        let mut summaries = rooms
-            .iter()
-            .map(|(wiki_id, room)| room_summary(wiki_id, room))
-            .collect::<Vec<_>>();
+        let mut selected_state = None;
+        let mut summaries = Vec::with_capacity(rooms.len());
+        for (wiki_id, room) in rooms.iter() {
+            let state = room.state.summary();
+            summaries.push(room_summary(wiki_id, room, &state));
+            if selected == Some(wiki_id.as_str()) {
+                selected_state = Some(state);
+            }
+        }
         summaries.sort_by(|left, right| left.wiki_id.cmp(&right.wiki_id));
 
-        CoordinationSnapshot { rooms: summaries }
+        (CoordinationSnapshot { rooms: summaries }, selected_state)
     }
 
     pub async fn room_state_summary(&self, wiki_id: &str) -> Option<CoordinationStateSummary> {
@@ -199,16 +211,7 @@ impl CoordinationRegistry {
         if let Some(room) = rooms.get_mut(wiki_id) {
             prune_stale_presence(room, current_time_ms);
         }
-        rooms.get(wiki_id).map(|room| CoordinationRoomInspection {
-            room: room_summary(wiki_id, room),
-            state: Some(room.state.summary()),
-            metrics: CoordinationRoomMetrics {
-                last_activity_ms: Some(room.last_activity_ms.load(Ordering::Relaxed)),
-                published_messages: room.published_messages,
-                accepted_messages: room.accepted_messages,
-                invalid_messages: room.invalid_messages,
-            },
-        })
+        rooms.get(wiki_id).map(|room| inspect_room(wiki_id, room))
     }
 
     pub async fn room_inspections(&self) -> Vec<CoordinationRoomInspection> {
@@ -220,16 +223,7 @@ impl CoordinationRegistry {
         }
         let mut inspections = rooms
             .iter()
-            .map(|(wiki_id, room)| CoordinationRoomInspection {
-                room: room_summary(wiki_id, room),
-                state: Some(room.state.summary()),
-                metrics: CoordinationRoomMetrics {
-                    last_activity_ms: Some(room.last_activity_ms.load(Ordering::Relaxed)),
-                    published_messages: room.published_messages,
-                    accepted_messages: room.accepted_messages,
-                    invalid_messages: room.invalid_messages,
-                },
-            })
+            .map(|(wiki_id, room)| inspect_room(wiki_id, room))
             .collect::<Vec<_>>();
         inspections.sort_by(|left, right| left.room.wiki_id.cmp(&right.room.wiki_id));
         inspections
@@ -274,9 +268,25 @@ fn new_room_state(wiki_id: &str, now_ms: i64) -> CoordinationRoomState {
     }
 }
 
-fn room_summary(wiki_id: &str, room: &CoordinationRoomState) -> CoordinationRoomSummary {
-    let summary = room.state.summary();
+fn inspect_room(wiki_id: &str, room: &CoordinationRoomState) -> CoordinationRoomInspection {
+    let state = room.state.summary();
+    CoordinationRoomInspection {
+        room: room_summary(wiki_id, room, &state),
+        state: Some(state),
+        metrics: CoordinationRoomMetrics {
+            last_activity_ms: Some(room.last_activity_ms.load(Ordering::Relaxed)),
+            published_messages: room.published_messages,
+            accepted_messages: room.accepted_messages,
+            invalid_messages: room.invalid_messages,
+        },
+    }
+}
 
+fn room_summary(
+    wiki_id: &str,
+    room: &CoordinationRoomState,
+    summary: &CoordinationStateSummary,
+) -> CoordinationRoomSummary {
     CoordinationRoomSummary {
         wiki_id: wiki_id.to_string(),
         connected_clients: u32::try_from(room.sender.receiver_count()).unwrap_or(u32::MAX),

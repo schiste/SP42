@@ -6,9 +6,8 @@ use crate::pages::{accepted_notice, refusal_detail};
 use leptos::prelude::*;
 use sp42_core::{QueuedEdit, SessionActionExecutionRequest, SessionActionKind};
 use sp42_live::{LiveOperatorActionPreflight, build_live_operator_action_preflight};
-use sp42_patrol::LiveOperatorView;
 
-use super::load_controller::LoadMode;
+use super::load_controller::{LoadMode, PatrolView};
 use crate::platform::auth::execute_dev_auth_action;
 use crate::platform::console;
 
@@ -24,7 +23,7 @@ pub(super) struct PatrolActionController {
 #[derive(Clone, Copy)]
 pub(super) struct PatrolActionControllerInput {
     pub(super) writes: MutationSlot,
-    pub(super) view_data: ReadSignal<Option<LiveOperatorView>>,
+    pub(super) view_data: ReadSignal<Option<PatrolView>>,
     pub(super) selected_edit: ReadSignal<Option<QueuedEdit>>,
     pub(super) review_note: ReadSignal<String>,
     pub(super) set_review_note: WriteSignal<String>,
@@ -110,7 +109,10 @@ fn submit(
     let Some(permit) = input.writes.claim() else {
         return;
     };
-    let Some(view) = input.view_data.get_untracked() else {
+    let Some(wiki_id) = input
+        .view_data
+        .with_untracked(|loaded| loaded.as_ref().map(|view| view.wiki_id.clone()))
+    else {
         set_action_status.set("Wait for the queue to load before taking an action.".into());
         return;
     };
@@ -131,7 +133,7 @@ fn submit(
         return;
     }
     let note = input.review_note.get_untracked();
-    let request = build_action_request(&view, &edit, kind, &note, &input.group_rev_ids);
+    let request = build_action_request(wiki_id, &edit, kind, &note, &input.group_rev_ids);
     log_action_request(&request, &edit);
 
     wasm_bindgen_futures::spawn_local(async move {
@@ -180,23 +182,24 @@ fn install_skip_effect(
         if skip_trigger.get() {
             set_skip_trigger.set(false);
             let idx = selected_index.get();
-            let queue = queue.get_untracked();
-            if let Some(next) = queue.get(idx + 1) {
-                set_selected_rev_id.set(Some(next.event.rev_id));
+            let next =
+                queue.with_untracked(|items| items.get(idx + 1).map(|edit| edit.event.rev_id));
+            if let Some(rev_id) = next {
+                set_selected_rev_id.set(Some(rev_id));
             }
         }
     });
 }
 
 fn build_action_request(
-    view: &LiveOperatorView,
+    wiki_id: String,
     edit: &QueuedEdit,
     kind: SessionActionKind,
     review_note: &str,
     group_rev_ids: &ReadSignal<HashMap<u64, Vec<u64>>>,
 ) -> SessionActionExecutionRequest {
     SessionActionExecutionRequest {
-        wiki_id: view.wiki_id.clone(),
+        wiki_id,
         kind,
         rev_id: edit.event.rev_id,
         title: Some(edit.event.title.clone()),
@@ -205,9 +208,7 @@ fn build_action_request(
         summary: Some(action_summary(review_note)),
         selected_text: None,
         batch_rev_ids: group_rev_ids
-            .get_untracked()
-            .get(&edit.event.rev_id)
-            .cloned(),
+            .with_untracked(|groups| groups.get(&edit.event.rev_id).cloned()),
         replacement_text: None,
         node_locator: None,
         concern_kind: None,
@@ -239,19 +240,20 @@ fn remove_accepted_edit(
     submitted_note: &str,
 ) {
     let acted_rev = request.rev_id;
-    let current_queue = input.queue.get_untracked();
-    let next_rev = current_queue
-        .iter()
-        .skip_while(|candidate| candidate.event.rev_id != acted_rev)
-        .nth(1)
-        .or_else(|| {
-            current_queue
-                .iter()
-                .rev()
-                .skip_while(|candidate| candidate.event.rev_id != acted_rev)
-                .nth(1)
-        })
-        .map(|candidate| candidate.event.rev_id);
+    let next_rev = input.queue.with_untracked(|current_queue| {
+        current_queue
+            .iter()
+            .skip_while(|candidate| candidate.event.rev_id != acted_rev)
+            .nth(1)
+            .or_else(|| {
+                current_queue
+                    .iter()
+                    .rev()
+                    .skip_while(|candidate| candidate.event.rev_id != acted_rev)
+                    .nth(1)
+            })
+            .map(|candidate| candidate.event.rev_id)
+    });
 
     let submitted = request
         .batch_rev_ids

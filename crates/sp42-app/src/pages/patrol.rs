@@ -105,7 +105,7 @@ pub fn PatrolSurface() -> impl IntoView {
     let action_status = action_controller.action_status;
     let set_action_status = action_controller.set_action_status;
 
-    let queue_len = Memo::new(move |_| queue_signal.get().len());
+    let queue_len = Memo::new(move |_| queue_signal.with(Vec::len));
     let has_selection = Memo::new(move |_| selected_index.get() < queue_len.get());
 
     install_filter_selection_reset(filters, queue_signal, set_selected_rev_id);
@@ -127,19 +127,21 @@ pub fn PatrolSurface() -> impl IntoView {
         {move || {
             // If the fetch succeeded but no user is authenticated, show the
             // auth bootstrap prompt instead of the patrol layout.
-            if let Some(ref view) = view_data.get() {
-                if view.auth.username.is_none() {
-                    return view! {
-                        <AuthRequiredView
-                            bridge_mode=view.auth.bridge_mode.clone()
-                            has_token=view.auth.local_token_available
-                            bootstrap_attempted=bootstrap_attempted
-                            bootstrap_error=bootstrap_error
-                            set_bootstrap_attempted=set_bootstrap_attempted
-                            load_action=load_action
-                        />
-                    }.into_any();
-                }
+            let guest = view_data.with(|loaded| {
+                loaded.as_ref().filter(|view| view.username.is_none())
+                    .map(|view| (view.bridge_mode.clone(), view.local_token_available))
+            });
+            if let Some((bridge_mode, has_token)) = guest {
+                return view! {
+                    <AuthRequiredView
+                        bridge_mode=bridge_mode
+                        has_token=has_token
+                        bootstrap_attempted=bootstrap_attempted
+                        bootstrap_error=bootstrap_error
+                        set_bootstrap_attempted=set_bootstrap_attempted
+                        load_action=load_action
+                    />
+                }.into_any();
             }
 
             WorkspaceGrid(

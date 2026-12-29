@@ -3636,6 +3636,7 @@ dependencies = [
  "genai",
  "sp42-types",
  "tokio",
+ "url",
 ]
 
 [[package]]

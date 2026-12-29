@@ -55,14 +55,11 @@ pub fn publish_window_status_lines(key: &str, lines: &[String]) -> Result<(), St
         payload.push(&JsValue::from_str(line));
     }
 
-    js_sys::Reflect::set(window.as_ref(), &JsValue::from_str(key), &payload.into()).map_err(
-        |error| {
-            error
-                .as_string()
-                .unwrap_or_else(|| "failed to publish browser status".to_string())
-        },
-    )?;
-
+    let published = js_sys::Reflect::set(window.as_ref(), &JsValue::from_str(key), &payload.into())
+        .map_err(|_| "failed to publish browser status".to_string())?;
+    if !published {
+        return Err("browser rejected status publication".to_string());
+    }
     Ok(())
 }
 

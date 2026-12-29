@@ -56,21 +56,73 @@ pub(crate) fn is_success_status(status: u16) -> bool {
     (200..300).contains(&status)
 }
 
-/// Formats a browser HTTP failure with context and response body.
+/// Keep known public refusal codes. Arbitrary strings, upstream bodies and
+/// error details may contain credentials, private URLs or editor input.
+pub(crate) fn public_code(code: &str) -> Option<&str> {
+    match code {
+        "invalid-input"
+        | "text-not-found"
+        | "text-ambiguous"
+        | "node-drift"
+        | "bare-url-repair-not-enabled"
+        | "citation-concern-anchor-not-implemented"
+        | "citation-concern-not-enabled"
+        | "citation-needed-not-enabled"
+        | "editor-missing-target"
+        | "editor-not-configured"
+        | "editor-unsupported"
+        | "editor-unavailable"
+        | "ref-not-found"
+        | "review-session-not-found"
+        | "review-session-operator-ended"
+        | "review-session-ended"
+        | "review-findings-revision-mismatch"
+        | "badtoken"
+        | "editconflict"
+        | "maxlag"
+        | "permissiondenied"
+        | "assertuserfailed"
+        | "assertnameduserfailed"
+        | "blocked"
+        | "protectedpage"
+        | "ratelimited"
+        | "readonly"
+        | "alreadyrolled"
+        | "alreadyreviewed"
+        | "already_patrolled"
+        | "missingtitle"
+        | "abusefilter-disallowed"
+        | "abusefilter-warning" => Some(code),
+        _ => None,
+    }
+}
+
 #[must_use]
 pub(crate) fn format_http_error(context: &str, status: u16, body: &[u8]) -> String {
-    let body = String::from_utf8_lossy(body);
-    if body.trim().is_empty() {
-        format!("{context}: HTTP {status}")
-    } else {
-        format!("{context}: HTTP {status}: {body}")
+    #[derive(serde::Deserialize)]
+    struct Refusal {
+        code: Option<String>,
+        #[serde(default)]
+        retryable: bool,
     }
+
+    let mut message = format!("{context}: HTTP {status}");
+    if let Ok(refusal) = serde_json::from_slice::<Refusal>(body) {
+        if let Some(code) = refusal.code.as_deref().and_then(public_code) {
+            message.push_str(": ");
+            message.push_str(code);
+        }
+        if refusal.retryable {
+            message.push_str(": retry later");
+        }
+    }
+    message
 }
 
 /// Extract only the numeric status from a formatted HTTP failure for public
 /// diagnostics. The request context, response body and transport errors can
 /// contain sensitive details and must stay with the original caller.
-pub(super) fn diagnostic_status(error: &str) -> Option<u16> {
+pub(crate) fn diagnostic_status(error: &str) -> Option<u16> {
     let (_, response) = error.split_once(": HTTP ")?;
     let status = response.split(':').next()?;
     if status.len() != 3 || !status.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -86,18 +138,23 @@ pub(super) fn diagnostic_status(error: &str) -> Option<u16> {
 async fn request_bytes(builder: RequestBuilder, context: &str) -> Result<Vec<u8>, String> {
     let request = include_credentials(builder)
         .build()
-        .map_err(|error| format!("{context}: {error}"))?;
+        .map_err(|_| format!("{context}: could not build request"))?;
+    send_request(request, context).await
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn send_request(request: Request, context: &str) -> Result<Vec<u8>, String> {
     let response = request
         .send()
         .await
-        .map_err(|error| format!("{context}: {}", error))?;
+        .map_err(|_| format!("{context}: network request failed"))?;
     let status = response.status();
-    let bytes = response
-        .binary()
-        .await
-        .map_err(|error| format!("{context}: {}", error))?;
-
-    finish_response(status, bytes, context)
+    match response.binary().await {
+        Ok(bytes) => finish_response(status, bytes, context),
+        // A missing error body still carries a status and may need to re-gate.
+        Err(_) if !is_success_status(status) => finish_response(status, Vec::new(), context),
+        Err(_) => Err(format!("{context}: HTTP {status}: could not read response")),
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -160,18 +217,8 @@ pub(crate) async fn post_json_bytes(
     let request = include_csrf_token(include_credentials(Request::post(url)))
         .header("content-type", "application/json")
         .body(body)
-        .map_err(|error| format!("{context}: {}", error))?;
-    let response = request
-        .send()
-        .await
-        .map_err(|error| format!("{context}: {}", error))?;
-    let status = response.status();
-    let bytes = response
-        .binary()
-        .await
-        .map_err(|error| format!("{context}: {}", error))?;
-
-    finish_response(status, bytes, context)
+        .map_err(|_| format!("{context}: could not build request"))?;
+    send_request(request, context).await
 }
 
 #[cfg(test)]
@@ -189,10 +236,23 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
-    fn formats_http_error_with_context_and_body() {
-        let message = format_http_error("fetch demo", 418, b"teapot");
-
-        assert_eq!(message, "fetch demo: HTTP 418: teapot");
+    fn formats_http_error_with_status_and_only_public_refusal_details() {
+        for body in [
+            b"private-canary".as_slice(),
+            br#"{"code":"private-canary","error":"private text"}"#,
+        ] {
+            assert_eq!(
+                format_http_error("fetch demo", 418, body),
+                "fetch demo: HTTP 418"
+            );
+        }
+        let message = format_http_error(
+            "edit",
+            409,
+            br#"{"code":"editconflict","retryable":true,"error":"private-canary"}"#,
+        );
+        assert_eq!(message, "edit: HTTP 409: editconflict: retry later");
+        assert_eq!(super::diagnostic_status(&message), Some(409));
     }
 
     #[wasm_bindgen_test]

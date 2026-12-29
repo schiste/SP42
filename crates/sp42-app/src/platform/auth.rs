@@ -150,11 +150,20 @@ pub async fn fetch_auth_session() -> Result<AuthSession, String> {
 /// in-app location to return to after the callback completes.
 #[cfg(target_arch = "wasm32")]
 pub fn begin_login(login_path: &str, next: &str) {
+    if let Err(message) = try_begin_login(login_path, next) {
+        super::console::warn(message);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn try_begin_login(login_path: &str, next: &str) -> Result<(), &'static str> {
     let encoded = String::from(js_sys::encode_uri_component(next));
     let target = api_url(&format!("{login_path}?next={encoded}"));
-    if let Some(window) = globals::browser_window() {
-        let _ = window.location().set_href(&target);
-    }
+    globals::browser_window()
+        .ok_or("Login needs a browser window.")?
+        .location()
+        .set_href(&target)
+        .map_err(|_| "Could not open Wikimedia login. Try again.")
 }
 
 /// Local-dev onboarding: write the entered Wikimedia credentials into

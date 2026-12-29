@@ -23,6 +23,7 @@ mod session_runtime;
 mod state;
 mod static_assets;
 mod storage_routes;
+mod wiki_reads;
 mod wiki_response;
 mod wikimedia_capabilities;
 

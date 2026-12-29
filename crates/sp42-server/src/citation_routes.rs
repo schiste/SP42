@@ -12,8 +12,8 @@ use sp42_core::{
     BareUrlOutcome, BareUrlProposal, BareUrlProposalsRequest, BareUrlProposalsResponse,
     CitoidMetadata, FlagState, PageVerificationRequest, TokenKind, VerifyOptions,
     WikiPageSaveRequest, WikitextEditor, WikitextNodeKind, WikitextNodeLocator, WikitextPageRef,
-    bare_url_references, build_citoid_header, build_citoid_request, citoid_language,
-    execute_fetch_token, execute_wiki_page_save, extract_use_sites, parse_action_response_summary,
+    bare_url_references, build_citoid_header, citoid_language, execute_fetch_token,
+    execute_wiki_page_save, extract_use_sites, parse_action_response_summary,
     render_bare_url_citation, verify_one_use_site, verify_page,
 };
 
@@ -24,7 +24,8 @@ use axum::{
     response::IntoResponse,
 };
 
-use sp42_types::{HttpClient, HttpMethod, HttpRequest, HttpResponse};
+use crate::wiki_reads::{Citoid, CitoidLookup, fetch_latest_revid};
+use sp42_types::HttpResponse;
 
 use crate::action_routes::{
     action_error_from_editor, action_error_response, patrol_original_edit_if_possible,
@@ -71,36 +72,12 @@ fn bare_url_template(config: &sp42_core::WikiConfig) -> Result<String, ActionErr
         })
 }
 
-/// Fetch and parse the Citoid object for one source URL; `None` on any
-/// failure (transport error, non-2xx, unparseable body) — the caller
-/// declines that reference instead of erroring.
-///
-/// `base_override` swaps the canonical endpoint's scheme/host for tests
-/// while keeping the lifted client's exact path encoding.
-async fn fetch_citoid_object(
-    client: &reqwest::Client,
-    base_override: Option<&str>,
-    source_url: &str,
-) -> Option<serde_json::Map<String, serde_json::Value>> {
-    let canonical = build_citoid_request(source_url);
-    let url = match base_override {
-        None => canonical.url.to_string(),
-        Some(base) => format!("{}{}", base.trim_end_matches('/'), canonical.url.path()),
-    };
-    let response = client.get(&url).send().await.ok()?;
-    if !response.status().is_success() {
-        return None;
-    }
-    let body = response.bytes().await.ok()?;
-    sp42_core::parse_citoid_response(&body)
-}
-
 /// Fetch Citoid metadata for each distinct source URL, deduped (caller passes
 /// distinct URLs) and paced at [`CITOID_PACE`] (Wikimedia API etiquette — the
 /// shared service expects ~1 req/s). Best-effort: a URL Citoid cannot resolve is
 /// simply absent from the map, never an error.
 async fn fetch_page_metadata(
-    client: &reqwest::Client,
+    client: &impl CitoidLookup,
     urls: Vec<String>,
 ) -> std::collections::HashMap<String, CitoidMetadata> {
     let mut metadata = std::collections::HashMap::new();
@@ -108,7 +85,7 @@ async fn fetch_page_metadata(
         if index > 0 {
             tokio::time::sleep(CITOID_PACE).await;
         }
-        if let Some(object) = fetch_citoid_object(client, None, url).await
+        if let Some(object) = client.lookup(url).await
             && let Some(header) = build_citoid_header(&object, url)
         {
             metadata.insert(url.clone(), header);
@@ -126,8 +103,7 @@ async fn fetch_page_metadata(
 /// `editor-*` mapped error when reference enumeration fails. Per-reference
 /// Citoid failures are **not** errors; they become declined entries.
 pub(crate) async fn collect_bare_url_proposals(
-    client: &reqwest::Client,
-    citoid_base_override: Option<&str>,
+    client: &impl CitoidLookup,
     config: &sp42_core::WikiConfig,
     editor: &dyn WikitextEditor,
     access_date_iso: &str,
@@ -149,7 +125,7 @@ pub(crate) async fn collect_bare_url_proposals(
         if let Some(duration) = pacing.filter(|_| index > 0) {
             tokio::time::sleep(duration).await;
         }
-        let raw = fetch_citoid_object(client, citoid_base_override, &reference.url).await;
+        let raw = client.lookup(&reference.url).await;
         let metadata = raw
             .as_ref()
             .and_then(|object| build_citoid_header(object, &reference.url));
@@ -197,8 +173,7 @@ pub(crate) async fn post_bare_url_proposals(
     let config = config_for_state_wiki(&state, &payload.wiki_id)?;
     let access_date = sp42_core::iso_date_from_epoch_ms(state.clock.now_ms());
     let response = collect_bare_url_proposals(
-        &state.http_client,
-        None,
+        &Citoid::new(&state.http_client),
         &config,
         state.wikitext_editor.as_ref(),
         &access_date,
@@ -208,50 +183,6 @@ pub(crate) async fn post_bare_url_proposals(
     .await
     .map_err(|error| action_error_response(&error))?;
     Ok(Json(response))
-}
-
-/// Resolve a page's current revision id via the wiki action API (a public read).
-/// Used when a verify-page request leaves `rev_id` at `0` ("latest").
-pub(crate) async fn fetch_latest_revid(
-    client: &(impl HttpClient + ?Sized),
-    config: &sp42_core::WikiConfig,
-    title: &str,
-) -> Result<u64, ActionError> {
-    let mut url = config.api_url.clone();
-    url.query_pairs_mut()
-        .append_pair("action", "query")
-        .append_pair("prop", "revisions")
-        .append_pair("titles", title)
-        .append_pair("rvprop", "ids")
-        .append_pair("rvlimit", "1")
-        .append_pair("format", "json")
-        .append_pair("formatversion", "2");
-
-    let response = client
-        .execute(HttpRequest {
-            method: HttpMethod::Get,
-            url,
-            headers: std::collections::BTreeMap::new(),
-            body: Vec::new(),
-        })
-        .await
-        .map_err(|error| ActionError::Execution {
-            message: format!("latest-revision lookup failed: {error}"),
-            code: None,
-            http_status: None,
-            retryable: true,
-        })?;
-
-    if !(200..300).contains(&response.status) {
-        return Err(ActionError::Execution {
-            message: format!("latest-revision lookup HTTP {}", response.status),
-            code: None,
-            http_status: Some(response.status),
-            retryable: response.status >= 500,
-        });
-    }
-
-    crate::wiki_response::latest(&response.body, title)
 }
 
 /// `POST /dev/citation/verify-page` — read-only page-level citation verification.
@@ -343,10 +274,9 @@ pub(crate) async fn post_verify_page(
         options,
         PAGE_VERIFY_CONCURRENCY,
     );
-    let metadata = tokio::time::timeout(
-        METADATA_BUDGET,
-        fetch_page_metadata(&state.http_client, metadata_urls),
-    );
+    let citoid = Citoid::new(&state.http_client);
+    let metadata =
+        tokio::time::timeout(METADATA_BUDGET, fetch_page_metadata(&citoid, metadata_urls));
     let (mut report, metadata_result) = tokio::join!(verify, metadata);
     let metadata_by_url = metadata_result.unwrap_or_default();
 
@@ -625,7 +555,9 @@ mod tests {
         ScriptedWikitextNode, WikitextNodeKind,
     };
 
-    use super::{bare_url_template, collect_bare_url_proposals, ensure_bare_url_edit_capability};
+    use super::{
+        Citoid, bare_url_template, collect_bare_url_proposals, ensure_bare_url_edit_capability,
+    };
 
     fn disabled_config() -> sp42_core::WikiConfig {
         sp42_wiki::WikiRegistry::embedded_default()
@@ -748,8 +680,7 @@ mod tests {
         );
 
         let response = collect_bare_url_proposals(
-            &test_client(),
-            Some(&citoid.base_url),
+            &Citoid::mock(&test_client(), &citoid.base_url),
             &enabled_config(),
             &editor,
             "2026-06-09",
@@ -812,8 +743,7 @@ mod tests {
         );
 
         let response = collect_bare_url_proposals(
-            &test_client(),
-            Some(&citoid.base_url),
+            &Citoid::mock(&test_client(), &citoid.base_url),
             &enabled_config(),
             &editor,
             "2026-06-09",
@@ -848,8 +778,7 @@ mod tests {
         );
 
         let response = collect_bare_url_proposals(
-            &test_client(),
-            Some(&citoid.base_url),
+            &Citoid::mock(&test_client(), &citoid.base_url),
             &enabled_config(),
             &editor,
             "2026-06-09",
@@ -876,8 +805,7 @@ mod tests {
         );
 
         let error = collect_bare_url_proposals(
-            &test_client(),
-            Some(&citoid.base_url),
+            &Citoid::mock(&test_client(), &citoid.base_url),
             &disabled_config(),
             &editor,
             "2026-06-09",
@@ -942,8 +870,7 @@ mod tests {
         }
 
         let error = collect_bare_url_proposals(
-            &test_client(),
-            None,
+            &Citoid::new(&test_client()),
             &enabled_config(),
             &FailingEditor,
             "2026-06-09",

@@ -103,6 +103,7 @@ fn test_state() -> AppState {
         coordination: CoordinationRegistry::new(clock),
         review_sessions: crate::review_routes::new_review_session_store(),
         deployment: test_deployment(),
+        verification: None,
         wiki_registry: test_wiki_registry(),
         wikitext_editor: test_wikitext_editor(),
         next_client_id: Arc::new(AtomicU64::new(1)),
@@ -752,10 +753,6 @@ async fn verify_page_route_requires_a_session() {
     // gate runs before any inference client is built: an unauthenticated POST is
     // rejected (401), not the 503 the inference-wiring step would yield when
     // inference is absent (ADR-0011 §5).
-    unsafe {
-        std::env::remove_var("SP42_INFERENCE_MODELS");
-        std::env::remove_var("SP42_INFERENCE_URL");
-    }
     let router = build_router(test_state());
     let response = router
         .oneshot(
@@ -781,11 +778,6 @@ async fn verify_page_route_requires_a_session() {
 
 #[tokio::test]
 async fn verify_page_route_is_registered() {
-    // Ensure inference env is absent so we hit the 503 wiring check deterministically.
-    unsafe {
-        std::env::remove_var("SP42_INFERENCE_MODELS");
-        std::env::remove_var("SP42_INFERENCE_URL");
-    }
     let state = test_state();
     let session_id = "verify-page-registered";
     state.sessions.write().await.insert(
@@ -825,10 +817,6 @@ async fn verify_page_unknown_wiki_returns_400() {
     // Unknown wiki_id should be rejected as a config resolution problem (400)
     // before any model inference lookup, proving config-first ordering. Gated by a
     // session so we test config ordering, not the auth gate (ADR-0011 §5).
-    unsafe {
-        std::env::remove_var("SP42_INFERENCE_MODELS");
-        std::env::remove_var("SP42_INFERENCE_URL");
-    }
     let state = test_state();
     let session_id = "verify-page-unknown-wiki";
     state.sessions.write().await.insert(
@@ -867,13 +855,6 @@ async fn verify_page_unknown_wiki_returns_400() {
 async fn reverify_route_requires_a_session() {
     // Re-verify spends SP42_INFERENCE_* credentials the same way verify-page
     // does (PRD-0014), so it must be session-gated ahead of any inference wiring.
-    // SAFETY: `cargo test` runs each test in its own thread but shares the
-    // process env; this crate's tests never read these two vars concurrently
-    // with a write, only unset-then-assert within a single test.
-    unsafe {
-        std::env::remove_var("SP42_INFERENCE_MODELS");
-        std::env::remove_var("SP42_INFERENCE_URL");
-    }
     let router = build_router(test_state());
     let response = router
         .oneshot(
@@ -900,12 +881,6 @@ async fn reverify_route_requires_a_session() {
 
 #[tokio::test]
 async fn reverify_route_is_registered() {
-    // Ensure inference env is absent so we hit the 503 wiring check deterministically.
-    // SAFETY: see reverify_route_requires_a_session.
-    unsafe {
-        std::env::remove_var("SP42_INFERENCE_MODELS");
-        std::env::remove_var("SP42_INFERENCE_URL");
-    }
     let state = test_state();
     let session_id = "reverify-registered";
     state.sessions.write().await.insert(
@@ -943,11 +918,6 @@ async fn reverify_route_is_registered() {
 
 #[tokio::test]
 async fn reverify_unknown_wiki_returns_400() {
-    // SAFETY: see reverify_route_requires_a_session.
-    unsafe {
-        std::env::remove_var("SP42_INFERENCE_MODELS");
-        std::env::remove_var("SP42_INFERENCE_URL");
-    }
     let state = test_state();
     let session_id = "reverify-unknown-wiki";
     state.sessions.write().await.insert(
@@ -985,11 +955,6 @@ async fn reverify_unknown_wiki_returns_400() {
 async fn reverify_rejects_empty_ref_id_before_inference_wiring() {
     // Cheap field validation happens before the (expensive, 503-when-absent)
     // inference wiring step — mirrors the ordering used throughout action_routes.
-    // SAFETY: see reverify_route_requires_a_session.
-    unsafe {
-        std::env::remove_var("SP42_INFERENCE_MODELS");
-        std::env::remove_var("SP42_INFERENCE_URL");
-    }
     let state = test_state();
     let session_id = "reverify-empty-ref-id";
     state.sessions.write().await.insert(
@@ -1162,6 +1127,7 @@ async fn healthz_reports_ready_when_local_token_is_loaded() {
         coordination: CoordinationRegistry::new(clock),
         review_sessions: crate::review_routes::new_review_session_store(),
         deployment: test_deployment(),
+        verification: None,
         wiki_registry: test_wiki_registry(),
         wikitext_editor: test_wikitext_editor(),
         next_client_id: Arc::new(AtomicU64::new(1)),
@@ -1672,6 +1638,7 @@ async fn capability_route_uses_injected_targets() {
         coordination: CoordinationRegistry::new(clock),
         review_sessions: crate::review_routes::new_review_session_store(),
         deployment: test_deployment(),
+        verification: None,
         wiki_registry: test_wiki_registry(),
         wikitext_editor: test_wikitext_editor(),
         next_client_id: Arc::new(AtomicU64::new(1)),
@@ -1741,6 +1708,7 @@ async fn live_operator_route_returns_canonical_operator_contract() {
         coordination: CoordinationRegistry::new(clock),
         review_sessions: crate::review_routes::new_review_session_store(),
         deployment: test_deployment(),
+        verification: None,
         wiki_registry: test_wiki_registry(),
         wikitext_editor: test_wikitext_editor(),
         next_client_id: Arc::new(AtomicU64::new(1)),
@@ -1833,6 +1801,7 @@ async fn live_operator_route_surfaces_cached_backlog_state() {
         coordination: CoordinationRegistry::new(clock),
         review_sessions: crate::review_routes::new_review_session_store(),
         deployment: test_deployment(),
+        verification: None,
         wiki_registry: test_wiki_registry(),
         wikitext_editor: test_wikitext_editor(),
         next_client_id: Arc::new(AtomicU64::new(1)),
@@ -2010,6 +1979,7 @@ async fn logical_storage_document_route_resolves_profile_page() {
         coordination: CoordinationRegistry::new(clock),
         review_sessions: crate::review_routes::new_review_session_store(),
         deployment: test_deployment(),
+        verification: None,
         wiki_registry: test_wiki_registry(),
         wikitext_editor: test_wikitext_editor(),
         next_client_id: Arc::new(AtomicU64::new(1)),
@@ -2094,6 +2064,7 @@ async fn public_storage_document_route_returns_typed_preferences() {
         coordination: CoordinationRegistry::new(clock),
         review_sessions: crate::review_routes::new_review_session_store(),
         deployment: test_deployment(),
+        verification: None,
         wiki_registry: test_wiki_registry(),
         wikitext_editor: test_wikitext_editor(),
         next_client_id: Arc::new(AtomicU64::new(1)),
@@ -2184,6 +2155,7 @@ async fn bootstrap_derives_username_and_scopes_from_validated_token() {
         coordination: CoordinationRegistry::new(clock),
         review_sessions: crate::review_routes::new_review_session_store(),
         deployment: test_deployment(),
+        verification: None,
         wiki_registry: test_wiki_registry(),
         wikitext_editor: test_wikitext_editor(),
         next_client_id: Arc::new(AtomicU64::new(1)),

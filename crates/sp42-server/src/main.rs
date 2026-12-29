@@ -311,6 +311,7 @@ async fn main() -> Result<(), std::io::Error> {
         "loaded wiki registry"
     );
     let state = AppState {
+        verification: settings.verification,
         capability_cache: Arc::new(RwLock::new(None)),
         sessions: Arc::new(RwLock::new(HashMap::new())),
         pending_oauth_logins: Arc::new(RwLock::new(HashMap::new())),

@@ -144,6 +144,7 @@ impl WikiQuery for reqwest::Client {
     ) -> Result<Vec<u8>, String> {
         let mut last_error = None;
 
+        // serial-io: Retry only failed reads after backoff and stop at first success.
         for attempt in 1..=WIKIMEDIA_API_RETRY_ATTEMPTS {
             let response = self
                 .get(config.api_url.clone())

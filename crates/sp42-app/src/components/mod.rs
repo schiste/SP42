@@ -9,6 +9,7 @@ pub(crate) mod entity_diff_viewer;
 pub(crate) mod filter_bar;
 pub(crate) mod inspector_feed;
 pub(crate) mod media_diff_gallery;
+mod paging;
 pub(crate) mod patrol_scenario_panel;
 pub(crate) mod patrol_session_digest_panel;
 pub(crate) mod queue_column;
@@ -19,6 +20,7 @@ pub(crate) mod status_badge;
 pub(crate) mod style;
 
 pub(crate) use inspector_feed::{InspectorFeed, inspector_entries_from_lines};
+pub(crate) use paging::paged_rows;
 pub(crate) use patrol_scenario_panel::PatrolScenarioPanel;
 pub(crate) use patrol_session_digest_panel::PatrolSessionDigestPanel;
 pub(crate) use shell_state_panel::ShellStatePanel;

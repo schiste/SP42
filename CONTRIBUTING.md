@@ -40,7 +40,7 @@ Run the fast source checks from the repository root with Python 3.11 or newer.
 Stage new Rust source files so the tracked-file scans can see them.
 
 ```sh
-for check in rust-modules unused-bindings unused-css dependency-usage; do
+for check in rust-modules unused-bindings unused-css dependency-usage config; do
   python3 "scripts/check-$check.py" --self-test || exit 1
   python3 "scripts/check-$check.py" || exit 1
 done
@@ -52,6 +52,19 @@ The size self-test uses synthetic chunks. Measure the release bundle with
 the raw and independently compressed sizes of all Wasm files under the output directory.
 After building, run `python3 scripts/check-dependency-usage.py --browser-tree`
 to check the cached browser graph for native dependencies.
+
+Install Gitleaks 8.28.0 and run `scripts/check-secrets.sh --self-test` and
+`scripts/check-secrets.sh` to scan tracked files. Check the browser output with
+`python3 scripts/check-config.py --dist target/dist/sp42-app`. Pass only public
+configuration to the browser. The release job supplies fake private settings
+to detect accidental embedding of values even when the key is stripped.
+
+Set both `SP42_INFERENCE_URL` and `SP42_INFERENCE_MODELS` to enable citation
+verification on the server. With neither set, these routes remain available
+and return 503 after the normal authorization and wiki checks. A partial
+configuration fails at startup. The inference URL is a plain HTTP(S) base
+without embedded credentials, query string or fragment. Supply credentials
+separately. Restart the process after changing configuration.
 
 Install the project Git hooks once per clone:
 

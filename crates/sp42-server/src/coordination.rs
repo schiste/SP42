@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
+use axum::body::Bytes;
 use tokio::sync::{RwLock, broadcast};
 
 use sp42_coordination::{
@@ -17,13 +18,14 @@ const ROOM_IDLE_EVICT_AFTER_MS: i64 = 5 * 60_000;
 #[derive(Clone)]
 pub struct CoordinationRegistry {
     rooms: Arc<RwLock<HashMap<String, CoordinationRoomState>>>,
+    next_room_sweep_ms: Arc<AtomicI64>,
     clock: Arc<dyn Clock>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoordinationEnvelope {
     pub sender_id: u64,
-    pub payload: Vec<u8>,
+    pub payload: Bytes,
 }
 
 impl CoordinationEnvelope {
@@ -45,7 +47,7 @@ impl CoordinationEnvelope {
                 | CoordinationMessage::FlaggedEdit(_)
                 | CoordinationMessage::ReviewSignal(_) => {}
             }
-            self.payload = encode_message(&message)?;
+            self.payload = encode_message(&message)?.into();
         }
         Ok(message)
     }
@@ -71,6 +73,7 @@ struct CoordinationRoomState {
     sender: broadcast::Sender<CoordinationEnvelope>,
     state: CoordinationState,
     presence_last_seen_ms: HashMap<String, i64>,
+    next_presence_expiry_ms: i64,
     published_messages: u64,
     accepted_messages: u64,
     invalid_messages: u64,
@@ -107,12 +110,36 @@ impl CoordinationRegistry {
     pub fn new(clock: Arc<dyn Clock>) -> Self {
         Self {
             rooms: Arc::new(RwLock::new(HashMap::new())),
+            next_room_sweep_ms: Arc::new(AtomicI64::new(i64::MIN)),
             clock,
         }
     }
 
     fn current_time_ms(&self) -> i64 {
         self.clock.now_ms()
+    }
+
+    /// Keyed operations must reject a stale room even between global sweeps.
+    /// Full snapshots already visit every room and always expire all entries.
+    fn prune_rooms(
+        &self,
+        rooms: &mut HashMap<String, CoordinationRoomState>,
+        now: i64,
+        selected: Option<&str>,
+    ) {
+        if let Some(id) = selected
+            && now < self.next_room_sweep_ms.load(Ordering::Relaxed)
+        {
+            if rooms.get(id).is_some_and(|room| room_is_stale(room, now)) {
+                rooms.remove(id);
+            }
+            return;
+        }
+        rooms.retain(|_, room| !room_is_stale(room, now));
+        self.next_room_sweep_ms.store(
+            now.saturating_add(PRESENCE_STALE_AFTER_MS),
+            Ordering::Relaxed,
+        );
     }
 
     pub async fn publish(&self, wiki_id: &str, envelope: CoordinationEnvelope) -> usize {
@@ -131,7 +158,7 @@ impl CoordinationRegistry {
         }
         let mut rooms = self.rooms.write().await;
         let current_time_ms = self.current_time_ms();
-        prune_inactive_rooms(&mut rooms, current_time_ms);
+        self.prune_rooms(&mut rooms, current_time_ms, Some(wiki_id));
         let room = rooms
             .entry(wiki_id.to_string())
             .or_insert_with(|| new_room_state(wiki_id, current_time_ms));
@@ -152,7 +179,7 @@ impl CoordinationRegistry {
     pub(crate) async fn connect_client(&self, wiki_id: &str) -> RoomClient {
         let mut rooms = self.rooms.write().await;
         let current_time_ms = self.current_time_ms();
-        prune_inactive_rooms(&mut rooms, current_time_ms);
+        self.prune_rooms(&mut rooms, current_time_ms, Some(wiki_id));
         let room = rooms
             .entry(wiki_id.to_string())
             .or_insert_with(|| new_room_state(wiki_id, current_time_ms));
@@ -174,9 +201,9 @@ impl CoordinationRegistry {
         &self,
         selected: Option<&str>,
     ) -> (CoordinationSnapshot, Option<CoordinationStateSummary>) {
-        let current_time_ms = self.current_time_ms();
         let mut rooms = self.rooms.write().await;
-        prune_inactive_rooms(&mut rooms, current_time_ms);
+        let current_time_ms = self.current_time_ms();
+        self.prune_rooms(&mut rooms, current_time_ms, None);
         for room in rooms.values_mut() {
             prune_stale_presence(room, current_time_ms);
         }
@@ -195,9 +222,9 @@ impl CoordinationRegistry {
     }
 
     pub async fn room_state_summary(&self, wiki_id: &str) -> Option<CoordinationStateSummary> {
-        let current_time_ms = self.current_time_ms();
         let mut rooms = self.rooms.write().await;
-        prune_inactive_rooms(&mut rooms, current_time_ms);
+        let current_time_ms = self.current_time_ms();
+        self.prune_rooms(&mut rooms, current_time_ms, Some(wiki_id));
         if let Some(room) = rooms.get_mut(wiki_id) {
             prune_stale_presence(room, current_time_ms);
         }
@@ -205,9 +232,9 @@ impl CoordinationRegistry {
     }
 
     pub async fn room_inspection(&self, wiki_id: &str) -> Option<CoordinationRoomInspection> {
-        let current_time_ms = self.current_time_ms();
         let mut rooms = self.rooms.write().await;
-        prune_inactive_rooms(&mut rooms, current_time_ms);
+        let current_time_ms = self.current_time_ms();
+        self.prune_rooms(&mut rooms, current_time_ms, Some(wiki_id));
         if let Some(room) = rooms.get_mut(wiki_id) {
             prune_stale_presence(room, current_time_ms);
         }
@@ -215,9 +242,9 @@ impl CoordinationRegistry {
     }
 
     pub async fn room_inspections(&self) -> Vec<CoordinationRoomInspection> {
-        let current_time_ms = self.current_time_ms();
         let mut rooms = self.rooms.write().await;
-        prune_inactive_rooms(&mut rooms, current_time_ms);
+        let current_time_ms = self.current_time_ms();
+        self.prune_rooms(&mut rooms, current_time_ms, None);
         for room in rooms.values_mut() {
             prune_stale_presence(room, current_time_ms);
         }
@@ -225,6 +252,7 @@ impl CoordinationRegistry {
             .iter()
             .map(|(wiki_id, room)| inspect_room(wiki_id, room))
             .collect::<Vec<_>>();
+        drop(rooms);
         inspections.sort_by(|left, right| left.room.wiki_id.cmp(&right.room.wiki_id));
         inspections
     }
@@ -243,8 +271,7 @@ impl CoordinationRegistry {
     ) {
         let mut rooms = self.rooms.write().await;
         if let Some(room) = rooms.get_mut(wiki_id) {
-            room.presence_last_seen_ms
-                .insert(actor.to_string(), last_seen_ms);
+            record_presence(room, actor.to_string(), last_seen_ms);
         }
     }
 }
@@ -261,6 +288,7 @@ fn new_room_state(wiki_id: &str, now_ms: i64) -> CoordinationRoomState {
         sender,
         state: CoordinationState::new(wiki_id),
         presence_last_seen_ms: HashMap::new(),
+        next_presence_expiry_ms: i64::MAX,
         published_messages: 0,
         accepted_messages: 0,
         invalid_messages: 0,
@@ -318,30 +346,34 @@ fn apply_to_room(
         if count == 0 {
             room.presence_last_seen_ms.remove(&actor);
         } else {
-            room.presence_last_seen_ms.insert(actor, current_time_ms);
+            record_presence(room, actor, current_time_ms);
         }
     }
     true
 }
 
-fn prune_stale_presence(room: &mut CoordinationRoomState, current_time_ms: i64) {
-    let stale_actors = room
-        .presence_last_seen_ms
-        .iter()
-        .filter_map(|(actor, last_seen_ms)| {
-            let age_ms = current_time_ms.saturating_sub(*last_seen_ms);
-            (age_ms >= PRESENCE_STALE_AFTER_MS).then(|| actor.clone())
-        })
-        .collect::<Vec<_>>();
-
-    for actor in stale_actors {
-        room.presence_last_seen_ms.remove(&actor);
-        room.state.remove_presence(&actor);
-    }
+fn record_presence(room: &mut CoordinationRoomState, actor: String, now: i64) {
+    room.presence_last_seen_ms.insert(actor, now);
+    room.next_presence_expiry_ms = room
+        .next_presence_expiry_ms
+        .min(now.saturating_add(PRESENCE_STALE_AFTER_MS));
 }
 
-fn prune_inactive_rooms(rooms: &mut HashMap<String, CoordinationRoomState>, current_time_ms: i64) {
-    rooms.retain(|_, room| !room_is_stale(room, current_time_ms));
+fn prune_stale_presence(room: &mut CoordinationRoomState, now: i64) {
+    if now < room.next_presence_expiry_ms {
+        return;
+    }
+    let mut next = i64::MAX;
+    room.presence_last_seen_ms.retain(|actor, last| {
+        if now.saturating_sub(*last) >= PRESENCE_STALE_AFTER_MS {
+            room.state.remove_presence(actor);
+            false
+        } else {
+            next = next.min(last.saturating_add(PRESENCE_STALE_AFTER_MS));
+            true
+        }
+    });
+    room.next_presence_expiry_ms = next;
 }
 
 fn room_is_stale(room: &CoordinationRoomState, current_time_ms: i64) -> bool {
@@ -393,6 +425,7 @@ mod tests {
     async fn publishes_to_all_subscribers_in_room() {
         let registry = CoordinationRegistry::default();
         let mut receiver = registry.connect_client("frwiki").await;
+        let mut second = registry.connect_client("frwiki").await;
 
         // Relay same-room anonymous payloads verbatim.
         let payload = encode_message(&CoordinationMessage::EditClaim(EditClaim {
@@ -406,13 +439,15 @@ mod tests {
                 "frwiki",
                 CoordinationEnvelope {
                     sender_id: 7,
-                    payload: payload.clone(),
+                    payload: payload.clone().into(),
                 },
             )
             .await;
         let envelope = receiver.recv().await.expect("message should be delivered");
 
-        assert_eq!(delivered, 1);
+        assert_eq!(delivered, 2);
+        let other = second.recv().await.expect("second subscriber");
+        assert_eq!(envelope.payload.as_ptr(), other.payload.as_ptr());
         assert_eq!(envelope.sender_id, 7);
         assert_eq!(envelope.payload, payload);
     }
@@ -429,7 +464,7 @@ mod tests {
                 "frwiki",
                 CoordinationEnvelope {
                     sender_id: 3,
-                    payload: b"not-msgpack".to_vec(),
+                    payload: axum::body::Bytes::from_static(b"not-msgpack"),
                 },
             )
             .await;
@@ -468,7 +503,9 @@ mod tests {
         for message in [heartbeat, review] {
             let envelope = CoordinationEnvelope {
                 sender_id: 7,
-                payload: encode_message(&message).expect("message should encode"),
+                payload: encode_message(&message)
+                    .expect("message should encode")
+                    .into(),
             };
             assert_eq!(
                 registry.publish_as("frwiki", envelope, Some("Alice")).await,
@@ -509,7 +546,7 @@ mod tests {
                 "frwiki",
                 CoordinationEnvelope {
                     sender_id: 9,
-                    payload: vec![7, 8],
+                    payload: vec![7, 8].into(),
                 },
             )
             .await;
@@ -537,7 +574,7 @@ mod tests {
                 "frwiki",
                 CoordinationEnvelope {
                     sender_id: 1,
-                    payload,
+                    payload: payload.into(),
                 },
             )
             .await;
@@ -571,7 +608,7 @@ mod tests {
                 "frwiki",
                 CoordinationEnvelope {
                     sender_id: 1,
-                    payload: b"not-msgpack".to_vec(),
+                    payload: axum::body::Bytes::from_static(b"not-msgpack"),
                 },
             )
             .await;
@@ -614,6 +651,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn renewed_presence_survives_the_original_deadline_only() {
+        let clock = Arc::new(TestClock::new(0));
+        let registry = CoordinationRegistry::new(clock.clone());
+        let heartbeat = CoordinationEnvelope {
+            sender_id: 1,
+            payload: encode_message(&CoordinationMessage::PresenceHeartbeat(
+                sp42_coordination::PresenceHeartbeat {
+                    wiki_id: "frwiki".into(),
+                    actor: "Alice".into(),
+                    active_edit_count: 1,
+                },
+            ))
+            .unwrap()
+            .into(),
+        };
+        registry.publish("frwiki", heartbeat.clone()).await;
+        clock.set_now_ms(1000);
+        registry.publish("frwiki", heartbeat).await;
+        clock.set_now_ms(super::PRESENCE_STALE_AFTER_MS);
+        assert_eq!(registry.snapshot().await.rooms[0].presence_count, 1);
+        clock.set_now_ms(super::PRESENCE_STALE_AFTER_MS + 1000);
+        assert_eq!(registry.snapshot().await.rooms[0].presence_count, 0);
+    }
+
+    #[tokio::test]
     async fn evicts_idle_rooms_with_no_connected_clients() {
         let clock = Arc::new(TestClock::new(10_000));
         let registry = CoordinationRegistry::new(clock.clone());
@@ -630,7 +692,7 @@ mod tests {
                 "frwiki",
                 CoordinationEnvelope {
                     sender_id: 1,
-                    payload,
+                    payload: payload.into(),
                 },
             )
             .await;
@@ -638,7 +700,11 @@ mod tests {
         clock.set_now_ms(disconnected_at);
         drop(client);
         assert_eq!(registry.snapshot().await.rooms[0].connected_clients, 0);
+        clock.set_now_ms(disconnected_at + ROOM_IDLE_EVICT_AFTER_MS - 1);
+        assert!(registry.room_inspection("frwiki").await.is_some());
+        // The global sweep just ran. The keyed read still expires the room.
         clock.set_now_ms(disconnected_at + ROOM_IDLE_EVICT_AFTER_MS);
+        assert!(registry.room_inspection("frwiki").await.is_none());
 
         let snapshot = registry.snapshot().await;
 

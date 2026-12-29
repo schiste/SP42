@@ -3011,7 +3011,7 @@ async fn coordination_inspections_route_is_available() {
             "frwiki",
             crate::coordination::CoordinationEnvelope {
                 sender_id: 1,
-                payload,
+                payload: payload.into(),
             },
         )
         .await;
@@ -3063,7 +3063,7 @@ async fn coordination_room_state_route_is_available() {
             "frwiki",
             crate::coordination::CoordinationEnvelope {
                 sender_id: 1,
-                payload,
+                payload: payload.into(),
             },
         )
         .await;
@@ -3108,7 +3108,7 @@ async fn coordination_room_inspection_route_is_available() {
             "frwiki",
             crate::coordination::CoordinationEnvelope {
                 sender_id: 1,
-                payload,
+                payload: payload.into(),
             },
         )
         .await;

@@ -96,7 +96,7 @@ impl Peer<'_> {
                 _ = ping.tick() => Message::Ping(axum::body::Bytes::new()),
                 result = client.recv() => match result {
                     Ok(envelope) if envelope.sender_id == self.client_id => continue,
-                    Ok(envelope) => Message::Binary(envelope.payload.into()),
+                    Ok(envelope) => Message::Binary(envelope.payload),
                     Err(RecvError::Lagged(skipped)) => {
                         warn!(wiki_id = self.wiki_id, client_id = self.client_id, skipped, "coordination subscriber lagged; resyncing to live");
                         continue;
@@ -117,8 +117,8 @@ impl Peer<'_> {
     ) {
         loop {
             let payload = match timeout(self.read_timeout, receiver.next()).await {
-                Ok(Some(Ok(Message::Binary(bytes)))) => bytes.to_vec(),
-                Ok(Some(Ok(Message::Text(text)))) => text.as_str().as_bytes().to_vec(),
+                Ok(Some(Ok(Message::Binary(bytes)))) => bytes,
+                Ok(Some(Ok(Message::Text(text)))) => text.into(),
                 Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => continue,
                 Ok(Some(Ok(Message::Close(_))) | None) => return,
                 Ok(Some(Err(_))) => {

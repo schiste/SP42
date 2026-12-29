@@ -184,8 +184,9 @@ async fn handle_action_success(
             },
         },
     );
-    // Skip the audit log write when the action produced no change on wiki
+    // Record a declined action locally without writing a public audit entry.
     let audit_warning = if response_summary.nochange {
+        record_action_execution(state, &session.session_id, log_entry).await;
         None
     } else {
         record_action_side_effects(state, session, headers, payload, &log_entry).await
@@ -337,7 +338,16 @@ async fn execute_tag_citation_needed_action(
         || format!("SP42: {{{{{template}|date={date}}}}}"),
         str::to_owned,
     );
-    save_page_edit(client, config, page, token, updated_text, summary).await
+    save_page_edit(
+        client,
+        config,
+        page.title,
+        page.rev_id,
+        token,
+        updated_text,
+        summary,
+    )
+    .await
 }
 
 async fn execute_inline_edit_action(
@@ -369,13 +379,61 @@ async fn execute_inline_edit_action(
         }
     };
     let summary = page.summary.unwrap_or("SP42: inline edit").to_owned();
-    save_page_edit(client, config, page, token, updated_text, summary).await
+    save_page_edit(
+        client,
+        config,
+        page.title,
+        page.rev_id,
+        token,
+        updated_text,
+        summary,
+    )
+    .await
 }
 
-async fn save_page_edit(
+/// A successful HTTP exchange does not imply a new wiki revision. `MediaWiki`
+/// signals no change by key presence, even when its value is an empty string.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum SaveOutcome {
+    Unchanged {
+        #[serde(rename = "nochange")]
+        _marker: serde::de::IgnoredAny,
+    },
+    Saved {
+        #[serde(rename = "newrevid")]
+        _revision: std::num::NonZeroU64,
+    },
+}
+
+fn save_outcome(response: &HttpResponse) -> Result<SaveOutcome, ActionError> {
+    #[derive(serde::Deserialize)]
+    struct Receipt {
+        edit: Edit,
+    }
+    #[derive(serde::Deserialize)]
+    struct Edit {
+        result: String,
+        #[serde(flatten)]
+        outcome: SaveOutcome,
+    }
+
+    match serde_json::from_slice::<Receipt>(&response.body) {
+        Ok(receipt) if receipt.edit.result == "Success" => Ok(receipt.edit.outcome),
+        _ => Err(ActionError::Execution {
+            message: "page save response did not confirm an edit outcome".to_string(),
+            code: None,
+            http_status: None,
+            retryable: false,
+        }),
+    }
+}
+
+pub(crate) async fn save_page_edit(
     client: &BearerHttpClient,
     config: &sp42_core::WikiConfig,
-    page: PageEdit<'_>,
+    title: &str,
+    rev_id: u64,
     token: String,
     text: String,
     summary: String,
@@ -384,11 +442,11 @@ async fn save_page_edit(
         client,
         config,
         &WikiPageSaveRequest {
-            title: page.title.to_owned(),
+            title: title.to_owned(),
             text,
             token,
             summary: Some(summary),
-            baserevid: Some(page.rev_id),
+            baserevid: Some(rev_id),
             tags: Vec::new(),
             watchlist: None,
             create_only: FlagState::Disabled,
@@ -396,7 +454,10 @@ async fn save_page_edit(
         },
     )
     .await?;
-    patrol_original_edit_if_possible(client, config, page.rev_id).await;
+    match save_outcome(&save_response)? {
+        SaveOutcome::Saved { .. } => patrol_original_edit_if_possible(client, config, rev_id).await,
+        SaveOutcome::Unchanged { .. } => {}
+    }
     Ok(save_response)
 }
 
@@ -519,7 +580,16 @@ async fn execute_flag_citation_action(
         || format!("SP42: {{{{{template}|date={date}}}}} ({})", kind.label()),
         str::to_owned,
     );
-    save_page_edit(client, config, page, token, updated_text, summary).await
+    save_page_edit(
+        client,
+        config,
+        page.title,
+        page.rev_id,
+        token,
+        updated_text,
+        summary,
+    )
+    .await
 }
 
 /// The configured maintenance template for `kind` on `config`, or a refusal.
@@ -572,7 +642,7 @@ fn apply_concern_template(
     replace_exactly_once(page_text, selected_text, &tagged)
 }
 
-pub(crate) async fn patrol_original_edit_if_possible(
+async fn patrol_original_edit_if_possible(
     client: &BearerHttpClient,
     config: &sp42_core::WikiConfig,
     rev_id: u64,

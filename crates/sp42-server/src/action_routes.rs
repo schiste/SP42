@@ -29,7 +29,6 @@ use crate::session_runtime::{
     inspect_session, prune_expired_sessions, require_session_csrf, session_cookie_value,
 };
 use crate::state::{AppState, SessionSnapshot, StoredSession};
-use crate::wiki_reads::truncate_response_body;
 use crate::{capability_report_for_session, config_for_state_wiki, storage_routes};
 
 const ACTION_HISTORY_LIMIT: usize = 50;
@@ -160,6 +159,80 @@ async fn record_action_side_effects(
         .err()
 }
 
+/// History, feedback and the immediate receipt share the same excerpt. Omit
+/// the entire excerpt when it would include a credential, even inside a
+/// nested JSON object or a value cut short by the excerpt boundary.
+fn action_response_preview(body: &[u8], credentials: &[&str]) -> String {
+    const LIMIT: usize = 1_000;
+    const REDACTED: &str = "[redacted]";
+    // Four bytes per Unicode scalar, plus one scalar to detect truncation.
+    let window = &body[..body.len().min(4 * (LIMIT + 1))];
+    let text = String::from_utf8_lossy(window);
+    let cutoff = text.char_indices().nth(LIMIT).map(|(index, _)| index);
+    let preview = &text[..cutoff.unwrap_or(text.len())];
+    let reflected = |value: &str| {
+        let lower = value.to_ascii_lowercase();
+        [
+            "bearer ",
+            "token=",
+            "password=",
+            "authorization:",
+            "cookie:",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker))
+            || credentials
+                .iter()
+                .any(|secret| !secret.is_empty() && value.contains(secret))
+    };
+    if reflected(&text) {
+        return REDACTED.to_owned();
+    }
+    // Scan only string literals in the excerpt. Decode JSON escapes in keys
+    // and values without building a second copy of the full response.
+    let mut rest = text.as_ref();
+    while let Some(start) = rest.find('"') {
+        rest = &rest[start..];
+        if text.len() - rest.len() >= preview.len() {
+            break;
+        }
+        let mut strings = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+        let Some(Ok(value)) = strings.next() else {
+            // A long literal can span the window. An unfinished escape may
+            // conceal credentials, so omit that excerpt conservatively.
+            if rest.contains('\\') {
+                return REDACTED.to_owned();
+            }
+            break;
+        };
+        rest = &rest[strings.byte_offset()..];
+        if reflected(&value) || (rest.trim_start().starts_with(':') && sensitive_key(&value)) {
+            return REDACTED.to_owned();
+        }
+    }
+    match cutoff {
+        Some(_) => format!("{preview}..."),
+        None => preview.to_owned(),
+    }
+}
+
+fn sensitive_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    [
+        "token",
+        "authorization",
+        "password",
+        "secret",
+        "cookie",
+        "csrf",
+        "api_key",
+        "api-key",
+        "apikey",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
 async fn handle_action_success(
     state: &AppState,
     session: &SessionSnapshot,
@@ -169,7 +242,14 @@ async fn handle_action_success(
     executed: ExecutedAction,
 ) -> Result<(StatusCode, Json<SessionActionExecutionResponse>), (StatusCode, Json<serde_json::Value>)>
 {
-    let preview = truncate_response_body(&executed.http.body);
+    let preview = action_response_preview(
+        &executed.http.body,
+        &[
+            &session.access_token,
+            &session.csrf_token,
+            &session.session_id,
+        ],
+    );
     let outcome = executed
         .outcome(payload.kind.label(), Some(preview))
         .map_err(|error| action_error_response(&error))?;
@@ -940,6 +1020,43 @@ mod tests {
         citation_needed_template,
     };
     use sp42_core::{ActionError, CitationConcernKind};
+
+    #[test]
+    fn response_preview_redacts_credentials_before_history_and_feedback() {
+        for receipt in [
+            r#"{"edit":{"csrfToken":"private"}}"#,
+            r#"{"edit":[{"access_to\u006ben":"private"}]}"#,
+            r#"{"headers":{"Authorization":"private"}}"#,
+            r#"{"info":"bEaReR private"}"#,
+            r#"{"info":"reflect-\u006de"}"#,
+        ] {
+            assert_eq!(
+                super::action_response_preview(receipt.as_bytes(), &["reflect-me"]),
+                "[redacted]"
+            );
+        }
+        let receipt = format!(r#"{{"refresh_token":"{}"}}"#, "x".repeat(10_000));
+        assert_eq!(
+            super::action_response_preview(receipt.as_bytes(), &[]),
+            "[redacted]"
+        );
+    }
+
+    #[test]
+    fn response_preview_preserves_ordinary_receipts_and_utf8_boundaries() {
+        let receipt = r#"{"edit":{"result":"Success","title":"Cookie \u0026 token"}}"#;
+        assert_eq!(
+            super::action_response_preview(receipt.as_bytes(), &[]),
+            receipt
+        );
+        let exact = "🦊".repeat(1_000);
+        assert_eq!(super::action_response_preview(exact.as_bytes(), &[]), exact);
+        let long = format!("{exact}{}", "a".repeat(10_000));
+        assert_eq!(
+            super::action_response_preview(long.as_bytes(), &[]),
+            format!("{exact}...")
+        );
+    }
 
     #[test]
     fn citation_needed_template_refuses_when_unconfigured() {

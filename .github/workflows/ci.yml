@@ -134,7 +134,10 @@ jobs:
       - name: Docs
         run: cargo ci-doc
       - name: Layer check (ADR-0013 dependency direction)
-        run: ./scripts/check-layering.sh
+        run: |
+          ./scripts/check-layering.sh
+          python3 scripts/check-architecture.py --self-test
+          python3 scripts/check-architecture.py
       - name: Architecture map freshness
         run: ./scripts/generate-architecture-map.sh --check
       - name: Design-system gate

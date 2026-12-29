@@ -16,7 +16,7 @@ Green topics go directly to a worker. For Yellow topics, scope each turn to one 
 - [ ] #11 Configuration hygiene and secret isolation — Green · A–D verified locally, Tauri check passed, merge pending
 - [ ] #5 Type safety and boundary validation — Green · A–D verified locally, merge pending
 - [ ] #12 Redundant defensive checks — Green · A–D verified locally, merge pending
-- [ ] #14 Architectural layer violations — Red · A recorded
+- [ ] #14 Architectural layer violations — Red · A–D verified locally, merge pending
 
 ## Wave 3 · Domain correctness and concurrency
 
@@ -325,3 +325,17 @@ The existing Cargo metadata layer check passes. A separate read-only traversal o
 ### #14 B · Boundary checks
 
 The architecture gate reported 69 violations in 0.221 s. Those comprise 54 cyclic file edges, ten direct client references across two routes, four wire request constructors and one widget dependency. Self-tests cover grouped imports, acyclic chains, a three-node cycle and transport, presentation and DTO regressions. The extended Cargo metadata gate passed in 0.197 s. Synthetic manifests failed when shared UI imported workspace types or a domain imported reqwest.
+
+### #14 C · Changes and decisions
+
+- Added private contracts for platform concerns, citation inputs and patrol summary data with the original public re-exports. The five scoring defaults still use the same compiled policy.
+- Extracted config parsing, auth response decoding, shared state records, supervisor lookup and action feedback. Moved public storage inputs to storage. The new `CitoidLookup` and `WikiQuery` ports separate anonymous and authenticated reads, and both review and verification now use the same latest-revision reader.
+- Moved the query encoder and its tests out of the filter widget. Citation commands bind the original source and reviewed revision. The preview and apply action use the same prepared repair.
+- Proposed [ADR-0036](docs/platform/adr/0036-module-boundaries.md). Restored the required machine-readable title format on ADR-0035 so the generated architecture index includes both proposals.
+
+### #14 D · Verification and review
+
+- The architecture gate reached zero in 0.19 s. The workspace build, 1,288 host tests including both operator integrations, 108 Wasm tests and strict Clippy passed. One live smoke test remains ignored. The transport fixture exercised a 503 retry, bearer header continuity and an anonymous lookup using the same pool. Browser tests cover original source vs archive, ordinal fallback, replacement text, concern fields and ambiguous repairs.
+- Review traced the moved records, public imports, Serde derives, constructors and default policy references. The supervisor read still takes one read lock and clones its snapshot. The route and timing of capability checks, CSRF, base revision, sanitizer, metadata timeout and Citoid pacing are unchanged. Metadata remains best effort. Authenticated read errors retain the retry decision and propagate to callers.
+- Independent diff review found one more constructor in the citation view. The extended gate caught that site and two matching payloads at `sp42-app/src/{app.rs:204,pages/citation.rs:121,pages/patrol/load_controller.rs:75}`. Local bootstrap input could diverge between surfaces. One private auth helper now supplies the original empty username, empty scopes and absent expiry. Local deployment checks and result handling remain at each call site. The three additional findings fell to zero.
+- All eight static gates, strict rustdoc, formatting, Gitleaks, forbidden-pattern, architecture and documentation checks passed. The final adapter change passed 108 Wasm tests again. Optimized Wasm measured 1,814,428 bytes raw and 684,991 gzip. Private-config scan and Chromium with local fixtures passed at both widths.

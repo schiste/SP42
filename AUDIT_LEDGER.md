@@ -31,7 +31,7 @@ Green topics go directly to a worker. For Yellow topics, scope each turn to one 
 - [ ] #3 Data fetching, I/O cascades and sequential async work — Yellow · A–D verified locally, merge pending
 - [ ] #6 Over-fetching and payload bloat — Green · A–D verified locally, merge pending
 - [ ] #10 CPU hotspots and render thrashing — Yellow · A–D verified locally, merge pending
-- [ ] #15 Cache invalidation, stampedes and memory bounds — Yellow · A–D verified locally, merge pending
+- [ ] #15 Cache invalidation, stampedes and memory bounds — Yellow · review follow-up
 
 ## #4 · Phase A — Discovery manifest
 
@@ -759,3 +759,22 @@ Shared helpers keep filter continuation resets, action ownership, error propagat
 Trunk and Binaryen produced 1,600,118 raw and 672,611 gzip bytes. The release gate now permits at most 1,703,936 raw and 704,512 gzip across all Wasm chunks. This is a regression limit, still above the constitutional goal.
 
 The native build, 1,428 host tests (one credentialed test ignored), strict workspace Clippy, documentation with warnings denied, secret and supply-chain scans passed. Diff review checked filter event timing, stale response handling, wire flags, closure ownership and checkpoint cleanup. A separate server review found additional permission invalidation paths under #15. Keep that item open through the follow-up.
+
+## #15 · Independent review follow-up
+
+### A · Outstanding cases identified at 8d99424
+
+All locations below are in `crates/sp42-server/src/`. Local review used the completed cache baseline. These are control-flow findings, with no report of an actual disclosure.
+
+| Location | Defect or risk | Design |
+| --- | --- | --- |
+| `main.rs:914–965`, `action_routes.rs:84–99`, `citation_routes.rs:457–466` | High. A waiter on a completed probe can receive a stale positive grant after logout, even when the initializer performed its own validity check. | Recheck expiry and grant validity for every recipient. Test a stalled waiter across retirement. |
+| `revision_artifacts.rs:262,327–340,386–393`, `wiki_reads.rs:123–175` | High. A denial on another pair or during label enrichment bypasses the grant invalidator. Earlier data can remain reusable. | Observe HTTP status and top-level MediaWiki error codes on scoped reads. Preserve fallback for transient label failures and test eviction of previously warm entries. |
+| `page_reads.rs:27`, `operator_live.rs:61`, `ingestion_supervisor.rs:221` | The latest revision, recent changes and local supervisor create clients without denial callbacks. | Attach the matching owner. The supervisor uses the local credential, never a browser user. A refusal by the separate optional Lift Wing scoring service does not indicate revoked MediaWiki grants. |
+| `runtime_adapters.rs:33–54,99–134`, `wikimedia_capabilities.rs:121–138`, `main.rs:920–945` | High. A failed forced probe does not revoke earlier artifacts. A simultaneous token denial can be hidden behind another error. | Detect denials before converting transport errors to strings. Observe both concurrent reads without logging user data. |
+| `state.rs:196–211,440–445`, `main.rs:889–893` | Medium. A session-wide permission epoch cancels unrelated wikis. Revocation starts after the purge. | Scope revocation to one wiki, coordinate request admission with purges, and leave the session-wide fence for logout. |
+| `flights.rs:97–107` | Concurrent final cancellations can both observe multiple Arc owners and strand an unfinished key. | Track waiters explicitly under the registry lock. Test simultaneous cancellation and replacement. |
+
+### B · Extended gate
+
+The four additional cache checks found eight sites in 0.22 s on the reviewed server. Synthetic examples also failed as expected. Dynamic tests must cover revocation while a result is already available and concurrent cancellation.

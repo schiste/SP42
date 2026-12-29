@@ -36,6 +36,12 @@ fn notify_unauthorized() {
     });
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    SessionProbe,
+    Api,
+}
+
 /// Dropping an unfinished read also cancels the underlying fetch and body
 /// consumption. A write may already have reached the server and is never
 /// automatically aborted or retried here.
@@ -53,11 +59,16 @@ impl Drop for ReadGuard {
 /// session is gone, so it re-gates to login through the single registered
 /// handler rather than each call site sniffing the error string. Codex review #90.
 #[cfg(target_arch = "wasm32")]
-fn finish_response(status: u16, bytes: Vec<u8>, context: &str) -> Result<Vec<u8>, String> {
+fn finish_response(
+    origin: Origin,
+    status: u16,
+    bytes: Vec<u8>,
+    context: &str,
+) -> Result<Vec<u8>, String> {
     if is_success_status(status) {
         return Ok(bytes);
     }
-    if status == 401 {
+    if status == 401 && origin == Origin::Api {
         notify_unauthorized();
     }
     Err(format_http_error(context, status, &bytes))
@@ -152,20 +163,22 @@ async fn request_bytes(builder: RequestBuilder, context: &str) -> Result<Vec<u8>
     let request = include_credentials(builder)
         .build()
         .map_err(|_| format!("{context}: could not build request"))?;
-    send_request(request, context).await
+    send_request(request, context, Origin::Api).await
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn send_request(request: Request, context: &str) -> Result<Vec<u8>, String> {
+async fn send_request(request: Request, context: &str, origin: Origin) -> Result<Vec<u8>, String> {
     let response = request
         .send()
         .await
         .map_err(|_| format!("{context}: network request failed"))?;
     let status = response.status();
     match response.binary().await {
-        Ok(bytes) => finish_response(status, bytes, context),
+        Ok(bytes) => finish_response(origin, status, bytes, context),
         // A missing error body still carries a status and may need to re-gate.
-        Err(_) if !is_success_status(status) => finish_response(status, Vec::new(), context),
+        Err(_) if !is_success_status(status) => {
+            finish_response(origin, status, Vec::new(), context)
+        }
         Err(_) => Err(format!("{context}: HTTP {status}: could not read response")),
     }
 }
@@ -208,12 +221,17 @@ pub(crate) fn csrf_token_header_value() -> Option<String> {
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) async fn get_bytes(url: &str, context: &str) -> Result<Vec<u8>, String> {
-    read_bytes(Request::get(url), None, context).await
+    read_bytes(Request::get(url), None, context, Origin::Api).await
 }
 
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn forget_csrf_token() {
-    remember_csrf_token(None);
+pub(super) async fn session_bytes(url: &str) -> Result<Vec<u8>, String> {
+    read_bytes(
+        Request::get(url),
+        None,
+        "fetch auth session",
+        Origin::SessionProbe,
+    )
+    .await
 }
 
 pub(super) async fn post_query_bytes(
@@ -222,13 +240,14 @@ pub(super) async fn post_query_bytes(
     context: &str,
 ) -> Result<Vec<u8>, String> {
     let builder = include_csrf_token(Request::post(url)).header("content-type", "application/json");
-    read_bytes(builder, Some(body), context).await
+    read_bytes(builder, Some(body), context, Origin::Api).await
 }
 
 async fn read_bytes(
     builder: RequestBuilder,
     body: Option<String>,
     context: &str,
+    origin: Origin,
 ) -> Result<Vec<u8>, String> {
     let controller = web_sys::AbortController::new()
         .map_err(|_| format!("{context}: cannot create abort controller"))?;
@@ -239,7 +258,7 @@ async fn read_bytes(
         None => builder.build(),
     }
     .map_err(|_| format!("{context}: could not build request"))?;
-    let result = send_request(request, context).await;
+    let result = send_request(request, context, origin).await;
     guard.0 = None;
     result
 }
@@ -259,7 +278,7 @@ pub(crate) async fn post_json_bytes(
         .header("content-type", "application/json")
         .body(body)
         .map_err(|_| format!("{context}: could not build request"))?;
-    send_request(request, context).await
+    send_request(request, context, Origin::Api).await
 }
 
 #[cfg(test)]
@@ -317,14 +336,21 @@ mod tests {
         let counter = fired.clone();
         super::set_unauthorized_handler(move || counter.set(counter.get() + 1));
 
-        assert!(super::finish_response(401, b"gone".to_vec(), "ctx").is_err());
+        assert!(super::finish_response(super::Origin::SessionProbe, 401, vec![], "ctx").is_err());
+        assert_eq!(
+            fired.get(),
+            0,
+            "a session 401 must not dispatch another probe"
+        );
+        assert!(super::finish_response(super::Origin::Api, 401, b"gone".to_vec(), "ctx").is_err());
         assert_eq!(fired.get(), 1);
 
-        assert!(super::finish_response(500, b"boom".to_vec(), "ctx").is_err());
+        assert!(super::finish_response(super::Origin::Api, 500, b"boom".to_vec(), "ctx").is_err());
         assert_eq!(fired.get(), 1, "non-401 errors must not re-gate");
 
         assert_eq!(
-            super::finish_response(200, b"ok".to_vec(), "ctx").expect("success"),
+            super::finish_response(super::Origin::Api, 200, b"ok".to_vec(), "ctx")
+                .expect("success"),
             b"ok"
         );
         assert_eq!(fired.get(), 1, "success must not re-gate");

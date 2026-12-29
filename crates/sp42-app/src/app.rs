@@ -58,30 +58,42 @@ impl AuthState {
 pub fn App() -> impl IntoView {
     let (auth, set_auth) = signal(AuthState::Loading);
 
-    let refresh = Action::new_local(move |(): &()| async move {
-        match fetch_auth_session().await {
-            Ok(session) => {
-                if auth.with_untracked(|current| current.should_replace(&session)) {
-                    set_auth.set(AuthState::Ready(session));
-                }
-            }
-            // A failed probe re-gates only from the initial spinner; a transient
-            // network blip on a later re-check is ignored rather than logging an
-            // authenticated user out. /auth/session itself returns 200 with
-            // `authenticated:false` for an expired session, handled above.
-            Err(_) => {
-                if matches!(auth.get_untracked(), AuthState::Loading) {
-                    set_auth.set(AuthState::Unavailable);
-                } else {
-                    console::warn(
-                        "[SP42] Could not refresh the session. Keeping the last known state.",
-                    );
-                }
-            }
-        }
-    });
+    // Replace the previous probe synchronously, including probes queued before
+    // the executor has polled them. Dropping its HTTP future aborts the fetch.
+    let probes = crate::pages::concurrency::ReadSlot::new();
     let refresh = Callback::new(move |()| {
-        refresh.dispatch_local(());
+        let probe = probes.begin();
+        wasm_bindgen_futures::spawn_local(async move {
+            let Some(result) = probe.run(fetch_auth_session()).await else {
+                return;
+            };
+            match result {
+                Ok(session) => {
+                    if auth.with_untracked(|current| current.should_replace(&session)) {
+                        set_auth.set(AuthState::Ready(session));
+                    }
+                }
+                // A failed probe re-gates only from the initial spinner; a transient
+                // network blip on a later re-check is ignored rather than logging an
+                // authenticated user out. /auth/session itself returns 200 with
+                // `authenticated:false` for an expired session, handled above.
+                Err(_) => {
+                    if matches!(auth.get_untracked(), AuthState::Loading) {
+                        set_auth.set(AuthState::Unavailable);
+                    } else {
+                        console::warn(
+                            "[SP42] Could not refresh the session. Keeping the last known state.",
+                        );
+                    }
+                }
+            }
+        });
+    });
+    let session_changed = Callback::new(move |()| {
+        // Once the server accepted logout, a failed recheck must not restore
+        // the previous user's workspace.
+        set_auth.set(AuthState::Loading);
+        refresh.run(());
     });
 
     Effect::new(move |ran: Option<bool>| {
@@ -140,10 +152,10 @@ pub fn App() -> impl IntoView {
             })))
             .into_any(),
             AuthState::Ready(session) if session.authenticated => {
-                view! { <Workspace session=session refresh=refresh /> }.into_any()
+                view! { <Workspace session=session refresh=session_changed /> }.into_any()
             }
             AuthState::Ready(session) => {
-                view! { <LoginGate session=session refresh=refresh /> }.into_any()
+                view! { <LoginGate session=session refresh=session_changed /> }.into_any()
             }
         }}
     }
@@ -469,7 +481,7 @@ fn Workspace(session: AuthSession, refresh: Callback<()>) -> impl IntoView {
     let (wiki_error, set_wiki_error) = signal(None::<&'static str>);
     Effect::new(move |ran: Option<bool>| {
         if ran.is_none() {
-            wasm_bindgen_futures::spawn_local(async move {
+            leptos::task::spawn_local_scoped_with_cancellation(async move {
                 match fetch_known_wikis().await {
                     Ok(wikis) => set_wiki_options.set(wikis),
                     Err(_) => set_wiki_error.set(Some(

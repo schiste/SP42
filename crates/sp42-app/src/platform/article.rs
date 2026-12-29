@@ -1,7 +1,7 @@
 use sp42_core::{ArticleInventory, routes};
 
 #[cfg(target_arch = "wasm32")]
-use super::{config::api_url, http::get_bytes};
+use super::http::get_json;
 
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_article_inventory(
@@ -12,7 +12,10 @@ pub async fn fetch_article_inventory(
         .append_pair("title", title)
         .finish();
     let url = routes::with_optional_query(routes::operator_article_path(wiki_id), &query);
-    let bytes = get_bytes(&api_url(&url), "fetch article inventory").await?;
-
-    serde_json::from_slice(&bytes).map_err(|error| format!("parse article inventory: {error}"))
+    get_json(
+        &url,
+        "fetch article inventory",
+        Some("parse article inventory"),
+    )
+    .await
 }

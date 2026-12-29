@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 pub use sp42_types::{HttpMethod, HttpRequest, HttpResponse, ServerSentEvent, WebSocketFrame};
 use url::Url;
 
-use crate::action_contracts::CitationConcernKind;
+use crate::citation_concern::CitationConcernKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(from = "bool", into = "bool")]
@@ -137,15 +137,6 @@ pub struct ScoreWeights {
     pub duplicate_pattern: i32,
 }
 
-impl Default for ScoreWeights {
-    fn default() -> Self {
-        crate::scoring_policy::default_active_compiled_scoring_policy()
-            .scoring_config
-            .weights
-            .clone()
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ScoringSignalParameters {
@@ -159,15 +150,6 @@ pub struct ScoringSignalParameters {
     pub suspicious_comment_markers: Vec<String>,
 }
 
-impl Default for ScoringSignalParameters {
-    fn default() -> Self {
-        crate::scoring_policy::default_active_compiled_scoring_policy()
-            .scoring_config
-            .signal_parameters
-            .clone()
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ScoringIdentityConfig {
@@ -175,15 +157,6 @@ pub struct ScoringIdentityConfig {
     pub anonymous_modifier_enabled: FlagState,
     pub temporary_modifier_enabled: FlagState,
     pub account_age_modifier_enabled: FlagState,
-}
-
-impl Default for ScoringIdentityConfig {
-    fn default() -> Self {
-        crate::scoring_policy::default_active_compiled_scoring_policy()
-            .scoring_config
-            .identity
-            .clone()
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,15 +173,6 @@ pub struct ScoringExternalEvaluationConfig {
     pub liftwing_max_contribution: i32,
 }
 
-impl Default for ScoringExternalEvaluationConfig {
-    fn default() -> Self {
-        crate::scoring_policy::default_active_compiled_scoring_policy()
-            .scoring_config
-            .external_evaluation
-            .clone()
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScoringConfig {
     pub base_score: i32,
@@ -221,14 +185,6 @@ pub struct ScoringConfig {
     pub combination_rules: Vec<ScoringCombinationRule>,
     #[serde(default)]
     pub external_evaluation: ScoringExternalEvaluationConfig,
-}
-
-impl Default for ScoringConfig {
-    fn default() -> Self {
-        crate::scoring_policy::default_active_compiled_scoring_policy()
-            .scoring_config
-            .clone()
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -227,6 +227,50 @@ pub fn default_active_compiled_scoring_policy() -> &'static CompiledScoringPolic
     })
 }
 
+impl Default for ScoreWeights {
+    fn default() -> Self {
+        default_active_compiled_scoring_policy()
+            .scoring_config
+            .weights
+            .clone()
+    }
+}
+
+impl Default for ScoringSignalParameters {
+    fn default() -> Self {
+        default_active_compiled_scoring_policy()
+            .scoring_config
+            .signal_parameters
+            .clone()
+    }
+}
+
+impl Default for ScoringIdentityConfig {
+    fn default() -> Self {
+        default_active_compiled_scoring_policy()
+            .scoring_config
+            .identity
+            .clone()
+    }
+}
+
+impl Default for ScoringExternalEvaluationConfig {
+    fn default() -> Self {
+        default_active_compiled_scoring_policy()
+            .scoring_config
+            .external_evaluation
+            .clone()
+    }
+}
+
+impl Default for ScoringConfig {
+    fn default() -> Self {
+        default_active_compiled_scoring_policy()
+            .scoring_config
+            .clone()
+    }
+}
+
 /// Load and compile an embedded scoring policy by its repository reference.
 ///
 /// # Errors

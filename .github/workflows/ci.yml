@@ -110,6 +110,11 @@ jobs:
         run: |
           python3 scripts/check-lifecycle.py --self-test
           python3 scripts/check-lifecycle.py
+      - name: Check failure handling and service worker rejection paths
+        run: |
+          python3 scripts/check-errors.py --self-test
+          python3 scripts/check-errors.py
+          node scripts/service-worker.test.mjs
       - name: Install pinned toolchain (rust-toolchain.toml)
         run: rustup show
       - name: Cache cargo + target

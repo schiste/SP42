@@ -21,7 +21,7 @@ Green topics go directly to a worker. For Yellow topics, scope each turn to one 
 ## Wave 3 · Domain correctness and concurrency
 
 - [ ] #1 Implicit state machines and lifecycle flags — Red · A–D verified locally, merge pending
-- [ ] #7 Error swallowing and silent failures — Green · A recorded
+- [ ] #7 Error swallowing and silent failures — Green · A–D verified locally, merge pending
 - [ ] #8 Races and concurrency hazards — Red
 - [ ] #9 Duplicate business logic and semantic drift — Red
 
@@ -412,3 +412,16 @@ The service worker at `crates/sp42-app/static/sw.js:49–54,136–215` drops fou
 ### #7 B · Failure checks
 
 The gate identified 55 sites in 0.78 s. This includes a dropped URL hash update at `sp42-app/pages/patrol/revision_artifacts.rs:413`. Synthetic failures cover discarded tasks, writes, response details, empty handlers and unchecked promises. Negative examples include an observed cache write, a propagated error and the intentional long-poll timeout. Test-only mock servers and the existing successful action preview are excluded.
+
+### #7 C · Remediation
+
+- CLI progress stops on a broken stream without replaying the command or losing its primary result. Bridge errors strip URLs. MCP reports the failed label lookup stage through a filtered stderr subscriber. Stdout remains reserved for the protocol.
+- The registry distinguishes missing defaults from invalid configuration. An unbuildable action gets an unavailable preflight. Cross-wiki coordination fails before sending or counting a message. Failed wiki actions omit unstructured upstream bodies. Optional citation recovery records the operation and error class.
+- Credential loading and permission changes can fail before setup reports success. Static asset reads separate absence from I/O failures. Supervised pollers mark a stopped worker inactive. Socket halves stop together. Scoring failure propagates, optional enrichment warns, and secondary patrol failure is attached to the existing warnings field after a confirmed save.
+- Session and mutation feedback distinguishes rejection, retry and partial success. Existing rows stay visible when a queue refresh fails. Failed fragment construction leaves original text in place. HTTP and panic diagnostics omit arbitrary provider or user content.
+- Service worker refreshes use the fetch event lifetime. Cache failures leave successful network responses intact and emit operation-only diagnostics. There is no storage write for HEAD or partial responses.
+
+### #7 D · Verification and review
+
+- Failure gate zero in 0.87 s. The workspace build, strict Clippy, 1,317 host tests including both operator integrations, 118 Wasm tests and eight Node service worker cases passed. One live test remained ignored. The distribution scan passed at 1,828,128 bytes raw and 694,261 gzip. Local Chromium fixtures checked both layouts and themes, session retry and a failed logout followed by success. A private sentinel stayed out of both the page and the console.
+- Review traced error conversion at the HTTP, MCP and UI boundaries, task ownership, retained queue rows and accepted-only updates. Both token and patrol request failure preserve the accepted edit and add a safe warning to response and history. Failed pollers leave on-demand reads available. Existing successful action previews, structured MediaWiki API codes and info, and the published runtime inspection field remain intact. Private response bodies are omitted on transport or unsuccessful HTTP status errors.

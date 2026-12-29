@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # Keep newlines so diagnostics still point to the source after masking comments.
 COMMENTS = re.compile(r"(?m)^\s*//[^\n]*|/\*[\s\S]*?\*/")
 RUST = {
-    "discarded awaited failure": r"\.await\s*\.ok\(\)|let\s+_\s*=(?!\s*tokio::time::timeout\()\s*[^;{}]*?\.await\s*;",
+    "discarded awaited failure": r"\.await\s*\.ok\(\)|let\s+_\s*=(?!\s*tokio::time::timeout\([^;]*\bnotified\(\)\s*\)\.await;)\s*[^;{}]*?\.await\s*;",
     "empty error arm": r"\bErr\(\s*_\w*\s*\)\s*=>\s*\{\s*\}",
     "unobserved task": r"(?m)^\s*(?:let\s+_\s*=\s*)?tokio::(?:task::)?spawn\(",
     "discarded IO or startup result": r"let\s+_\s*=\s*(?:(?:std::)?fs::(?:set_permissions|write|rename)|tracing_subscriber::|(?:std::)?io::stderr\(\)\.flush)",
@@ -18,13 +18,14 @@ RUST = {
     "ignored label lookup failure": r"\bErr\(_\)\s*=>\s*WikibaseLabels::default\(",
     "missing refusal feedback": r"\bresponse\.message\s*\.unwrap_or_default\(\)",
     "unconfirmed patrol": r"\+ patrolled rev",
+    "raw bridge error": r'(?:bridge|verify-page|bare-url|review sessions)[^"\n]{0,40}request failed: \{error\}',
     "raw response in error": r"(?<!let response_preview = )\b(?:summarize_response_body|truncate_response_body)\(&(?:(?:response\.)?body)\)",
     "ignored namespace failure": r"if\s+let\s+Ok\([^;{}=]*\)\s*=\s*[\w:]*fetch_wiki_namespace_defaults\(",
     "rejected event reported as success": r"rejected by local coordination state[^}]{0,180}\}\s*Ok\(",
 }
 JS = {
     "silent catch": r"\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}|\.catch\(\s*\([^)]*\)\s*=>\s*\{\s*\}\s*\)",
-    "floating cache write": r"(?m)^\s*[\w.]+\.put\(",
+    "floating cache write": r"(?m)(?:^|[;{}])\s*(?:[\w.]+\.(?:put|addAll|delete)|fetch)\s*\(",
 }
 RULES = {kind: [(label, re.compile(p)) for label, p in rules.items()]
          for kind, rules in [(".rs", RUST), (".js", JS)]}
@@ -42,15 +43,17 @@ def violations(source, kind):
 
 
 def self_test():
-    bad = ["let _ = save().await;", "fetch().await\n.ok()?", "Err(_) => {}",
+    bad = ["let _ = save().await;", "let _ = tokio::time::timeout(d, save()).await;", "fetch().await\n.ok()?", "Err(_) => {}",
            "tokio::spawn(job());", "let _ = fs::set_permissions(path, mode);",
            "let _ = root.append_child(node);", "score_edit_with_context(a,b,c).ok()",
            "response.message.unwrap_or_default()", "summarize_response_body(&response.body)"]
+    bad.append('format!("bridge request failed: {error}")')
     for sample in bad:
         assert list(violations(sample, ".rs")), sample
     assert not list(violations("let _ = tokio::time::timeout(d, notified()).await;", ".rs"))
     assert not list(violations("let result = save().await?;\n// let _ = job().await;", ".rs"))
-    for sample in ["catch (_) {\n // ignored\n}", ".catch(() => {})", "cache.put(req, value);"]:
+    for sample in ["catch (_) {\n // ignored\n}", ".catch(() => {})", "cache.put(req, value);",
+                   "if (ok) { fetch(path); }"]:
         assert list(violations(sample, ".js")), sample
     assert not list(violations("try { await cache.put(k, v); } catch (e) { throw e; }", ".js"))
     print("Failure handling self-test passed")

@@ -630,6 +630,32 @@ pub fn listen_for_install_prompt() -> bool {
     success
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum WorkerMessage {
+    UpdateReady,
+    Active(String),
+    Version(String),
+}
+
+fn parse_worker_message(kind: &str, cache: Option<String>) -> Option<WorkerMessage> {
+    match kind {
+        "SP42_SW_UPDATE_READY" => Some(WorkerMessage::UpdateReady),
+        "SP42_SW_ACTIVE" | "SP42_SW_VERSION" => {
+            let cache = cache?;
+            let version = cache.strip_prefix("sp42-shell-")?;
+            if version.is_empty() || version.contains(char::is_whitespace) {
+                return None;
+            }
+            if kind == "SP42_SW_ACTIVE" {
+                Some(WorkerMessage::Active(cache))
+            } else {
+                Some(WorkerMessage::Version(cache))
+            }
+        }
+        _ => None,
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 pub fn listen_for_service_worker_messages() -> bool {
     use wasm_bindgen::closure::Closure;
@@ -652,20 +678,21 @@ pub fn listen_for_service_worker_messages() -> bool {
                 .ok()
                 .and_then(|value| value.as_string());
 
-            if let Some(cache_name) = cache_name {
-                SERVICE_WORKER_ACTIVE_CACHE.with(|cell| {
-                    *cell.borrow_mut() = Some(cache_name);
-                });
-            }
-
-            match event_type.as_deref() {
-                Some("SP42_SW_UPDATE_READY") => {
+            let message = event_type
+                .as_deref()
+                .and_then(|kind| parse_worker_message(kind, cache_name));
+            match message {
+                Some(WorkerMessage::UpdateReady) => {
                     SERVICE_WORKER_UPDATE_READY.with(|cell| cell.set(true));
                 }
-                Some("SP42_SW_ACTIVE") => {
+                Some(WorkerMessage::Active(cache)) => {
+                    SERVICE_WORKER_ACTIVE_CACHE.with(|cell| *cell.borrow_mut() = Some(cache));
                     SERVICE_WORKER_UPDATE_READY.with(|cell| cell.set(false));
                 }
-                _ => {}
+                Some(WorkerMessage::Version(cache)) => {
+                    SERVICE_WORKER_ACTIVE_CACHE.with(|cell| *cell.borrow_mut() = Some(cache));
+                }
+                None => {}
             }
         });
 
@@ -923,6 +950,30 @@ mod tests {
         manifest_path, normalize_manifest_href, offline_fallback_path, pwa_guidance_lines,
         pwa_status_lines, service_worker_path, shell_asset_paths,
     };
+
+    #[wasm_bindgen_test]
+    fn cache_changes_require_recognized_worker_messages() {
+        use super::{WorkerMessage, parse_worker_message};
+        let cache = "sp42-shell-2026-03-24.2".to_string();
+        assert_eq!(
+            parse_worker_message("SP42_SW_ACTIVE", Some(cache.clone())),
+            Some(WorkerMessage::Active(cache.clone()))
+        );
+        assert_eq!(
+            parse_worker_message("SP42_SW_VERSION", Some(cache.clone())),
+            Some(WorkerMessage::Version(cache.clone()))
+        );
+        assert_eq!(parse_worker_message("other", Some(cache)), None);
+        assert_eq!(parse_worker_message("SP42_SW_ACTIVE", None), None);
+        assert_eq!(
+            parse_worker_message("SP42_SW_ACTIVE", Some("other".into())),
+            None
+        );
+        assert_eq!(
+            parse_worker_message("SP42_SW_UPDATE_READY", None),
+            Some(WorkerMessage::UpdateReady)
+        );
+    }
 
     #[wasm_bindgen_test]
     fn secure_origin_detector_accepts_https_and_localhost() {

@@ -1,8 +1,7 @@
 use super::eventstream_controller::MAX_QUEUE_EDITS;
+use super::queue_controller::{EditQueue, VisibleQueue};
 use leptos::prelude::*;
-use sp42_core::{
-    ActionExecutionLogEntry, ActionExecutionStatusReport, DevAuthCapabilityReport, QueuedEdit,
-};
+use sp42_core::{ActionExecutionLogEntry, ActionExecutionStatusReport, DevAuthCapabilityReport};
 use sp42_live::LiveOperatorActionPreflight;
 use sp42_patrol::{LiveOperatorView, PatrolScenarioReport, ShellStateModel};
 use std::collections::HashSet;
@@ -55,12 +54,12 @@ pub(super) struct PatrolLoadController {
 pub(super) struct PatrolLoadControllerInput {
     pub(super) active_wiki_id: String,
     pub(super) filters: ReadSignal<PatrolFilterParams>,
-    pub(super) queue: Memo<Vec<QueuedEdit>>,
+    pub(super) queue: VisibleQueue,
     pub(super) selected_index: Memo<usize>,
     pub(super) selected_rev_id: ReadSignal<Option<u64>>,
     pub(super) set_selected_rev_id: WriteSignal<Option<u64>>,
-    pub(super) all_edits: ReadSignal<Vec<QueuedEdit>>,
-    pub(super) set_all_edits: WriteSignal<Vec<QueuedEdit>>,
+    pub(super) all_edits: ReadSignal<EditQueue>,
+    pub(super) set_all_edits: WriteSignal<EditQueue>,
     pub(super) artifacts: RevisionArtifactController,
 }
 
@@ -69,11 +68,11 @@ struct ApplyLoadedViewContext {
     set_view_data: WriteSignal<Option<PatrolView>>,
     set_load_error: WriteSignal<Option<String>>,
     set_next_continue: WriteSignal<Option<String>>,
-    queue: Memo<Vec<QueuedEdit>>,
+    queue: VisibleQueue,
     selected_rev_id: ReadSignal<Option<u64>>,
     set_selected_rev_id: WriteSignal<Option<u64>>,
-    all_edits: ReadSignal<Vec<QueuedEdit>>,
-    set_all_edits: WriteSignal<Vec<QueuedEdit>>,
+    all_edits: ReadSignal<EditQueue>,
+    set_all_edits: WriteSignal<EditQueue>,
     artifacts: RevisionArtifactController,
 }
 
@@ -193,7 +192,12 @@ fn apply_loaded_view(
             "[SP42] server load: {queue_count} edits, diff={has_diff}"
         ));
         let merged = context.all_edits.with_untracked(|current| {
-            merge_arrivals(before, current, view.queue, |edit| edit.event.rev_id)
+            merge_arrivals(
+                before,
+                current,
+                view.queue.into_iter().map(std::sync::Arc::new).collect(),
+                |edit| edit.event.rev_id,
+            )
         });
         let current = context.selected_rev_id.get_untracked();
         let preferred = if current != selection {

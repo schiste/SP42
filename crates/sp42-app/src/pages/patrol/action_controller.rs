@@ -1,3 +1,4 @@
+use super::queue_controller::{EditQueue, VisibleQueue};
 use std::collections::HashMap;
 
 use crate::components::action_bar::action_available;
@@ -28,9 +29,9 @@ pub(super) struct PatrolActionControllerInput {
     pub(super) review_note: ReadSignal<String>,
     pub(super) set_review_note: WriteSignal<String>,
     pub(super) group_rev_ids: ReadSignal<HashMap<u64, Vec<u64>>>,
-    pub(super) queue: Memo<Vec<QueuedEdit>>,
+    pub(super) queue: VisibleQueue,
     pub(super) selected_rev_id: ReadSignal<Option<u64>>,
-    pub(super) set_all_edits: WriteSignal<Vec<QueuedEdit>>,
+    pub(super) set_all_edits: WriteSignal<EditQueue>,
     pub(super) selected_index: Memo<usize>,
     pub(super) set_selected_rev_id: WriteSignal<Option<u64>>,
     pub(super) reload_after_action: Action<LoadMode, ()>,
@@ -175,7 +176,7 @@ fn install_skip_effect(
     skip_trigger: ReadSignal<bool>,
     set_skip_trigger: WriteSignal<bool>,
     selected_index: Memo<usize>,
-    queue: Memo<Vec<QueuedEdit>>,
+    queue: VisibleQueue,
     set_selected_rev_id: WriteSignal<Option<u64>>,
 ) {
     Effect::new(move |_| {

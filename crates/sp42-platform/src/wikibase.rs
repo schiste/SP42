@@ -23,7 +23,7 @@
 //!   change detection is exact even for datatypes the typed model does not
 //!   cover.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -942,17 +942,21 @@ fn parse_snak_map(snaks: Option<&Value>, order: Option<&Value>) -> Vec<WikibaseS
     let Some(map) = snaks.and_then(Value::as_object) else {
         return Vec::new();
     };
-    let ordered_properties: Vec<&str> = order.and_then(Value::as_array).map_or_else(
-        || map.keys().map(String::as_str).collect(),
-        |order| order.iter().filter_map(Value::as_str).collect(),
-    );
-
     let mut snaks = Vec::new();
-    for property in ordered_properties {
-        if let Some(list) = map.get(property).and_then(Value::as_array) {
-            for snak in list {
-                snaks.push(parse_snak(property, snak));
+    let mut append = |property: &str, values: &Value| {
+        if let Some(list) = values.as_array() {
+            snaks.extend(list.iter().map(|snak| parse_snak(property, snak)));
+        }
+    };
+    if let Some(order) = order.and_then(Value::as_array) {
+        for property in order.iter().filter_map(Value::as_str) {
+            if let Some(values) = map.get(property) {
+                append(property, values);
             }
+        }
+    } else {
+        for (property, values) in map {
+            append(property, values);
         }
     }
     snaks
@@ -1745,14 +1749,34 @@ fn diff_statement_lists(
 ) {
     let mut consumed_after = vec![false; after.len()];
     let mut matched_positions = Vec::new();
+    // Two ordered indexes share the same consumption flags. This also covers
+    // repeated GUIDs and duplicate id-less statements without pairing twice.
+    let mut by_guid = HashMap::<&str, VecDeque<usize>>::new();
+    let mut by_raw = HashMap::<&Value, VecDeque<usize>>::new();
+    for (index, new) in after.iter().enumerate() {
+        if let Some(id) = new.id.as_deref() {
+            by_guid.entry(id).or_default().push_back(index);
+        }
+        by_raw.entry(&new.raw).or_default().push_back(index);
+    }
 
     for old in before {
-        // Pair by GUID first; a statement kept across the edit keeps its id.
-        let paired = old.id.as_deref().and_then(|id| {
-            after.iter().enumerate().find_map(|(index, new)| {
-                (!consumed_after[index] && new.id.as_deref() == Some(id)).then_some(index)
-            })
-        });
+        let next_unused = |indices: &mut VecDeque<usize>| {
+            while let Some(index) = indices.pop_front() {
+                if !consumed_after[index] {
+                    return Some(index);
+                }
+            }
+            None
+        };
+        // GUID has priority over identical raw content. An id-less edit
+        // without an exact match is still reported as a removal and addition.
+        let paired = old
+            .id
+            .as_deref()
+            .and_then(|id| by_guid.get_mut(id))
+            .and_then(next_unused)
+            .or_else(|| by_raw.get_mut(&old.raw).and_then(next_unused));
         if let Some(index) = paired {
             consumed_after[index] = true;
             matched_positions.push(index);
@@ -1764,16 +1788,6 @@ fn diff_statement_lists(
                     parts: statement_change_parts(old, new),
                 });
             }
-            continue;
-        }
-        // No GUID pairing: an identical raw statement is unchanged; anything
-        // else is a removal (an id-less edited statement honestly shows as
-        // removed + added rather than guessed into a pairing).
-        if let Some(index) = after.iter().enumerate().find_map(|(index, new)| {
-            (!consumed_after[index] && new.raw == old.raw).then_some(index)
-        }) {
-            consumed_after[index] = true;
-            matched_positions.push(index);
             continue;
         }
         changes.push(StatementChange::Removed {
@@ -2412,6 +2426,43 @@ mod tests {
         assert!(matches!(
             super::route_content_diff(Some("wikibase-item"), Some("not json"), &new_entity),
             super::ContentDiff::Text { .. }
+        ));
+    }
+
+    #[test]
+    fn statement_indexes_consume_duplicates_once_with_guid_priority() {
+        let old = super::parse_statement_object("P1", &json!({"id":"Q1$A","extra":0}));
+        let new = super::parse_statement_object("P1", &json!({"id":"Q1$A","extra":1}));
+        let plain = super::parse_statement_object("P1", &json!({"extra":2}));
+        let before = [
+            old.clone(),
+            plain.clone(),
+            old.clone(),
+            plain.clone(),
+            plain.clone(),
+        ];
+        let after = [new.clone(), old.clone(), plain.clone(), plain.clone()];
+        let mut changes = Vec::new();
+        super::diff_statement_lists("P1", &before, &after, &mut changes);
+        assert!(matches!(changes.as_slice(), [
+            StatementChange::Changed { before, after, .. },
+            StatementChange::Removed { statement },
+            StatementChange::Reordered { .. },
+        ] if **before == old && **after == new && **statement == plain));
+    }
+
+    #[test]
+    fn large_reverse_order_is_one_reorder_and_keeps_all_statements() {
+        let mut items: Vec<_> = (0..4096)
+            .map(|id| super::parse_statement_object("P1", &json!({"id":format!("Q1${id}")})))
+            .collect();
+        let original = items.clone();
+        items.reverse();
+        let mut changes = Vec::new();
+        super::diff_statement_lists("P1", &original, &items, &mut changes);
+        assert!(matches!(
+            changes.as_slice(),
+            [StatementChange::Reordered { .. }]
         ));
     }
 

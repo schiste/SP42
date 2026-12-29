@@ -45,13 +45,16 @@ fn weight(value: &impl serde::Serialize) -> usize {
     }
 }
 
-async fn cached<T>(
+async fn cached<T, F>(
     state: &AppState,
     access: &RevisionAccess,
     bucket: &RevisionBucket<T>,
     key: RevisionKey,
-    load: impl Future<Output = Result<Option<(Arc<T>, usize)>, String>>,
-) -> Result<Option<Arc<T>>, String> {
+    load: impl FnOnce() -> F,
+) -> Result<Option<Arc<T>>, String>
+where
+    F: Future<Output = Result<Option<(Arc<T>, usize)>, String>>,
+{
     access.check(state).await?;
     let ticket = bucket.fills.enter(key.clone(), false);
     let response = ticket
@@ -66,7 +69,7 @@ async fn cached<T>(
             {
                 return Ok(Some(value));
             }
-            let Some((value, bytes)) = load.await? else {
+            let Some((value, bytes)) = Box::pin(load()).await? else {
                 return Ok(None);
             };
             access.check(state).await?;
@@ -297,13 +300,9 @@ pub(crate) async fn fetch_rendered_hunk_preview_by_ids(
     hunk_index: usize,
 ) -> Result<Option<Arc<RenderedHunkPreview>>, String> {
     let cache_key = access.key(&config.wiki_id, rev_id, old_rev_id, Some(hunk_index));
-    cached(
-        state,
-        access,
-        &state.revisions.hunks,
-        cache_key,
-        load_hunk(state, access, config, rev_id, old_rev_id, hunk_index),
-    )
+    cached(state, access, &state.revisions.hunks, cache_key, || {
+        load_hunk(state, access, config, rev_id, old_rev_id, hunk_index)
+    })
     .await
 }
 
@@ -383,7 +382,7 @@ async fn revision_artifacts_for_pair(
     old_rev_id: u64,
 ) -> Result<Option<Arc<CachedRevisionArtifacts>>, String> {
     let cache_key = access.key(&config.wiki_id, rev_id, old_rev_id, None);
-    cached(state, access, &state.revisions.pairs, cache_key, async {
+    cached(state, access, &state.revisions.pairs, cache_key, || async {
         let Some((before, after)) = fetch_revision_content_pair(
             &state.http_client,
             &access.token,
@@ -450,7 +449,7 @@ fn build_artifacts(
         bytes = bytes.saturating_add(budget);
         CachedEntity {
             value: std::sync::Mutex::new(EntityValue::Pending(Arc::new(diff))),
-            fills: Default::default(),
+            fills: crate::flights::Flights::default(),
             budget,
         }
     });
@@ -709,6 +708,40 @@ async fn fetch_revision_contents(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn oversized_fill_is_returned_once_but_does_not_evict_a_smaller_neighbor() {
+        let state = crate::tests::test_state();
+        let config = state.wiki_registry.default_config();
+        let after = RevisionContent {
+            content_model: Some("wikitext".into()),
+            content: "small".into(),
+        };
+        let access = RevisionAccess::fixture();
+        let bucket = &state.revisions.pairs;
+        let (pair, bytes) = build_artifacts(&config, None, &after);
+        let first = access.key("frwiki", 2, 1, None);
+        let second = access.key("frwiki", 3, 2, None);
+        cached(&state, &access, bucket, first.clone(), || async {
+            Ok(Some((pair.clone(), bytes)))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let result = cached(&state, &access, bucket, second.clone(), || async {
+            Ok(Some((pair.clone(), usize::MAX)))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(Arc::ptr_eq(&pair, &result));
+        let entries = bucket.entries.lock().unwrap();
+        let now = state.clock.now_ms();
+        assert!(entries.peek(&first, now).is_some());
+        assert!(entries.peek(&second, now).is_none());
+        assert!(entries.peek(&first, now + 300_000).is_none());
+        assert!(entries.peek(&first, 0).is_none());
+    }
 
     #[tokio::test]
     async fn cached_diff_reads_share_data_and_preserve_wire_nulls() {

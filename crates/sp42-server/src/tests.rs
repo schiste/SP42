@@ -2712,6 +2712,69 @@ async fn revision_fills_are_per_login_and_purged_on_rotation_or_expiry() {
 }
 
 #[tokio::test]
+async fn rejected_grant_fences_warm_entity_enrichment_for_all_waiters() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let started = gate.clone();
+    let ready = release.clone();
+    let app = Router::new().fallback(
+        move |axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>| {
+            let (started, ready) = (started.clone(), ready.clone());
+            async move {
+                if query["action"] == "wbgetentities" {
+                    started.notify_one();
+                    ready.notified().await;
+                    return Json(serde_json::json!({"entities":{"P31":{"labels":{"en":{"value":"label"}}}}}));
+                }
+                let content = serde_json::json!({
+                    "id":"Q42", "claims":{"P31":[{"mainsnak":{"snaktype":"novalue"}}]}
+                });
+                Json(serde_json::json!({
+                    "query":{"pages":[{"revisions":[{
+                        "revid":1,
+                        "slots":{"main":{"contentmodel":"wikibase-item","content":content.to_string()}}
+                    }]}]}
+                }))
+            }
+        },
+    );
+    let (url, _server) = spawn_test_server(app).await;
+    let state = test_state();
+    let id = install_edit_session(&state).await;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        axum::http::header::COOKIE,
+        session_cookie_header(&id).parse().unwrap(),
+    );
+    // Resolve the same owner the live queue uses and prewarm just the text.
+    let (_, access) = crate::live_queue::load_live_operator_bootstrap(&state, &headers, "frwiki")
+        .await
+        .unwrap();
+    let config = wiki_config_for_backend(&url);
+    crate::revision_artifacts::fetch_revision_diff_by_ids(&state, &access, &config, 1, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let lookups = futures::future::join_all((0..10).map(|_| {
+        crate::revision_artifacts::fetch_revision_content_diff_by_ids(
+            &state, &access, &config, 1, 0,
+        )
+    }));
+    let revoke = async {
+        gate.notified().await;
+        access.owner.as_ref().unwrap().invalidate(&config.wiki_id);
+        release.notify_one();
+    };
+    let (responses, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(lookups, revoke)
+    })
+    .await
+    .unwrap();
+    assert!(responses.iter().all(Result::is_err));
+    assert!(state.revisions.pairs.entries.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn logout_fences_a_delayed_revision_fill() {
     let gate = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());

@@ -15,7 +15,7 @@ use crate::live_queue::{
     load_selected_review_state,
 };
 use crate::runtime_adapters::BearerHttpClient;
-use crate::state::AppState;
+use crate::state::{AppState, RevisionAccess};
 use crate::storage_routes;
 
 pub(crate) fn operator_phase_timing(phase: &str, started_at: Instant) -> LiveOperatorPhaseTiming {
@@ -32,12 +32,18 @@ pub(crate) async fn get_live_operator_view(
     headers: HeaderMap,
 ) -> Result<axum::response::Response, (StatusCode, Json<serde_json::Value>)> {
     let total_started = Instant::now();
-    let assembly = load_live_operator_assembly(&state, &headers, &wiki_id, &filters).await?;
-    Box::pin(crate::cpu::json(move || {
+    let (assembly, access) = Box::pin(load_live_operator_assembly(
+        &state, &headers, &wiki_id, &filters,
+    ))
+    .await?;
+    let worker_state = state.clone();
+    let response = Box::pin(crate::cpu::json(move || {
         let finalization = build_live_operator_finalization(&wiki_id, total_started, assembly);
-        finalize_live_operator_view(&state, &wiki_id, finalization)
+        finalize_live_operator_view(&worker_state, &wiki_id, finalization)
     }))
-    .await
+    .await?;
+    access.check(&state).await.map_err(gateway_error)?;
+    Ok(response)
 }
 
 async fn load_live_operator_assembly(
@@ -45,7 +51,7 @@ async fn load_live_operator_assembly(
     headers: &HeaderMap,
     wiki_id: &str,
     filters: &LiveViewFilterParams,
-) -> Result<LiveOperatorAssembly, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<(LiveOperatorAssembly, RevisionAccess), (StatusCode, Json<serde_json::Value>)> {
     let mut phase_timings = Vec::new();
     let phase_started = Instant::now();
     let (bootstrap, access) = load_live_operator_bootstrap(state, headers, wiki_id).await?;
@@ -106,14 +112,17 @@ async fn load_live_operator_assembly(
     }
     queue_state.selected_index = effective_index;
 
-    Ok(LiveOperatorAssembly {
-        bootstrap,
-        public_context,
-        queue_state,
-        selected_review,
-        telemetry_phase_timings: phase_timings,
-        ingestion_supervisor,
-    })
+    Ok((
+        LiveOperatorAssembly {
+            bootstrap,
+            public_context,
+            queue_state,
+            selected_review,
+            telemetry_phase_timings: phase_timings,
+            ingestion_supervisor,
+        },
+        access,
+    ))
 }
 
 pub(crate) fn build_live_operator_finalization(

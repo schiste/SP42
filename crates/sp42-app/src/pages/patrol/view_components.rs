@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use super::load_controller::{LoadMode, PatrolView};
+use super::queue_controller::VisibleQueue;
 use super::revision_artifacts::{Artifact, DiffAction};
 use leptos::prelude::*;
 use sp42_core::{ContentDiffReport, MediaDiffReport, QueuedEdit, SessionActionKind};
@@ -394,7 +395,7 @@ fn empty_queue_state(pending: bool, version: usize, error: Option<String>) -> Em
 
 #[component]
 pub(super) fn QueuePane(
-    queue: Memo<Vec<QueuedEdit>>,
+    queue: VisibleQueue,
     selected_rev_id: ReadSignal<Option<u64>>,
     set_selected_rev_id: WriteSignal<Option<u64>>,
     group_rev_ids: ReadSignal<HashMap<u64, Vec<u64>>>,
@@ -403,20 +404,16 @@ pub(super) fn QueuePane(
 ) -> impl IntoView {
     let pending = load_action.pending();
     let version = load_action.version();
+    let empty = Memo::new(move |_| queue.with(Vec::is_empty));
     view! {
         {move || {
-            let visible_queue = queue.get();
-            if !visible_queue.is_empty() {
+            if !empty.get() {
                 return view! {
                     <QueueColumn
-                        queue=visible_queue
-                        selected_rev_id=Signal::derive(move || selected_rev_id.get())
+                        queue=queue
+                        selected_rev_id=selected_rev_id
                         set_selected_rev_id=set_selected_rev_id
-                        group_counts=group_rev_ids
-                            .get_untracked()
-                            .iter()
-                            .map(|(k, v)| (*k, v.len()))
-                            .collect()
+                        group_rev_ids=group_rev_ids
                     />
                 }
                 .into_any();
@@ -529,7 +526,7 @@ pub(super) fn DiffPane(
 #[component]
 pub(super) fn ActionFooter(
     preflight: Memo<Option<sp42_live::LiveOperatorActionPreflight>>,
-    queue: Memo<Vec<QueuedEdit>>,
+    queue: VisibleQueue,
     review_note: ReadSignal<String>,
     set_review_note: WriteSignal<String>,
     has_selection: Memo<bool>,
@@ -537,10 +534,11 @@ pub(super) fn ActionFooter(
     submit_action: Callback<SessionActionKind>,
     set_skip_trigger: WriteSignal<bool>,
 ) -> impl IntoView {
+    let empty = Memo::new(move |_| queue.with(Vec::is_empty));
     view! {
         {move || {
             let decision = preflight.get();
-            if decision.is_some() || !queue.with(Vec::is_empty) {
+            if decision.is_some() || !empty.get() {
                 let preflight = decision.unwrap_or_default();
                 ActionBarShell(ActionBarShellProps::new(ui_children(move || {
                     view! {

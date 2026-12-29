@@ -176,7 +176,7 @@ async fn prefetch_batch<T>(queue: &[T], fetch: impl AsyncFn(&T)) {
 }
 
 pub(super) fn prefetch_queue_diffs(
-    queue: &[QueuedEdit],
+    queue: &[Arc<QueuedEdit>],
     selected_rev: Option<u64>,
     artifacts: RevisionArtifactController,
 ) {
@@ -184,10 +184,10 @@ pub(super) fn prefetch_queue_diffs(
     let selected = queue
         .iter()
         .find(|edit| Some(edit.event.rev_id) == selected_rev)
-        .map(RevisionPair::from);
+        .map(|item| RevisionPair::from(item.as_ref()));
     let keys = artifacts.diff_cache.with_untracked(|cache| {
         prefetch_candidates(
-            queue.iter().map(RevisionPair::from),
+            queue.iter().map(|item| RevisionPair::from(item.as_ref())),
             selected.as_ref(),
             |key| cache.contains_key(key),
         )
@@ -262,7 +262,7 @@ fn install_selected_diff_effect(
             items
                 .iter()
                 .find(|item| Some(item.event.rev_id) == rev_id)
-                .cloned()
+                .map(|edit| edit.as_ref().clone())
         });
         let key = edit.as_ref().map(RevisionPair::from);
         set_selected_edit.set(edit);

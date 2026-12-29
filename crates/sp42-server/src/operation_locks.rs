@@ -3,11 +3,20 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use sp42_core::{ActionError, BareUrlApplyRequest, SessionActionExecutionRequest};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 #[derive(Eq, Hash, PartialEq)]
 enum Key {
     Open(String),
+    Mutation(Vec<u8>),
+}
+
+// The variant, session and every typed field are compared. Never log the key.
+#[derive(serde::Serialize)]
+pub(crate) enum Mutation<'a> {
+    Action(&'a SessionActionExecutionRequest),
+    Repair(&'a BareUrlApplyRequest),
 }
 
 #[derive(Default)]
@@ -48,6 +57,28 @@ impl OperationLocks {
         let (mut permit, lock) = self.register(key);
         permit.guard = Some(lock.lock_owned().await);
         permit
+    }
+
+    pub(crate) fn reserve_mutation(
+        &self,
+        session_id: &str,
+        mutation: Mutation<'_>,
+    ) -> Result<Permit<'_>, ActionError> {
+        let bytes =
+            serde_json::to_vec(&(session_id, mutation)).map_err(|_| ActionError::Execution {
+                message: "could not identify the requested action".into(),
+                code: None,
+                http_status: Some(500),
+                retryable: false,
+            })?;
+        let (mut permit, lock) = self.register(Key::Mutation(bytes));
+        permit.guard = Some(lock.try_lock_owned().map_err(|_| ActionError::Execution {
+            message: "an identical action is already in progress".into(),
+            code: Some("action-in-progress".into()),
+            http_status: Some(409),
+            retryable: false,
+        })?);
+        Ok(permit)
     }
 
     pub(crate) async fn lock_open(&self, canonical_key: String) -> Permit<'_> {

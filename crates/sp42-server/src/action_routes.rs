@@ -66,6 +66,13 @@ pub(crate) async fn post_execute_action(
     };
     validate_csrf_header(&headers, &session)?;
     let action = validate_action_request(&payload)?;
+    let _reservation = state
+        .operations
+        .reserve_mutation(
+            &session.session_id,
+            crate::operation_locks::Mutation::Action(&payload),
+        )
+        .map_err(|error| action_error_response(&error))?;
 
     let capabilities =
         capability_report_for_session(&state, &session, &payload.wiki_id, false).await;

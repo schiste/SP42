@@ -5,11 +5,11 @@ use serde::{Deserialize, Serialize};
 use crate::patrol_scenario_report::{
     PatrolScenarioReadiness, PatrolScenarioReport, ReportSeverity,
 };
-use crate::patrol_session_digest::{
-    PatrolSessionSelectedSummary, PatrolSessionSeverityCount, PatrolSessionWorkbenchSummary,
-};
 use crate::report_document::{
     ReportDocument, ReportSection, render_report_document_markdown, render_report_document_text,
+};
+use crate::summary_types::{
+    PatrolSessionSelectedSummary, PatrolSessionSeverityCount, PatrolSessionWorkbenchSummary,
 };
 use sp42_platform::review_workbench::ReviewWorkbench;
 

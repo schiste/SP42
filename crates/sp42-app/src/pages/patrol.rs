@@ -34,8 +34,6 @@ pub fn PatrolSurface() -> impl IntoView {
     let (show_help, set_show_help) = signal(false);
     let (show_backoffice, set_show_backoffice) = signal(false);
     let revision_artifacts = create_revision_artifact_controller();
-    let set_tag_action = revision_artifacts.set_tag_action;
-    let set_edit_action = revision_artifacts.set_edit_action;
     let queue_controller = create_patrol_queue_controller(selected_rev_id);
     let filters = queue_controller.filters;
     let set_filters = queue_controller.set_filters;
@@ -110,12 +108,12 @@ pub fn PatrolSurface() -> impl IntoView {
 
     install_filter_selection_reset(filters, queue_signal, set_selected_rev_id);
 
-    install_revision_artifact_effects(RevisionArtifactEffectsInput {
+    let submit_diff = install_revision_artifact_effects(RevisionArtifactEffectsInput {
+        writes,
         selected_rev_id,
         queue: queue_signal,
         selected_edit,
         set_selected_edit,
-        all_edits,
         set_all_edits,
         set_action_status,
         artifacts: revision_artifacts,
@@ -183,8 +181,7 @@ pub fn PatrolSurface() -> impl IntoView {
                         selected_edit=selected_edit
                         content=revision_artifacts.content
                         media=revision_artifacts.media
-                        set_tag_action=set_tag_action
-                        set_edit_action=set_edit_action
+                        submit_diff=submit_diff
                     />
 
                     <ActionFooter

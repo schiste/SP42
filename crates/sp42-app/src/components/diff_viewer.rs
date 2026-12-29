@@ -148,8 +148,8 @@ pub fn DiffViewer(
     #[prop(optional)] wiki_id: Option<String>,
     #[prop(optional)] rev_id: Option<u64>,
     #[prop(optional)] old_rev_id: Option<u64>,
-    #[prop(optional)] on_tag: Option<WriteSignal<Option<TagAction>>>,
-    #[prop(optional)] on_edit: Option<WriteSignal<Option<EditAction>>>,
+    #[prop(optional)] on_tag: Option<Callback<TagAction, bool>>,
+    #[prop(optional)] on_edit: Option<Callback<EditAction, bool>>,
 ) -> impl IntoView {
     let (menu_pos, set_menu_pos) = signal(None::<(i32, i32, String)>);
     let (editing_line, set_editing_line) = signal(None::<(usize, String)>);
@@ -340,7 +340,7 @@ pub fn DiffViewer(
                     let text = text.clone();
                     move |_| {
                         if let Some(on_tag) = on_tag {
-                            on_tag.set(Some(TagAction { text: text.clone() }));
+                            if !on_tag.run(TagAction { text: text.clone() }) { return; }
                         }
                         set_menu_pos.set(None);
                     }
@@ -480,7 +480,7 @@ fn render_hunk(
     set_menu_pos: WriteSignal<Option<(i32, i32, String)>>,
     editing_line: ReadSignal<Option<(usize, String)>>,
     set_editing_line: WriteSignal<Option<(usize, String)>>,
-    on_edit: Option<WriteSignal<Option<EditAction>>>,
+    on_edit: Option<Callback<EditAction, bool>>,
     rendered_context: Option<RenderedHunkContext>,
     rendered_hunks: RenderedHunkPreviewController,
 ) -> leptos::tachys::view::any_view::AnyView {
@@ -1228,7 +1228,7 @@ fn render_segment_data(
     set_menu_pos: WriteSignal<Option<(i32, i32, String)>>,
     editing_line: ReadSignal<Option<(usize, String)>>,
     set_editing_line: WriteSignal<Option<(usize, String)>>,
-    on_edit: Option<WriteSignal<Option<EditAction>>>,
+    on_edit: Option<Callback<EditAction, bool>>,
 ) -> leptos::tachys::view::any_view::AnyView {
     let (tone, prefix) = match segment.kind {
         DiffSegmentKind::Delete => (DiffTone::Delete, "-"),
@@ -1275,7 +1275,7 @@ fn render_segment_data(
                                     return;
                                 };
                                 if let Some(on_edit) = on_edit {
-                                    on_edit.set(Some(action));
+                                    if !on_edit.run(action) { return; }
                                 }
                                 set_editing_line.set(None);
                             }

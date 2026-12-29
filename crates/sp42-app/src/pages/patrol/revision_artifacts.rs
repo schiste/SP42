@@ -11,6 +11,7 @@ use sp42_patrol::LiveOperatorView;
 
 use crate::components::diff_viewer::{EditAction, TagAction};
 use crate::pages::InvalidStateTransitionError;
+use crate::pages::concurrency::MutationSlot;
 use crate::platform::auth::execute_dev_auth_action;
 use crate::platform::console;
 use crate::platform::live::{fetch_content_diff, fetch_media_diff};
@@ -65,36 +66,31 @@ pub(super) struct RevisionArtifactController {
     pub(super) media: RwSignal<Artifact<MediaDiffReport>>,
     diff_cache: RwSignal<HashMap<RevisionPair, ContentDiffReport>>,
     media_cache: RwSignal<HashMap<RevisionPair, MediaDiffReport>>,
-    edit_action: ReadSignal<Option<EditAction>>,
-    pub(in crate::pages::patrol) set_edit_action: WriteSignal<Option<EditAction>>,
-    tag_action: ReadSignal<Option<TagAction>>,
-    pub(in crate::pages::patrol) set_tag_action: WriteSignal<Option<TagAction>>,
 }
 
+pub(super) enum DiffAction {
+    Edit(EditAction),
+    Tag(TagAction),
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct RevisionArtifactEffectsInput {
     pub(super) selected_rev_id: ReadSignal<Option<u64>>,
     pub(super) queue: Memo<Vec<QueuedEdit>>,
     pub(super) selected_edit: ReadSignal<Option<QueuedEdit>>,
     pub(super) set_selected_edit: WriteSignal<Option<QueuedEdit>>,
-    pub(super) all_edits: ReadSignal<Vec<QueuedEdit>>,
+    pub(super) writes: MutationSlot,
     pub(super) set_all_edits: WriteSignal<Vec<QueuedEdit>>,
     pub(super) set_action_status: WriteSignal<String>,
     pub(super) artifacts: RevisionArtifactController,
 }
 
 pub(super) fn create_revision_artifact_controller() -> RevisionArtifactController {
-    let (edit_action, set_edit_action) = signal(None::<EditAction>);
-    let (tag_action, set_tag_action) = signal(None::<TagAction>);
-
     RevisionArtifactController {
         content: RwSignal::new(Artifact::Empty),
         media: RwSignal::new(Artifact::Empty),
         diff_cache: RwSignal::new(HashMap::new()),
         media_cache: RwSignal::new(HashMap::new()),
-        edit_action,
-        set_edit_action,
-        tag_action,
-        set_tag_action,
     }
 }
 
@@ -152,27 +148,16 @@ pub(super) fn prefetch_queue_diffs(view: &LiveOperatorView, artifacts: RevisionA
     });
 }
 
-pub(super) fn install_revision_artifact_effects(input: RevisionArtifactEffectsInput) {
-    let RevisionArtifactEffectsInput {
-        selected_rev_id,
-        queue,
-        selected_edit,
-        set_selected_edit,
-        all_edits,
-        set_all_edits,
-        set_action_status,
-        artifacts,
-    } = input;
-
-    install_selected_diff_effect(selected_rev_id, queue, set_selected_edit, artifacts);
-    install_inline_edit_effect(selected_edit, set_action_status, artifacts);
-    install_tag_action_effect(
-        selected_edit,
-        all_edits,
-        set_all_edits,
-        set_action_status,
-        artifacts,
+pub(super) fn install_revision_artifact_effects(
+    input: RevisionArtifactEffectsInput,
+) -> Callback<(u64, DiffAction), bool> {
+    install_selected_diff_effect(
+        input.selected_rev_id,
+        input.queue,
+        input.set_selected_edit,
+        input.artifacts,
     );
+    Callback::new(move |(source, action)| submit_diff(input, source, action))
 }
 
 /// Read `rev=N` from the URL hash fragment.
@@ -284,128 +269,89 @@ fn finish_selected<T: Clone + Send + Sync + 'static>(
     });
 }
 
-fn install_inline_edit_effect(
-    selected_edit: ReadSignal<Option<QueuedEdit>>,
-    set_action_status: WriteSignal<String>,
-    artifacts: RevisionArtifactController,
-) {
-    Effect::new(move |_| {
-        let Some(action) = artifacts.edit_action.get() else {
+fn submit_diff(input: RevisionArtifactEffectsInput, source: u64, action: DiffAction) -> bool {
+    let set_status = input.set_action_status;
+    let Some(permit) = input.writes.claim() else {
+        set_status.set("Wait for the current action to finish before submitting another.".into());
+        return false;
+    };
+    let Some(edit) = input.selected_edit.get_untracked().filter(|edit| {
+        edit.event.rev_id == source && input.selected_rev_id.get_untracked() == Some(source)
+    }) else {
+        set_status.set("The selected revision changed. Nothing was submitted.".into());
+        return false;
+    };
+    let (kind, summary, text, replacement, pending) = match action {
+        DiffAction::Edit(edit) => (
+            SessionActionKind::InlineEdit,
+            "SP42: inline edit",
+            edit.original_text,
+            Some(edit.new_text),
+            "Saving inline edit...",
+        ),
+        DiffAction::Tag(tag) => (
+            SessionActionKind::TagCitationNeeded,
+            "SP42: added {{refnec}}",
+            tag.text,
+            None,
+            "Adding citation needed...",
+        ),
+    };
+    let request = SessionActionExecutionRequest {
+        wiki_id: edit.event.wiki_id,
+        kind,
+        rev_id: source,
+        title: Some(edit.event.title),
+        target_user: None,
+        undo_after_rev_id: None,
+        summary: Some(summary.to_string()),
+        selected_text: Some(text),
+        batch_rev_ids: None,
+        replacement_text: replacement,
+        node_locator: None,
+        concern_kind: None,
+        reason: None,
+    };
+    set_status.set(pending.to_string());
+    wasm_bindgen_futures::spawn_local(async move {
+        let _permit = permit;
+        let result = execute_dev_auth_action(&request).await;
+        if set_status.is_disposed() {
             return;
-        };
-        artifacts.set_edit_action.set(None);
-        let Some(edit) = selected_edit.get_untracked() else {
-            set_action_status.set("No selected revision. Nothing was submitted.".into());
-            return;
-        };
-        let request = SessionActionExecutionRequest {
-            wiki_id: edit.event.wiki_id.clone(),
-            kind: SessionActionKind::InlineEdit,
-            rev_id: edit.event.rev_id,
-            title: Some(edit.event.title.clone()),
-            target_user: None,
-            undo_after_rev_id: None,
-            summary: Some("SP42: inline edit".to_string()),
-            selected_text: Some(action.original_text),
-            batch_rev_ids: None,
-            replacement_text: Some(action.new_text),
-            node_locator: None,
-            concern_kind: None,
-            reason: None,
-        };
-        console::info(&format!("[SP42] inline edit on rev {}", request.rev_id));
-        set_action_status.set("Saving inline edit...".to_string());
-        wasm_bindgen_futures::spawn_local(async move {
-            match execute_dev_auth_action(&request).await {
-                Ok(response) if response.accepted => {
-                    set_action_status.set(accepted_notice(
-                        format!("Edit saved on rev {}", request.rev_id),
-                        &response.warnings,
-                    ));
-                    invalidate_current_diff(selected_edit, artifacts, request.rev_id);
+        }
+        let tag = matches!(kind, SessionActionKind::TagCitationNeeded);
+        match result {
+            Ok(response) if response.accepted => {
+                let label = if tag { "Citation needed tag" } else { "Edit" };
+                set_status.set(accepted_notice(
+                    format!("{label} saved on rev {source}"),
+                    &response.warnings,
+                ));
+                if tag {
+                    input
+                        .set_all_edits
+                        .update(|edits| edits.retain(|edit| edit.event.rev_id != source));
                 }
-                Ok(response) => set_action_status.set(format!(
-                    "Edit rejected: {}",
+                invalidate_current_diff(input.selected_edit, input.artifacts, source);
+            }
+            Ok(response) => {
+                let label = if tag { "Citation needed" } else { "Edit" };
+                set_status.set(format!(
+                    "{label} rejected: {}",
                     refusal_detail(
                         response.message.as_deref(),
                         response.api_code.as_deref(),
                         &response.warnings
                     )
-                )),
-                Err(error) => set_action_status.set(format!("Edit error: {error}")),
+                ));
             }
-        });
-    });
-}
-
-fn install_tag_action_effect(
-    selected_edit: ReadSignal<Option<QueuedEdit>>,
-    all_edits: ReadSignal<Vec<QueuedEdit>>,
-    set_all_edits: WriteSignal<Vec<QueuedEdit>>,
-    set_action_status: WriteSignal<String>,
-    artifacts: RevisionArtifactController,
-) {
-    Effect::new(move |_| {
-        let Some(action) = artifacts.tag_action.get() else {
-            return;
-        };
-        artifacts.set_tag_action.set(None);
-
-        let Some(edit) = selected_edit.get_untracked() else {
-            set_action_status.set("No selected revision. Nothing was submitted.".into());
-            return;
-        };
-
-        let request = SessionActionExecutionRequest {
-            wiki_id: edit.event.wiki_id.clone(),
-            kind: SessionActionKind::TagCitationNeeded,
-            rev_id: edit.event.rev_id,
-            title: Some(edit.event.title.clone()),
-            target_user: None,
-            undo_after_rev_id: None,
-            summary: Some("SP42: added {{refnec}}".to_string()),
-            selected_text: Some(action.text),
-            batch_rev_ids: None,
-            replacement_text: None,
-            node_locator: None,
-            concern_kind: None,
-            reason: None,
-        };
-
-        set_action_status.set("Adding citation needed...".to_string());
-        wasm_bindgen_futures::spawn_local(async move {
-            match execute_dev_auth_action(&request).await {
-                Ok(response) if response.accepted => {
-                    set_action_status.set(accepted_notice(
-                        format!("Citation needed tag saved on rev {}", request.rev_id),
-                        &response.warnings,
-                    ));
-                    let mut edits = all_edits.get_untracked();
-                    if let Some(pos) = edits
-                        .iter()
-                        .position(|edit| edit.event.rev_id == request.rev_id)
-                    {
-                        edits.remove(pos);
-                        set_all_edits.set(edits);
-                    }
-                    invalidate_current_diff(selected_edit, artifacts, request.rev_id);
-                }
-                Ok(response) => {
-                    set_action_status.set(format!(
-                        "Citation needed rejected: {}",
-                        refusal_detail(
-                            response.message.as_deref(),
-                            response.api_code.as_deref(),
-                            &response.warnings
-                        )
-                    ));
-                }
-                Err(error) => {
-                    set_action_status.set(format!("Citation error: {error}"));
-                }
+            Err(error) => {
+                let label = if tag { "Citation" } else { "Edit" };
+                set_status.set(format!("{label} error: {error}"));
             }
-        });
+        }
     });
+    true
 }
 
 fn invalidate_current_diff(

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use super::load_controller::LoadMode;
-use super::revision_artifacts::Artifact;
+use super::revision_artifacts::{Artifact, DiffAction};
 use leptos::prelude::*;
 use sp42_core::{ContentDiffReport, MediaDiffReport, QueuedEdit, SessionActionKind};
 use sp42_patrol::LiveOperatorView;
@@ -19,7 +19,7 @@ use sp42_ui::{
 
 use crate::components::action_bar::ActionBar;
 use crate::components::context_header::ContextHeader;
-use crate::components::diff_viewer::{DiffViewer, EditAction, TagAction};
+use crate::components::diff_viewer::DiffViewer;
 use crate::components::entity_diff_viewer::EntityDiffViewer;
 use crate::components::media_diff_gallery::MediaDiffGallery;
 use crate::components::queue_column::QueueColumn;
@@ -473,8 +473,7 @@ pub(super) fn DiffPane(
     selected_edit: ReadSignal<Option<QueuedEdit>>,
     content: RwSignal<Artifact<ContentDiffReport>>,
     media: RwSignal<Artifact<MediaDiffReport>>,
-    set_tag_action: WriteSignal<Option<TagAction>>,
-    set_edit_action: WriteSignal<Option<EditAction>>,
+    submit_diff: Callback<(u64, DiffAction), bool>,
 ) -> impl IntoView {
     WorkspaceMain(WorkspaceMainProps::new(ui_children(move || {
         view! {
@@ -495,14 +494,15 @@ pub(super) fn DiffPane(
                                 Artifact::Empty => None,
                             };
                             let selected = selected_edit.get();
+                            let source = selected.as_ref().map(|edit| edit.event.rev_id).unwrap_or(0);
                             view! {
                                 <DiffViewer
                                     diff=text
                                     wiki_id=selected.as_ref().map(|edit| edit.event.wiki_id.clone()).unwrap_or_default()
-                                    rev_id=selected.as_ref().map(|edit| edit.event.rev_id).unwrap_or(0)
+                                    rev_id=source
                                     old_rev_id=selected.as_ref().and_then(|edit| edit.event.old_rev_id).unwrap_or(0)
-                                    on_tag=set_tag_action
-                                    on_edit=set_edit_action
+                                    on_tag=Callback::new(move |tag| submit_diff.run((source, DiffAction::Tag(tag))))
+                                    on_edit=Callback::new(move |edit| submit_diff.run((source, DiffAction::Edit(edit))))
                                 />
                             }.into_any()
                         }}

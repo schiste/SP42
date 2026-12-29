@@ -68,10 +68,9 @@ pub fn PatrolSessionDigestPanel(report: PatrolScenarioReport) -> impl IntoView {
 
 #[must_use]
 pub fn session_digest_badges(report: &PatrolScenarioReport) -> Vec<(String, Tone)> {
-    let selected_badge = report
-        .selected
-        .as_ref()
-        .map(|selected| {
+    let selected_badge = report.selected.as_ref().map_or_else(
+        || ("no selection".to_string(), Tone::Warning),
+        |selected| {
             (
                 format!("rev {}", selected.rev_id),
                 if selected.score >= 80 {
@@ -80,8 +79,8 @@ pub fn session_digest_badges(report: &PatrolScenarioReport) -> Vec<(String, Tone
                     Tone::Success
                 },
             )
-        })
-        .unwrap_or_else(|| ("no selection".to_string(), Tone::Warning));
+        },
+    );
 
     vec![
         queue_badge(report.queue_depth),
@@ -145,18 +144,20 @@ fn section_summary(report: &PatrolScenarioReport, name: &str) -> String {
         .sections
         .iter()
         .find(|section| section.name == name)
-        .map(|section| {
-            if section.summary_lines.is_empty() {
-                format!("available={}", section.available)
-            } else {
-                format!(
-                    "available={} {}",
-                    section.available,
-                    section.summary_lines.join(" | ")
-                )
-            }
-        })
-        .unwrap_or_else(|| "missing".to_string())
+        .map_or_else(
+            || "missing".to_string(),
+            |section| {
+                if section.summary_lines.is_empty() {
+                    format!("available={}", section.available)
+                } else {
+                    format!(
+                        "available={} {}",
+                        section.available,
+                        section.summary_lines.join(" | ")
+                    )
+                }
+            },
+        )
 }
 
 #[cfg(test)]
@@ -257,7 +258,10 @@ mod tests {
             message: "selected edit is high risk".to_string(),
         };
 
-        assert_eq!(finding_summary_tone(&[finding.clone()]), Tone::Accent);
+        assert_eq!(
+            finding_summary_tone(std::slice::from_ref(&finding)),
+            Tone::Accent
+        );
         assert!(finding_summary_line(&finding).contains("high_score"));
     }
 }

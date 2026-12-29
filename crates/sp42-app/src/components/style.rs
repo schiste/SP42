@@ -6,7 +6,6 @@ use sp42_ui::ScoreTone;
 /// is implemented.
 pub fn wiki_base_url(wiki_id: &str) -> &'static str {
     match wiki_id {
-        "frwiki" => "https://fr.wikipedia.org",
         "enwiki" => "https://en.wikipedia.org",
         "dewiki" => "https://de.wikipedia.org",
         "testwiki" => "https://test.wikipedia.org",

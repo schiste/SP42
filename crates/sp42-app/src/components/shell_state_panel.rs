@@ -13,7 +13,7 @@ pub fn ShellStatePanel(model: ShellStateModel) -> impl IntoView {
     let badges = shell_state_badges(&model);
     let timeline_lines = shell_state_timeline_lines(&model);
     let panel_lines = shell_state_panel_lines(&model);
-    let notes = model.notes.clone();
+    let notes = model.notes;
     let timeline_count = model.timeline.len();
     let panel_count = model.panels.len();
     let note_count = notes.len();

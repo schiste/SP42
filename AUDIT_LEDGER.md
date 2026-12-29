@@ -21,7 +21,7 @@ Green topics go directly to a worker. For Yellow topics, scope each turn to one 
 ## Wave 3 · Domain correctness and concurrency
 
 - [ ] #1 Implicit state machines and lifecycle flags — Red · A–D verified locally, merge pending
-- [ ] #7 Error swallowing and silent failures — Green
+- [ ] #7 Error swallowing and silent failures — Green · A recorded
 - [ ] #8 Races and concurrency hazards — Red
 - [ ] #9 Duplicate business logic and semantic drift — Red
 
@@ -380,3 +380,35 @@ The checker rejected 15 sites in 0.297 s, including the related local session co
 
 - All 15 findings cleared. The lifecycle gate took 0.63 s. The workspace build, 1,302 host tests, 116 Wasm tests and strict Clippy passed. One live test remained ignored. The optimized Wasm measured 1,812,020 bytes raw and 688,417 gzip. The distribution scan passed. Local Chromium fixtures checked both themes, all three workspaces and malformed session → retry → ready.
 - Review traced the session and save response shapes, final feedback ownership, idempotent close, stale UI completions and interrupted stream writes. Replaying a filtered prefix could rewind the cursor after a smaller retry. A regression test now covers that sequence. Staged data lives in memory until commit. Recovery after process loss still depends on upstream replay and storage durability. No public route, event, storage key or response type changed.
+
+## #7 · Error swallowing and silent failures
+
+### #7 A · Discovery at `bda7b48`
+
+Paths below omit `crates/` and each crate's `src/`. Rust already denies unused must-use values and futures via workspace warnings and strict Clippy. Explicit discards, detached tasks, error-to-default conversions and logs need additional checks. This checkout has no SQL client or JavaScript promise layer in the application modules. The service worker has a separate fetch and lifecycle surface.
+
+| Location | Failure and risk | Proposed handling |
+| --- | --- | --- |
+| `sp42-server/local_env.rs:27–45,154–158,228–235`, `auth_routes.rs:430` | Unreadable credential file falls through to another identity. Failed mode changes report success. | Fall through only on missing files. Restrict a handle before writing, propagate failure and withhold paths. |
+| `sp42-server/static_assets.rs:147–166`, `runtime_adapters.rs:60–64` | Read failures become 404 and tracing may silently fail to start. | Distinguish missing assets, report failed setup. |
+| `sp42-server/wiki_reads.rs:44–48,146–194`, `revision_artifacts.rs:39–105,409–415`, `operator_live.rs:49` | Raw upstream bodies and URLs can reach public errors. Optional metadata failures vanish. | Keep status, attempts and operation, emit redacted diagnostics for optional failures. |
+| `sp42-server/main.rs:256,414–473`, `ingestion_supervisor.rs:22` | A conflict reread loses its error, a dead socket writer can leave the reader running, a dead poller can look active. | Warn without losing the conflict. Observe both socket halves and worker exits. |
+| `sp42-server/live_queue.rs:414–422,464–487`, `action_routes.rs:650–671` | Missing scores, workbenches or token failures are invisible. | Propagate score failure, warn for optional enrichment and secondary patrol. |
+| `sp42-platform/action_executor.rs:409–420` | Error body previews can be forwarded to the public ledger through `sp42-server/action_routes.rs:226–244,962–966` and `storage_routes.rs:752–754`. | Withhold body and transport details. Preserve status, API code and retry classification. |
+| `sp42-wiki/registry.rs:48–61,223–237` | Invalid local configuration looks like a valid default. | Preserve missing or empty implicit directory fallback. Report invalid files. |
+| `sp42-live/live_operator.rs:395–396,463–471` and `sp42-platform/review_workbench.rs:125–131` | Request generation failure still permits a recommendation. | Mark unavailable and retain the reason. |
+| `sp42-coordination/runtime.rs:95–293`, `state.rs:87–90` | A rejected wiki message is reported as successful. | Check before transmit and on receive, use existing invalid-frame error. |
+| `sp42-citation/citation/page.rs:266–285,820`, `verify.rs:971–978,1020–1022,1131`, `openlibrary.rs:472–479` | Optional archive, scan and vote failures are indistinguishable from absent results in diagnostics. | Log operation only. Preserve the documented degraded outcomes. |
+| `sp42-app/app.rs:165,186,215,415,428,546–549,608`, `platform/auth.rs:156`, `platform/config.rs:38` | Failed bootstrap, logout, navigation and refresh are invisible. | Inline errors, refresh only on success and report capability failures safely. |
+| `sp42-app/pages/patrol/action_controller.rs:103–129`, `revision_artifacts.rs:144,292–386`, `pages/citation.rs:681–686,797–802,915–920`, `platform/http.rs:62–67` | Empty refusals, hidden warnings, assumed patrol success and raw HTTP diagnostics. | Derive feedback from the actual outcome. Keep queue removals after acceptance only. |
+| `sp42-app/pages/patrol.rs:54–60`, `pages/patrol/view_components.rs:263–417` | Failed refresh with existing rows or missing namespace defaults is hard to see. | Keep rows and expose retry or status. |
+| `sp42-app/components/diff_viewer.rs:1180–1193`, `platform/pwa.rs:583–586`, `lib.rs:59` | Failed fragment construction can lose original text. Manifest or status publication may silently fail. | Complete construction before replacing content and diagnose failures. |
+| `sp42-cli/main.rs:2951–2959,3662`, `sp42-mcp/wikidata.rs:78–83` | Heartbeat flush errors are ignored and a broken stderr can abort work. A bridge transport error can include the URL. Label fallback loses its reason. | Check writes, retain the result of the original request, redact transport details and diagnose optional labels without changing stdout. |
+
+**Exclusions.** Coordination preview consumes a boolean for synthetic messages. Recovery of a malformed batch line's optional ID follows a reported schema error. Infallible formatting into String, unsupported browser features, local theme preference persistence, expected long-poll expiry and cancelled one-shot receivers are separate from failed business operations. Leptos handles fallible view data locally. Its error boundary cannot catch Wasm traps.
+
+The service worker at `crates/sp42-app/static/sw.js:49–54,136–215` drops four cache writes. Storage errors can turn a valid network response into an offline result, and a cached hit can outlive its refresh task. Observe the writes, tie refresh to the fetch event, and keep a valid response on cache failure. Exercise rejection paths with Node's built-in test runner.
+
+### #7 B · Failure checks
+
+The gate identified 55 sites in 0.78 s. This includes a dropped URL hash update at `sp42-app/pages/patrol/revision_artifacts.rs:413`. Synthetic failures cover discarded tasks, writes, response details, empty handlers and unchecked promises. Negative examples include an observed cache write, a propagated error and the intentional long-poll timeout. Test-only mock servers and the existing successful action preview are excluded.

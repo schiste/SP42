@@ -26,9 +26,9 @@ use crate::action_feedback::action_feedback_for_entry;
 use crate::http_errors::forbidden_error;
 use crate::runtime_adapters::BearerHttpClient;
 use crate::session_runtime::{
-    current_session_snapshot, prune_expired_sessions, require_session_csrf,
+    inspect_session, prune_expired_sessions, require_session_csrf, session_cookie_value,
 };
-use crate::state::{AppState, SessionSnapshot};
+use crate::state::{AppState, SessionSnapshot, StoredSession};
 use crate::wiki_reads::truncate_response_body;
 use crate::{capability_report_for_session, config_for_state_wiki, storage_routes};
 
@@ -43,7 +43,16 @@ pub(crate) async fn get_action_status(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Json<ActionExecutionStatusReport> {
-    Json(action_status_report(&state, &headers).await)
+    Json(
+        inspect_session(
+            &state,
+            session_cookie_value(&headers),
+            false,
+            action_status_report,
+        )
+        .await
+        .0,
+    )
 }
 
 pub(crate) async fn get_action_history(
@@ -51,7 +60,13 @@ pub(crate) async fn get_action_history(
     headers: HeaderMap,
     Query(query): Query<ActionHistoryQuery>,
 ) -> Json<ActionExecutionHistoryReport> {
-    Json(action_history_report(&state, &headers, query.limit).await)
+    Json(
+        inspect_session(&state, session_cookie_value(&headers), false, |current| {
+            action_history_report(current, query.limit)
+        })
+        .await
+        .0,
+    )
 }
 
 pub(crate) async fn post_execute_action(
@@ -299,6 +314,7 @@ pub(crate) async fn execute_session_action(
                 token,
             };
             let mut response = execute_patrol(client, config, &request).await?;
+            // serial-io: Ordered mutations stop at the first error and return the final receipt.
             for &rev_id in rest {
                 request.rev_id = rev_id;
                 response = execute_patrol(client, config, &request).await?;
@@ -751,13 +767,6 @@ impl ActionOutcome {
     }
 }
 
-struct ActionHistoryStats {
-    total_actions: usize,
-    successful_actions: usize,
-    retryable_failures: usize,
-    last_execution: Option<ActionExecutionLogEntry>,
-}
-
 async fn record_action_execution(
     state: &AppState,
     session_id: &str,
@@ -774,12 +783,10 @@ async fn record_action_execution(
     }
 }
 
-pub(crate) async fn action_status_report(
-    state: &AppState,
-    headers: &HeaderMap,
+pub(crate) fn action_status_report(
+    current: Option<(&str, &StoredSession)>,
 ) -> ActionExecutionStatusReport {
-    let current = current_session_snapshot(state, headers, false).await;
-    let Some(session) = current else {
+    let Some((id, session)) = current else {
         return ActionExecutionStatusReport {
             authenticated: false,
             session_id: None,
@@ -793,31 +800,30 @@ pub(crate) async fn action_status_report(
         };
     };
 
-    let history_summary = action_history_stats_for_session(state, &session.session_id).await;
-    let last_execution = history_summary.last_execution.clone();
-    let total_actions = history_summary.total_actions;
-    let successful_actions = history_summary.successful_actions;
-    let failed_actions = total_actions.saturating_sub(successful_actions);
+    let history = &session.action_history;
+    let total_actions = history.len();
+    let successful_actions = history.iter().filter(|entry| entry.accepted).count();
     ActionExecutionStatusReport {
         authenticated: true,
-        session_id: Some(session.session_id),
-        username: Some(session.username),
+        session_id: Some(id.to_owned()),
+        username: Some(session.username.clone()),
         total_actions,
         successful_actions,
-        failed_actions,
-        retryable_failures: history_summary.retryable_failures,
-        last_execution: last_execution.clone(),
-        shell_feedback: action_shell_feedback(total_actions, last_execution.as_ref()),
+        failed_actions: total_actions - successful_actions,
+        retryable_failures: history
+            .iter()
+            .filter(|entry| !entry.accepted && entry.retryable)
+            .count(),
+        last_execution: history.last().cloned(),
+        shell_feedback: action_shell_feedback(total_actions, history.last()),
     }
 }
 
-pub(crate) async fn action_history_report(
-    state: &AppState,
-    headers: &HeaderMap,
+pub(crate) fn action_history_report(
+    current: Option<(&str, &StoredSession)>,
     limit: Option<usize>,
 ) -> ActionExecutionHistoryReport {
-    let current = current_session_snapshot(state, headers, false).await;
-    let Some(session) = current else {
+    let Some((id, session)) = current else {
         return ActionExecutionHistoryReport {
             authenticated: false,
             session_id: None,
@@ -825,71 +831,18 @@ pub(crate) async fn action_history_report(
             entries: Vec::new(),
         };
     };
-
-    let entries = action_history_for_session(
-        state,
-        &session.session_id,
-        limit.unwrap_or(10).min(ACTION_HISTORY_LIMIT),
-    )
-    .await;
     ActionExecutionHistoryReport {
         authenticated: true,
-        session_id: Some(session.session_id),
-        username: Some(session.username),
-        entries,
-    }
-}
-
-async fn action_history_for_session(
-    state: &AppState,
-    session_id: &str,
-    limit: usize,
-) -> Vec<ActionExecutionLogEntry> {
-    let sessions = state.sessions.read().await;
-    if let Some(session) = sessions.get(session_id) {
-        session
+        session_id: Some(id.to_owned()),
+        username: Some(session.username.clone()),
+        entries: session
             .action_history
             .iter()
             .rev()
-            .take(limit)
+            .take(limit.unwrap_or(10).min(ACTION_HISTORY_LIMIT))
             .cloned()
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
+            .collect(),
     }
-}
-
-async fn action_history_stats_for_session(
-    state: &AppState,
-    session_id: &str,
-) -> ActionHistoryStats {
-    let sessions = state.sessions.read().await;
-    sessions.get(session_id).map_or(
-        ActionHistoryStats {
-            total_actions: 0,
-            successful_actions: 0,
-            retryable_failures: 0,
-            last_execution: None,
-        },
-        |session| {
-            let mut successful_actions = 0usize;
-            let mut retryable_failures = 0usize;
-            for entry in &session.action_history {
-                if entry.accepted {
-                    successful_actions = successful_actions.saturating_add(1);
-                } else if entry.retryable {
-                    retryable_failures = retryable_failures.saturating_add(1);
-                }
-            }
-
-            ActionHistoryStats {
-                total_actions: session.action_history.len(),
-                successful_actions,
-                retryable_failures,
-                last_execution: session.action_history.last().cloned(),
-            }
-        },
-    )
 }
 
 fn action_shell_feedback(

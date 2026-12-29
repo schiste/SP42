@@ -29,11 +29,11 @@ use crate::runtime_adapters::BearerHttpClient;
 use crate::runtime_status::{
     ServerHealthStatus, lock_poll, persisted_stream_status, runtime_storage_for, server_readiness,
 };
-use crate::session_runtime::current_status;
-pub(crate) use crate::state::supervisor_snapshot_for_wiki;
+use crate::session_runtime::{inspect_session, session_cookie_value, snapshot, snapshot_status};
+use crate::state::supervisor_snapshot_for_wiki;
 use crate::state::{AppState, IngestionSupervisorSnapshot};
 use crate::storage_routes::LiveOperatorPublicContextState;
-use crate::{capability_report_for_request, live_operator_backend_status, resolved_wiki_config};
+use crate::{capability_report_for_snapshot, live_operator_backend_status, resolved_wiki_config};
 
 #[derive(Debug, Default, serde::Deserialize)]
 pub(crate) struct LiveViewFilterParams {
@@ -117,21 +117,48 @@ pub(crate) struct LiveOperatorAssembly {
     pub(crate) queue_state: LiveQueueState,
     pub(crate) selected_review: SelectedReviewState,
     pub(crate) telemetry_phase_timings: Vec<LiveOperatorPhaseTiming>,
+    pub(crate) ingestion_supervisor: Option<LiveIngestionSupervisorStatus>,
 }
 
 pub(crate) async fn load_live_operator_bootstrap(
     state: &AppState,
     headers: &HeaderMap,
     wiki_id: &str,
-) -> Result<LiveOperatorBootstrap, String> {
-    Ok(LiveOperatorBootstrap {
-        config: resolved_wiki_config(state, wiki_id)?,
-        auth: current_status(state, headers, true).await,
-        action_status: action_status_report(state, headers).await,
-        action_history: action_history_report(state, headers, Some(10)).await,
-        capabilities: capability_report_for_request(state, headers, wiki_id, false).await,
-        stream_status: persisted_stream_status(state, wiki_id).await?,
-    })
+) -> Result<(LiveOperatorBootstrap, String), (axum::http::StatusCode, axum::Json<serde_json::Value>)>
+{
+    use crate::http_errors::{gateway_error, unauthorized_error};
+
+    // Keep authorization, the bearer and both action views tied to one identity.
+    let ((session, action_status, action_history), _) =
+        inspect_session(state, session_cookie_value(headers), true, |current| {
+            (
+                current.map(|(id, stored)| snapshot(id.to_owned(), stored)),
+                action_status_report(current),
+                action_history_report(current, Some(10)),
+            )
+        })
+        .await;
+    let access_token = session
+        .as_ref()
+        .map(|session| session.access_token.clone())
+        .or_else(|| state.shared_local_access_token().map(str::to_owned))
+        .ok_or_else(|| unauthorized_error("No authenticated Wikimedia session is active."))?;
+    let config = resolved_wiki_config(state, wiki_id).map_err(gateway_error)?;
+    let (capabilities, stream_status) = tokio::join!(
+        capability_report_for_snapshot(state, session.as_ref(), wiki_id, false),
+        persisted_stream_status(state, wiki_id),
+    );
+    Ok((
+        LiveOperatorBootstrap {
+            config,
+            auth: snapshot_status(state, session),
+            action_status,
+            action_history,
+            capabilities,
+            stream_status: stream_status.map_err(gateway_error)?,
+        },
+        access_token,
+    ))
 }
 
 fn apply_public_defaults_to_live_query(
@@ -375,21 +402,20 @@ pub(crate) async fn load_live_queue_state(
     config: &WikiConfig,
     client: &BearerHttpClient,
     public_context: &LiveOperatorPublicContextState,
-) -> Result<LiveQueueState, String> {
+) -> Result<(LiveQueueState, Option<LiveIngestionSupervisorStatus>), String> {
     let query = apply_public_defaults_to_live_query(filters.query(), public_context);
-    if query.can_use_supervisor_snapshot()
-        && let Some(snapshot) = supervisor_snapshot_for_wiki(state, wiki_id).await
+    let supervisor = supervisor_snapshot_for_wiki(state, wiki_id).await;
+    let status = supervisor.as_ref().map(|snapshot| snapshot.status.clone());
+    let queue = if query.can_use_supervisor_snapshot()
+        && let Some(snapshot) = supervisor
         && snapshot.status.active
     {
-        return queue_state_from_supervisor(
-            wiki_id,
-            query,
-            snapshot,
-            &config.scoring,
-            public_context,
-        );
-    }
-    queue_state_from_recentchanges(state, wiki_id, query, config, client, public_context).await
+        queue_state_from_supervisor(wiki_id, query, snapshot, &config.scoring, public_context)?
+    } else {
+        queue_state_from_recentchanges(state, wiki_id, query, config, client, public_context)
+            .await?
+    };
+    Ok((queue, status))
 }
 
 async fn selected_liftwing_risk(

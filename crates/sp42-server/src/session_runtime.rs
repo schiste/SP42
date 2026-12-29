@@ -311,20 +311,34 @@ pub(crate) async fn session_snapshot_and_count(
     session_id: Option<String>,
     touch: bool,
 ) -> (Option<SessionSnapshot>, usize) {
+    inspect_session(state, session_id, touch, |current| {
+        current.map(|(id, stored)| snapshot(id.to_owned(), stored))
+    })
+    .await
+}
+
+/// Project related values under one lock, without carrying the lock into I/O.
+pub(crate) async fn inspect_session<T>(
+    state: &AppState,
+    session_id: Option<String>,
+    touch: bool,
+    project: impl FnOnce(Option<(&str, &StoredSession)>) -> T,
+) -> (T, usize) {
     let mut sessions = state.sessions.write().await;
     let now = state.clock.now_ms();
     prune_expired_sessions(&mut sessions, now);
-    let current = session_id.and_then(|id| {
-        let session = sessions.get_mut(&id)?;
+    let count = sessions.len();
+    let current = session_id.as_deref().and_then(|id| {
+        let session = sessions.get_mut(id)?;
         if touch {
             session.last_seen_at_ms = now;
         }
-        Some(snapshot(id, session))
+        Some((id, &*session))
     });
-    (current, sessions.len())
+    (project(current), count)
 }
 
-fn snapshot(session_id: String, session: &StoredSession) -> SessionSnapshot {
+pub(crate) fn snapshot(session_id: String, session: &StoredSession) -> SessionSnapshot {
     SessionSnapshot {
         session_id,
         username: session.username.clone(),

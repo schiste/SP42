@@ -29,7 +29,7 @@ Green topics go directly to a worker. For Yellow topics, scope each turn to one 
 
 - [ ] #2 Memory leaks and resource cleanup — Yellow · A–D verified locally, merge pending
 - [ ] #3 Data fetching, I/O cascades and sequential async work — Yellow · A–D verified locally, merge pending
-- [ ] #6 Over-fetching and payload bloat — Green
+- [ ] #6 Over-fetching and payload bloat — Green · A recorded
 - [ ] #10 CPU hotspots and render thrashing — Yellow
 - [ ] #15 Cache invalidation, stampedes and memory bounds — Yellow
 
@@ -574,3 +574,30 @@ There is no SQL ORM in these request paths. Count network calls instead. Exclusi
 The final rule found 23 sites on the original tree and zero after remediation (0.13 s). The old bundle stalled at one diagnostic in the Chrome barrier test. The new bundle reached all four endpoints before any response. Nine CLI endpoints overlap with stdin held open. The profile, storage, revision and citation tests check call counts, overlap, single-slot scheduling and fallback order. All 1,370 host and 148 Wasm tests passed, with one credentialed live integration ignored. Workspace build, Clippy, service worker, security and static checks passed.
 
 The first release exceeded the gzip limit by 868 bytes. Replacing the prefetch scheduler with two workers left only 79 bytes of headroom. Starting Binaryen at `-O1` before function merging and the final `-Oz` reduced the same input from 1,788,008 raw / 720,817 gzip bytes to 1,554,835 / 655,052. No ceilings changed. All 33 generated exports and 170 imports matched. Chromium passed overlapping reads, mount teardown, authentication races, retry and all workspace tabs at both screen sizes. Diff review covered stable error priority, stale panel completion, request cancellation, public contracts, ordered writes and the intentional removal of the standard-input dependency for `preview server-report`.
+
+## Wave 4 · #6 · Payload size and projection
+
+### A · Discovery at `ee4d0d0`
+
+Paths relative to `crates/`. No SQL, ORM, GraphQL fragments or SSR hydration scripts were found. Test real byte boundaries, retained collection sizes and remote request counts. Do not silently truncate any published list.
+
+| Site | Defect and risk | Proposed fix |
+| --- | --- | --- |
+| `sp42-fetch/src/client.rs:231–279`, `sp42-server/src/runtime_adapters.rs:49–53,115–132`, `wiki_reads.rs:53,160` | Only guarded source fetches enforce declared and streamed byte limits. Auth, Citoid and wiki adapters can buffer and copy arbitrary bodies. | Reuse a checked collector, preserve status handling, never retry uncertain writes. |
+| `sp42-cli/src/bridge.rs:47`, `main.rs:2818,2879,2921,3002,3065,3125,3133,3381` | Unbounded bridge JSON, including nine simultaneous report responses. | Bound successful and refusal bodies before typed decoding. Retain the report's complete JSON representation. |
+| `sp42-server/src/revision_artifacts.rs:109–160,250–325,370` | Cold media and text requests also enrich entity labels. | Defer enrichment until the content report needs it, keep label failure fallback. |
+| `sp42-server/src/coordination.rs:187–193,285–300`, `live_queue.rs:299–303,384,410,931`, `state.rs:37`, `runtime_status.rs:293` | Count-only reads build whole rooms. Ranking duplicates events just to retain a cursor. Filtered reads and status clone supervisor queues. | Count by reference, materialize only selected room details, separate status and continuation from event ownership. |
+| `sp42-server/src/action_routes.rs:172,741,763,858`, `action_feedback.rs:36`, `wiki_reads.rs:113` | Raw preview text can reflect upstream credentials. | Limit the UTF-8 work and protect sensitive fields without changing preview keys. |
+| `sp42-app/src/platform/http.rs:182–194`, `platform/runtime.rs:94` | Unbounded successful and failed fetch buffering. | Bound actual bytes, cancel excess reads and preserve status and 401 handling. |
+| `sp42-app/src/pages/patrol/load_controller.rs:164–192`, `pages/patrol.rs:108,130`, `patrol/view_components.rs:167,287,543`, `patrol/action_controller.rs:113` | The merged queue and cached diffs remain in full view copies. | Retain only consumed view fields. Borrow totals and identity. |
+| `sp42-app/src/pages/article.rs:23,94,135–150,278,306`, `pages/citation.rs:187,249–274,322,424` | Full inventories and evidence copied repeatedly for truncated previews or sorting. | Project inventory totals and visible prefixes, move findings into presentation groups. |
+| `sp42-app/src/platform/debug.rs:92–108,132–151,191`, `platform/auth.rs:387–425`, `pages/citation/repair.rs:91–96` | Generic JSON intermediates and unused proposal fields. | Decode only needed fields where partial decoding preserves boundary validation. |
+| `sp42-app/src/pages/patrol/eventstream_controller.rs:31–45`, `patrol/queue_controller.rs:27–74`, `platform/eventstream.rs:81–146`, `components/diff_viewer.rs:489,546,609` | Duplicate event data, eager highlights for collapsed hunks. | Borrow queue and stream fields, delay presentation work until expansion. Recheck render costs in #10. |
+| `sp42-citation/src/citation/verify.rs:691–712,775–799,1215–1224`, `page/sources.rs:182–206`, `page.rs:779–783`, `search_inside.rs:424–440` | Unused page audit votes retained, full source converted into characters for a 700-character excerpt, matches cloned before truncation to eight. | Keep votes for standalone results. Use UTF-8 windows and limit after filtering but before cloning. |
+| `sp42-platform/src/wikibase.rs:597–638,713–772`, `sp42-mcp/src/wikidata.rs:56–68` | Main slot text copied from JSON. A single statement lookup hydrates unrelated entity details. | Move slot text and select requested claim data locally. Keep required reference snaks and fallback labels. |
+
+Exclude bounded history, normalized queue limits, explicit complete inspection and review APIs, required full write inputs, intentional hover prefetch and consumed recent-change properties. Adding mandatory pagination or changing the Wikidata response flavor would break contracts.
+
+### B · Regression gate
+
+`scripts/check-payloads.py` found 31 sites in 0.19 s, including two more view copies in `components/patrol_scenario_panel.rs:21` and `components/patrol_session_digest_panel.rs:16` and an event clone in `sp42-server/src/ingestion_supervisor.rs:242`. Synthetic unbounded ORM, SQL, response, collection and view examples failed. Projected and bounded cases passed.

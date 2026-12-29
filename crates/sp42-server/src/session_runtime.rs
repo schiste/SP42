@@ -132,8 +132,8 @@ pub(crate) async fn auth_session_view(
             username: Some(session.username),
             scopes: session.scopes,
             expires_at_ms: Some(session.expires_at_ms),
-            upstream_access_expires_at_ms: sessions_upstream_access_expiry(state, headers).await,
-            refresh_available: FlagState::from(sessions_refresh_available(state, headers).await),
+            upstream_access_expires_at_ms: session.upstream_access_expires_at_ms,
+            refresh_available: FlagState::from(session.refresh_available),
             bridge_mode: session.bridge_mode,
             csrf_token: Some(session.csrf_token),
             local_token_available: FlagState::from(state.shared_local_access_token().is_some()),
@@ -302,16 +302,26 @@ pub(crate) async fn current_session_snapshot(
     headers: &HeaderMap,
     touch: bool,
 ) -> Option<SessionSnapshot> {
-    let session_id = session_cookie_value(headers)?;
-    let mut sessions = state.sessions.write().await;
-    let current_time_ms = state.clock.now_ms();
-    prune_expired_sessions(&mut sessions, current_time_ms);
-    let session = sessions.get_mut(&session_id)?;
-    if touch {
-        session.last_seen_at_ms = current_time_ms;
-    }
+    let id = session_cookie_value(headers)?;
+    session_snapshot_and_count(state, Some(id), touch).await.0
+}
 
-    Some(snapshot(session_id, session))
+pub(crate) async fn session_snapshot_and_count(
+    state: &AppState,
+    session_id: Option<String>,
+    touch: bool,
+) -> (Option<SessionSnapshot>, usize) {
+    let mut sessions = state.sessions.write().await;
+    let now = state.clock.now_ms();
+    prune_expired_sessions(&mut sessions, now);
+    let current = session_id.and_then(|id| {
+        let session = sessions.get_mut(&id)?;
+        if touch {
+            session.last_seen_at_ms = now;
+        }
+        Some(snapshot(id, session))
+    });
+    (current, sessions.len())
 }
 
 fn snapshot(session_id: String, session: &StoredSession) -> SessionSnapshot {
@@ -320,32 +330,15 @@ fn snapshot(session_id: String, session: &StoredSession) -> SessionSnapshot {
         username: session.username.clone(),
         scopes: session.scopes.clone(),
         expires_at_ms: session.expires_at_ms(),
+        upstream_access_expires_at_ms: session.upstream_access_expires_at_ms,
+        refresh_available: session
+            .refresh_token
+            .as_ref()
+            .is_some_and(|token| !token.is_empty()),
         access_token: session.access_token.clone(),
         bridge_mode: session.bridge_mode.clone(),
         csrf_token: session.csrf_token.clone(),
     }
-}
-
-pub(crate) async fn sessions_upstream_access_expiry(
-    state: &AppState,
-    headers: &HeaderMap,
-) -> Option<i64> {
-    let session_id = session_cookie_value(headers)?;
-    let sessions = state.sessions.read().await;
-    sessions
-        .get(&session_id)
-        .and_then(|session| session.upstream_access_expires_at_ms)
-}
-
-pub(crate) async fn sessions_refresh_available(state: &AppState, headers: &HeaderMap) -> bool {
-    let Some(session_id) = session_cookie_value(headers) else {
-        return false;
-    };
-    let sessions = state.sessions.read().await;
-    sessions
-        .get(&session_id)
-        .and_then(|session| session.refresh_token.as_ref())
-        .is_some_and(|token| !token.is_empty())
 }
 
 pub(crate) async fn current_status(
@@ -353,7 +346,14 @@ pub(crate) async fn current_status(
     headers: &HeaderMap,
     touch: bool,
 ) -> DevAuthSessionStatus {
-    match current_session_snapshot(state, headers, touch).await {
+    snapshot_status(state, current_session_snapshot(state, headers, touch).await)
+}
+
+pub(crate) fn snapshot_status(
+    state: &AppState,
+    session: Option<SessionSnapshot>,
+) -> DevAuthSessionStatus {
+    match session {
         Some(session) => DevAuthSessionStatus {
             authenticated: true,
             username: Some(session.username),

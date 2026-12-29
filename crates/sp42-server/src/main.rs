@@ -824,23 +824,21 @@ async fn capability_report_for_request(
     wiki_id: &str,
     force_refresh: bool,
 ) -> DevAuthCapabilityReport {
-    if let Some(session) = current_session_snapshot(state, headers, true).await {
-        return capability_report_for_subject(
-            state,
-            CapabilityProbeSubject::Session(&session),
-            wiki_id,
-            force_refresh,
-        )
-        .await;
-    }
+    let session = current_session_snapshot(state, headers, true).await;
+    capability_report_for_snapshot(state, session.as_ref(), wiki_id, force_refresh).await
+}
 
-    capability_report_for_subject(
-        state,
+async fn capability_report_for_snapshot(
+    state: &AppState,
+    session: Option<&SessionSnapshot>,
+    wiki_id: &str,
+    force_refresh: bool,
+) -> DevAuthCapabilityReport {
+    let subject = session.map_or(
         CapabilityProbeSubject::LocalToken,
-        wiki_id,
-        force_refresh,
-    )
-    .await
+        CapabilityProbeSubject::Session,
+    );
+    capability_report_for_subject(state, subject, wiki_id, force_refresh).await
 }
 
 async fn cached_capability_report_for_subject(

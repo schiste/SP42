@@ -500,6 +500,7 @@ async fn session_observe_touch_and_expire_use_the_same_upstream_deadline() {
     let upstream = created + 300_000;
     state.clock = Arc::new(sp42_types::FixedClock::new(created));
     let mut session = test_session("Reviewer", "test-token", created);
+    session.refresh_token = Some("refresh".into());
     session.upstream_access_expires_at_ms = Some(upstream);
     let id = install_session(&state, None, session)
         .await
@@ -512,6 +513,9 @@ async fn session_observe_touch_and_expire_use_the_same_upstream_deadline() {
             .expect("cookie"),
     );
     state.clock = Arc::new(sp42_types::FixedClock::new(created + 1_000));
+    let view = crate::session_runtime::auth_session_view(&state, &headers, false).await;
+    assert!(view.refresh_available.is_enabled());
+    assert_eq!(view.upstream_access_expires_at_ms, Some(upstream));
     let observed = crate::session_runtime::current_status(&state, &headers, false).await;
     assert_eq!(observed.expires_at_ms, Some(upstream));
     assert_eq!(state.sessions.read().await[&id].last_seen_at_ms, created);
@@ -1491,7 +1495,18 @@ async fn operator_readiness_route_is_available() {
 
 #[tokio::test]
 async fn operator_report_route_is_available() {
-    let router = build_router(test_state());
+    #[derive(Debug, Default)]
+    struct SnapshotCounter(AtomicU64);
+    impl Clock for SnapshotCounter {
+        fn now_ms(&self) -> i64 {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            1_000
+        }
+    }
+    let mut state = test_state();
+    let counter = Arc::new(SnapshotCounter::default());
+    state.coordination = CoordinationRegistry::new(counter.clone());
+    let router = build_router(state);
     let response = router
         .oneshot(
             Request::builder()
@@ -1511,6 +1526,17 @@ async fn operator_report_route_is_available() {
     let report: OperatorReport =
         serde_json::from_slice(&body).expect("operator report should parse");
 
+    assert_eq!(counter.0.load(Ordering::SeqCst), 1, "one room snapshot");
+    assert_eq!(report.readiness.uptime_ms, report.runtime.uptime_ms);
+    assert_eq!(
+        report.runtime.coordination,
+        report.debug_summary.coordination
+    );
+    assert_eq!(report.readiness.auth, report.runtime.auth);
+    assert_eq!(
+        report.runtime.capabilities,
+        report.debug_summary.capabilities
+    );
     assert_eq!(report.project, sp42_core::branding::PROJECT_NAME);
     assert_eq!(
         report.endpoints.len(),

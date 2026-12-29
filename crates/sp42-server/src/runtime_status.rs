@@ -24,9 +24,11 @@ use crate::coordination::{
 };
 use crate::endpoint_manifest::{OperatorEndpointDescriptor, operator_endpoint_manifest};
 pub(crate) use crate::session_runtime::DevAuthBootstrapStatus;
-use crate::session_runtime::{bootstrap_status, current_status, prune_expired_sessions};
+use crate::session_runtime::{
+    bootstrap_status, session_cookie_value, session_snapshot_and_count, snapshot_status,
+};
 use crate::state::{AppState, supervisor_snapshot_for_wiki};
-use crate::{cache_is_fresh, capability_report_for_request, resolved_wiki_config};
+use crate::{cache_is_fresh, capability_report_for_snapshot, resolved_wiki_config};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CapabilityProbeHint {
@@ -104,7 +106,8 @@ pub(crate) async fn get_debug_summary(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Json<ServerDebugSummary> {
-    Json(server_debug_summary(&state, &headers).await)
+    let (readiness, capabilities) = diagnostic_snapshot(&state, &headers).await;
+    Json(server_debug_summary(&readiness, capabilities))
 }
 
 pub(crate) async fn get_operator_readiness(
@@ -125,7 +128,8 @@ pub(crate) async fn get_runtime_debug(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Json<RuntimeDebugStatus> {
-    Json(runtime_debug(&state, &headers).await)
+    let (readiness, capabilities) = diagnostic_snapshot(&state, &headers).await;
+    Json(runtime_debug(&readiness, capabilities))
 }
 
 pub(crate) async fn get_operator_runtime(
@@ -147,35 +151,69 @@ pub(crate) async fn get_healthz(State(state): State<AppState>) -> Json<ServerHea
     Json(server_readiness(&state, &HeaderMap::new()).await)
 }
 
-pub(crate) async fn server_debug_summary(
+async fn diagnostic_snapshot(
     state: &AppState,
     headers: &HeaderMap,
-) -> ServerDebugSummary {
-    let default_wiki_id = state.default_wiki_id();
-    let auth = current_status(state, headers, true).await;
-    let oauth = state.local_oauth.status();
-    let capabilities = capability_report_for_request(state, headers, default_wiki_id, false).await;
-    ServerDebugSummary {
-        project: sp42_core::branding::PROJECT_NAME.to_string(),
-        auth,
-        oauth,
+) -> (ServerHealthStatus, DevAuthCapabilityReport) {
+    let wiki_id = state.default_wiki_id();
+    let (session, count) =
+        session_snapshot_and_count(state, session_cookie_value(headers), true).await;
+    let (capabilities, coordination) = tokio::join!(
+        capability_report_for_snapshot(state, session.as_ref(), wiki_id, false),
+        state.coordination.snapshot(),
+    );
+    // A successful probe may itself have populated the cache.
+    let cache = capability_cache_status(state, wiki_id).await;
+    let auth = snapshot_status(state, session);
+    (
+        readiness_from_snapshot(state, auth, count, cache, coordination),
         capabilities,
-        coordination: state.coordination.snapshot().await,
+    )
+}
+
+fn server_debug_summary(
+    readiness: &ServerHealthStatus,
+    capabilities: DevAuthCapabilityReport,
+) -> ServerDebugSummary {
+    ServerDebugSummary {
+        project: readiness.project.clone(),
+        auth: readiness.auth.clone(),
+        oauth: readiness.oauth.clone(),
+        capabilities,
+        coordination: readiness.coordination.clone(),
     }
 }
 
 pub(crate) async fn server_readiness(state: &AppState, headers: &HeaderMap) -> ServerHealthStatus {
+    // Health checks observe the session without touching it or probing Wikimedia.
+    let ((session, count), cache, coordination) = tokio::join!(
+        session_snapshot_and_count(state, session_cookie_value(headers), false),
+        capability_cache_status(state, state.default_wiki_id()),
+        state.coordination.snapshot(),
+    );
+    readiness_from_snapshot(
+        state,
+        snapshot_status(state, session),
+        count,
+        cache,
+        coordination,
+    )
+}
+
+pub(crate) fn readiness_from_snapshot(
+    state: &AppState,
+    auth: DevAuthSessionStatus,
+    session_count: usize,
+    capability_cache: CapabilityCacheStatus,
+    coordination_snapshot: CoordinationSnapshot,
+) -> ServerHealthStatus {
     let default_wiki_id = state.default_wiki_id();
-    let auth = current_status(state, headers, false).await;
     let bootstrap = bootstrap_status(state, &auth);
     let capability_probe = CapabilityProbeHint {
         wiki_id: default_wiki_id.to_string(),
         endpoint: route_contracts::dev_auth_capabilities_path(default_wiki_id),
         available: state.shared_local_access_token().is_some(),
     };
-    let capability_cache = capability_cache_status(state, default_wiki_id).await;
-    let session_count = session_count(state).await;
-    let coordination_snapshot = state.coordination.snapshot().await;
     let coordination_room_count = coordination_snapshot.rooms.len();
     let mut readiness_issues = Vec::new();
     let session_ready = auth.authenticated;
@@ -209,34 +247,30 @@ pub(crate) async fn server_readiness(state: &AppState, headers: &HeaderMap) -> S
     }
 }
 
-pub(crate) async fn runtime_debug(state: &AppState, headers: &HeaderMap) -> RuntimeDebugStatus {
-    let default_wiki_id = state.default_wiki_id();
-    let auth = current_status(state, headers, true).await;
-    let bootstrap = bootstrap_status(state, &auth);
-    let capabilities = capability_report_for_request(state, headers, default_wiki_id, false).await;
-    let capability_cache = capability_cache_status(state, default_wiki_id).await;
-    let coordination = state.coordination.snapshot().await;
-
+fn runtime_debug(
+    readiness: &ServerHealthStatus,
+    capabilities: DevAuthCapabilityReport,
+) -> RuntimeDebugStatus {
     RuntimeDebugStatus {
-        project: sp42_core::branding::PROJECT_NAME.to_string(),
-        uptime_ms: uptime_ms(&state.started_at),
-        session_count: session_count(state).await,
-        coordination_room_count: coordination.rooms.len(),
-        bootstrap,
-        auth,
-        oauth: state.local_oauth.status(),
+        project: readiness.project.clone(),
+        uptime_ms: readiness.uptime_ms,
+        session_count: readiness.session_count,
+        coordination_room_count: readiness.coordination_room_count,
+        bootstrap: readiness.bootstrap.clone(),
+        auth: readiness.auth.clone(),
+        oauth: readiness.oauth.clone(),
         capabilities,
-        capability_cache,
-        operator_report_path: route_contracts::OPERATOR_REPORT_PATH.to_string(),
-        coordination,
+        capability_cache: readiness.capability_cache.clone(),
+        operator_report_path: readiness.operator_report_path.clone(),
+        coordination: readiness.coordination.clone(),
     }
 }
 
 pub(crate) async fn operator_report(state: &AppState, headers: &HeaderMap) -> OperatorReport {
-    let readiness = server_readiness(state, headers).await;
-    let runtime = runtime_debug(state, headers).await;
+    let (readiness, capabilities) = diagnostic_snapshot(state, headers).await;
+    let runtime = runtime_debug(&readiness, capabilities.clone());
     let bootstrap = readiness.bootstrap.clone();
-    let debug_summary = server_debug_summary(state, headers).await;
+    let debug_summary = server_debug_summary(&readiness, capabilities);
 
     OperatorReport {
         project: sp42_core::branding::PROJECT_NAME.to_string(),
@@ -294,15 +328,12 @@ pub(crate) async fn operator_runtime_inspection(
         },
         format!("recentchanges.rccontinue.{wiki_id}"),
     );
-    backlog
-        .initialize()
-        .await
-        .map_err(|_| "backlog runtime init failed".to_owned())?;
-    let backlog_status = backlog.status();
     let stream_checkpoint_key = format!("stream.last_event_id.{wiki_id}");
-    let stream_last_event_id = storage
-        .get(&stream_checkpoint_key)
-        .await
+    let (initialized, stream) =
+        tokio::join!(backlog.initialize(), storage.get(&stream_checkpoint_key));
+    initialized.map_err(|_| "backlog runtime init failed".to_owned())?;
+    let backlog_status = backlog.status();
+    let stream_last_event_id = stream
         .map_err(|_| "stream checkpoint read failed".to_owned())?
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         .filter(|value| !value.trim().is_empty());
@@ -349,12 +380,6 @@ pub(crate) async fn persisted_stream_status(
     })
 }
 
-pub(crate) async fn session_count(state: &AppState) -> usize {
-    let mut sessions = state.sessions.write().await;
-    prune_expired_sessions(&mut sessions, state.clock.now_ms());
-    sessions.len()
-}
-
 pub(crate) async fn capability_cache_status(
     state: &AppState,
     wiki_id: &str,
@@ -368,12 +393,13 @@ pub(crate) async fn capability_cache_status(
             wiki_id: None,
         };
     };
-    let age_ms = state.clock.now_ms().saturating_sub(cache.fetched_at_ms);
+    let now = state.clock.now_ms();
+    let age_ms = now.saturating_sub(cache.fetched_at_ms);
     let valid =
         cache.report.wiki_id == wiki_id && cache.report.checked && cache.report.error.is_none();
     CapabilityCacheStatus {
         present: valid,
-        fresh: valid && cache_is_fresh(cache, state.clock.now_ms()),
+        fresh: valid && cache_is_fresh(cache, now),
         age_ms: Some(u64::try_from(age_ms).unwrap_or(u64::MAX)),
         wiki_id: Some(cache.report.wiki_id.clone()),
     }

@@ -27,7 +27,7 @@ Green topics go directly to a worker. For Yellow topics, scope each turn to one 
 
 ## Wave 4 · Latency, CPU and memory
 
-- [ ] #2 Memory leaks and resource cleanup — Yellow
+- [ ] #2 Memory leaks and resource cleanup — Yellow · A recorded
 - [ ] #3 Data fetching, I/O cascades and sequential async work — Yellow
 - [ ] #6 Over-fetching and payload bloat — Green
 - [ ] #10 CPU hotspots and render thrashing — Yellow
@@ -503,3 +503,24 @@ A real loopback check showed a second form of drift in `cli/main.rs:1733,1741,26
 - Patrol keyboard and toolbar decisions use the same revision. Filter tests exercise all four flag combinations plus reserved delimiters through Axum. Numeric names, IPv6, temporary users and additions now produce the correct quick signals. Browser reads, inputs, selection and status displays share the relevant adapters. A checked heading parser handles all-equals rows. Summary builders count generated records independently of quoted newlines in CSV.
 - The 34 policy findings and four executor findings are clear. jscpd measured 66 pairs and 1.29% duplicated production lines in 0.65 s including the policy scan. Independent UI prop declarations, report shapes and fixture data remain separate. The benchmark excludes tests. The CLI integration fixture exercises real sockets.
 - Passed 1,347 host and 134 Wasm tests with one live test ignored. Current Chromium passed session races, retry and workspace smoke tests. Release size was 1,765,024 raw and 711,049 gzip bytes. Diff review checked route-specific error codes, authorization timing, cancellation, selection and explicit revision precedence.
+
+## #2 A · Resource lifetimes
+
+Snapshot `a4ba9ae`. Each directory was inspected separately. Paths are relative to the named crate. Keep command futures and poll subscriptions scoped, close transports on the last owner, and do not cancel submitted writes on view changes.
+
+| Module and location | Resource at risk | Target |
+|---|---|---|
+| `sp42-server/src/main.rs:366–380`, `ingestion_supervisor.rs:21–34,61–70` | Termination signals interrupt HTTP writes and poll workers. | Install signal receivers before announcing readiness. Stop intake, notify workers and sockets, wait for a bounded drain and surface failures. |
+| `sp42-server/src/main.rs:450–525`, `coordination.rs:130–160,361–370` | A stalled socket or cancellation before disconnect can prevent room eviction. | Bound sends, track liveness and release a per-connection registration even on cancellation. |
+| `sp42-server/src/tests.rs:114–120,3927`, `citation_routes.rs:549`, `parsoid_editor.rs:622` | Test credentials and detached mock listeners outlive their fixtures. | Scoped directory and task owners, release on failure too. |
+| `sp42-desktop/src-tauri/src/desktop.rs:121–124,155–160,180–203` | Confirmed termination leaves the child and stdin in state. A vetoable exit request kills a running backend. | Retire the matching generation only, stop on final exit and startup failure. Test delayed termination, duplicate stop and cancelled exit. |
+| `sp42-app/src/platform/runtime.rs:219–228,280–286,323–325,347–353,490–545`, `platform/eventstream.rs:120–122` | Dropping a clone closes the shared connection. Closing JS transports with handlers still attached risks use of freed callbacks. | Last-owner lease, unregister before close even on reconnect. Check pending event queues for bounds. |
+| `sp42-app/src/platform/runtime.rs:24–77` | Dropping a GET receiver leaves its network task running through body decode. | Check cancellation before dispatch and race it through body consumption. Keep writes independent. |
+| `sp42-app/src/platform/pwa.rs:618–628,699–706`, `app.rs:107–117,183–191`, `platform/http.rs:18–28` | Listeners can leak even on failed registration. Unauthorized and visibility callbacks can target a disposed owner. | Retain exact event handles. Revoke the current callback by identity and remove on cleanup. |
+| `sp42-app/src/lib.rs:26–41,57–58,81,89`, `main.rs:3` | Either entry can mount and forget a root. Diagnostic startup work is detached. | Idempotent startup, own the unmount handle, scope bootstrap. Preserve both exported paths. |
+
+Reviewed the CLI heartbeat and intentional repeating long poll, fetch timeouts, shared UI and MCP. No extra long-lived listener or unowned file handle found there. Declarative events, scoped request futures and lock sidecars are intentional. The revision caches at `sp42-server/src/revision_artifacts.rs:189,248,270,328` and `sp42-app/src/pages/patrol/revision_artifacts.rs:71,119,294` belong to #15. Also carry the review registry at `sp42-server/src/review_routes.rs:163,456` into that retention review. Pending feedback and explicit reopen rules cannot be lost to eviction.
+
+### #2 B · Resource check
+
+The first production and fixture scan reported 23 sites in 0.38 s. Injected missing observer, Blob, callback and listener teardown, raw pipe use and ungraceful server startup all failed. The static check detects obvious missing cleanup in each adapter. Runtime tests must verify exact handle identity and ordering.

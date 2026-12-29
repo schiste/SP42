@@ -29,6 +29,7 @@ pub struct BrowserAuthPreview {
     pub notes: Vec<String>,
 }
 
+#[must_use]
 pub fn preview_browser_auth() -> BrowserAuthPreview {
     let mut preview = BrowserAuthPreview {
         redirect_uri: String::new(),
@@ -139,6 +140,11 @@ fn default_logout_path() -> String {
 }
 
 /// Fetch the current Wikimedia OAuth session and capture its CSRF token.
+///
+/// # Errors
+///
+/// Returns an error if the session changes during the lookup, the request fails,
+/// or the server returns an invalid session.
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_auth_session() -> Result<AuthSession, String> {
     let probe = Probe::start()?;
@@ -176,6 +182,11 @@ pub(crate) fn try_begin_login(login_path: &str, next: &str) -> Result<(), &'stat
 /// Local-dev onboarding: write the entered Wikimedia credentials into
 /// `.env.wikimedia.local` via the local-only server endpoint. Returns the file
 /// name written. Empty fields are ignored server-side; takes effect on restart.
+///
+/// # Errors
+///
+/// Returns an error if the request fails or the server does not confirm the save
+/// with a nonempty file name.
 #[cfg(target_arch = "wasm32")]
 pub async fn save_local_credentials(
     access_token: &str,
@@ -213,6 +224,10 @@ fn parse_credential_save(bytes: &[u8]) -> Result<String, String> {
 }
 
 /// Log out of the Wikimedia OAuth session (CSRF-guarded) and drop the token.
+///
+/// # Errors
+///
+/// Returns an error if another session change is pending or the logout request fails.
 #[cfg(target_arch = "wasm32")]
 pub async fn logout() -> Result<(), String> {
     let change = SessionChange::begin()?;
@@ -226,6 +241,12 @@ pub async fn logout() -> Result<(), String> {
     Ok(())
 }
 
+/// Read the developer bridge session status.
+///
+/// # Errors
+///
+/// Returns an error on a conflicting session change, a failed request or an
+/// invalid bridge session response.
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_dev_auth_session_status() -> Result<DevAuthSessionStatus, String> {
     let probe = Probe::start()?;
@@ -239,6 +260,12 @@ pub async fn fetch_dev_auth_session_status() -> Result<DevAuthSessionStatus, Str
     Ok(status)
 }
 
+/// Read the bridge configuration and session available for local sign-in.
+///
+/// # Errors
+///
+/// Returns an error on a conflicting session change, a failed request or an
+/// invalid bootstrap response.
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_dev_auth_bootstrap_status() -> Result<DevAuthBootstrapStatus, String> {
     let probe = Probe::start()?;
@@ -263,6 +290,12 @@ pub(crate) async fn bootstrap_local_session() -> Result<DevAuthSessionStatus, St
     .await
 }
 
+/// Start a developer session with the supplied bridge settings.
+///
+/// # Errors
+///
+/// Returns an error if another session change is pending, the request cannot
+/// be encoded or sent, or the bridge fails to return a valid session status.
 #[cfg(target_arch = "wasm32")]
 pub async fn bootstrap_dev_auth_session(
     request: &DevAuthBootstrapRequest,
@@ -280,6 +313,12 @@ pub async fn bootstrap_dev_auth_session(
     Ok(status)
 }
 
+/// Submit one action and return the bridge receipt.
+///
+/// # Errors
+///
+/// Returns an error if encoding, submitting or decoding the action fails. A
+/// valid receipt can still describe a refused action.
 #[cfg(target_arch = "wasm32")]
 pub async fn execute_dev_auth_action(
     request: &SessionActionExecutionRequest,
@@ -294,6 +333,11 @@ pub async fn execute_dev_auth_action(
     serde_json::from_slice(&bytes).map_err(|error| error.to_string())
 }
 
+/// Read the bridge's current action execution status.
+///
+/// # Errors
+///
+/// Returns an error if the request fails or the status report cannot be parsed.
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_dev_auth_action_status() -> Result<ActionExecutionStatusReport, String> {
     let bytes = get_bytes(
@@ -304,6 +348,11 @@ pub async fn fetch_dev_auth_action_status() -> Result<ActionExecutionStatusRepor
     parse_action_execution_status(&bytes).map_err(|error| error.to_string())
 }
 
+/// Request up to the specified number of recent actions, with a minimum limit of one.
+///
+/// # Errors
+///
+/// Returns an error if the request fails or the action history is malformed.
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_dev_auth_action_history(
     limit: usize,
@@ -319,6 +368,12 @@ pub async fn fetch_dev_auth_action_history(
     parse_action_execution_history(&bytes).map_err(|error| error.to_string())
 }
 
+/// Clear the developer session and return the updated session status.
+///
+/// # Errors
+///
+/// Returns an error if a session change is already pending, the clear request
+/// fails or the returned session status is invalid.
 #[cfg(target_arch = "wasm32")]
 pub async fn clear_dev_auth_session() -> Result<DevAuthSessionStatus, String> {
     let change = SessionChange::begin()?;

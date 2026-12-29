@@ -9,21 +9,11 @@ use super::{
 };
 
 /// Filter parameters sent as query string to `/operator/live/{wiki_id}`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PatrolFilterParams {
     pub query: LiveOperatorQuery,
     pub selected_index: Option<usize>,
     pub group_edits: bool,
-}
-
-impl Default for PatrolFilterParams {
-    fn default() -> Self {
-        Self {
-            query: LiveOperatorQuery::default(),
-            selected_index: None,
-            group_edits: false,
-        }
-    }
 }
 
 impl PatrolFilterParams {
@@ -37,6 +27,11 @@ impl PatrolFilterParams {
     }
 }
 
+/// Fetch the live queue with the requested filters and selection.
+///
+/// # Errors
+///
+/// Returns an error if the request fails or the operator view cannot be decoded.
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_live_operator_view(
     wiki_id: &str,
@@ -56,6 +51,10 @@ pub async fn fetch_live_operator_view(
 /// the patrol filter UI shows the namespaces the server actually uses for an
 /// unfiltered query — configured wikis differ from the universal default. Codex
 /// review #90.
+///
+/// # Errors
+///
+/// Returns an error if the request fails or the namespace list is missing or malformed.
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_wiki_namespace_defaults(wiki_id: &str) -> Result<Vec<i32>, String> {
     let bytes = get_bytes(
@@ -76,6 +75,11 @@ fn parse_namespace_defaults(bytes: &[u8]) -> Result<Vec<i32>, String> {
         .map_err(|error| format!("parse wiki namespace defaults: {error}"))
 }
 
+/// Fetch the text diff for a revision pair, if available.
+///
+/// # Errors
+///
+/// Returns an error on request failure or a malformed diff response.
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_diff(
     wiki_id: &str,
@@ -86,6 +90,11 @@ pub async fn fetch_diff(
     get_json(&url, "fetch diff", Some("parse diff")).await
 }
 
+/// Fetch a content-specific comparison, if available.
+///
+/// # Errors
+///
+/// Returns an error if the request fails or the comparison cannot be decoded.
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_content_diff(
     wiki_id: &str,
@@ -96,6 +105,11 @@ pub async fn fetch_content_diff(
     get_json(&url, "fetch content diff", Some("parse content diff")).await
 }
 
+/// Fetch the media changes for a revision pair, if available.
+///
+/// # Errors
+///
+/// Returns an error if the request fails or the media report is malformed.
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_media_diff(
     wiki_id: &str,
@@ -106,6 +120,11 @@ pub async fn fetch_media_diff(
     get_json(&url, "fetch media diff", Some("parse media diff")).await
 }
 
+/// Fetch a rendered preview of one hunk, if available.
+///
+/// # Errors
+///
+/// Returns an error if the request fails or the preview cannot be decoded.
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_rendered_hunk(
     wiki_id: &str,

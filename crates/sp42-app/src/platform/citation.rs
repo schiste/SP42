@@ -17,6 +17,11 @@ use sp42_core::PageVerificationRequest;
 /// The `/dev/citation/verify-page` route is session+CSRF gated; `post_query_bytes`
 /// already attaches the remembered CSRF token and includes credentials, so the
 /// call rides the app's established bridge session.
+///
+/// # Errors
+///
+/// Returns an error if the verification request cannot be encoded, the server
+/// rejects the request, or the page report cannot be read or decoded.
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_page_report(
     wiki_id: &str,

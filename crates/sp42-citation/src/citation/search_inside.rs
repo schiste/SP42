@@ -427,6 +427,7 @@ pub(super) async fn prepare_for_page<C: HttpClient + ?Sized>(
                 .matches
                 .iter()
                 .filter(|entry| entry.page == Some(page))
+                .take(MAX_SNIPPET_MATCHES)
                 .cloned()
                 .collect()
         })
@@ -616,6 +617,33 @@ mod tests {
         assert_eq!(body.matches[0].page, Some(42));
         assert!(body.text.contains("good and loving"));
         assert_eq!(body.page_of_passage(Some("good and loving")), Some(42));
+    }
+
+    #[test]
+    fn a_late_cited_page_keeps_its_first_eight_hits() {
+        let hits: Vec<_> = (0..1000)
+            .map(|i| {
+                serde_json::json!({
+                    "text": format!("hit {i}"),
+                    "par": [{"page": if i < 980 { 7 } else { 42 }}],
+                })
+            })
+            .collect();
+        let search = serde_json::json!({"indexed": true, "matches": hits});
+        let client = StubHttpClient::new([Ok(ok(ITEM_METADATA)), Ok(ok(&search.to_string()))]);
+        let prep = block_on(prepare_book_grounding(
+            &client,
+            "matilda00dahl",
+            "Matilda",
+            Some("42"),
+        ));
+        let BookGroundingPreparation::Body(body) = prep else {
+            panic!("expected cited snippets");
+        };
+        assert!(body.cited_page_hit);
+        assert_eq!(body.matches.len(), 8);
+        assert_eq!(body.matches[0].text, "hit 980");
+        assert_eq!(body.matches[7].text, "hit 987");
     }
 
     #[test]

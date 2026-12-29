@@ -17,10 +17,9 @@ use crate::citation::search_inside::{
 };
 use crate::citation::verdict::{CitationVerdict, SupportLevel};
 use crate::citation::verify::{
-    BookScanProvenance, CitationFinding, CitationVerificationRequest, FetchedSource,
-    SourceProvenance, SourceUnavailableReason, VerificationOutcome, VerifyOptions,
+    BookScanProvenance, CitationFinding, CitationVerificationRequest, FetchedSource, Projection,
+    SourceProvenance, SourceUnavailableReason, VerificationOutcome, Verifier, VerifyOptions,
     book_scan_unavailable_outcome, book_searched_not_supported_outcome, sha256_hex,
-    verify_citation_use_site,
 };
 use crate::errors::CitationVerificationError;
 use sources::Sources;
@@ -255,9 +254,16 @@ where
     S: std::hash::BuildHasher,
 {
     let body = bodies.get(us.request.source_url.as_str());
-    Sources::new(fetch_client, model_client, clock, panel, options)
-        .verify(us, body)
-        .await
+    Sources::new(
+        fetch_client,
+        model_client,
+        clock,
+        panel,
+        options,
+        Projection::Audit,
+    )
+    .verify(us, body)
+    .await
 }
 
 /// Tally the page-level summary counts from the verified findings. The
@@ -419,15 +425,19 @@ where
         raw_html: None,
         book_snippet: true,
     });
-    match verify_citation_use_site(
+    match Verifier::new(
         fetch_client,
         model_client,
         clock,
         panel,
+        Projection::Finding,
+    )
+    .verify(
         &request,
         Some(&site.context),
         site.use_site_ordinal,
-        opts,
+        &opts,
+        opts.prefetched.as_ref(),
     )
     .await
     {
@@ -749,7 +759,14 @@ where
     }
     .clamp(1, 3)
     .min(book_use_sites.len());
-    let sources = Sources::new(fetch_client, model_client, clock, panel, &options);
+    let sources = Sources::new(
+        fetch_client,
+        model_client,
+        clock,
+        panel,
+        &options,
+        Projection::Finding,
+    );
     let book_reads = BookReads {
         client: fetch_client,
         identifiers: PageLookups::default(),
@@ -777,7 +794,7 @@ where
     let mut findings = Vec::new();
     for (ref_id, block_ordinal, outcome) in results {
         match outcome {
-            Ok(o) => findings.push(o.finding),
+            Ok(finding) => findings.push(finding),
             Err(error) => extraction_failures.push(BlockFailure {
                 block_ordinal,
                 reason: format!("verify failed for {ref_id}: {error}"),
@@ -1773,6 +1790,48 @@ mod orchestrator_tests {
             report.stats.use_sites_verified, 2,
             "use_sites_verified should count 2 use-sites"
         );
+    }
+
+    #[test]
+    fn page_projection_keeps_the_finding_and_standalone_verification_keeps_votes() {
+        let mut extract = two_use_sites_same_url();
+        extract.use_sites.truncate(1);
+        let site = extract.use_sites[0].clone();
+        let http =
+            CountingClient::new((0..3).map(|_| Ok(response(&"Cats purr and sleep. ".repeat(20)))));
+        let model = StubModelClient::new(
+            (0..3).map(|_| Ok(completion(r#"{"verdict":"SUPPORTED","quote":"Cats purr"}"#))),
+        );
+        let clock = FixedClock::new(0);
+        let panel = [model_ref()];
+        let options = VerifyOptions::default();
+        let (_, _, standalone) = futures::executor::block_on(verify_one_use_site(
+            &http,
+            &model,
+            &clock,
+            &panel,
+            site.clone(),
+            &HashMap::new(),
+            &options,
+        ));
+        let standalone = standalone.unwrap();
+        assert_eq!(standalone.votes.len(), 1);
+        let projected = Sources::new(&http, &model, &clock, &panel, &options, Projection::Finding);
+        let (_, _, result) = futures::executor::block_on(projected.verify(site, None));
+        let result = result.unwrap();
+        assert!(result.votes.is_empty());
+        assert_eq!(result.finding, standalone.finding);
+        let report = futures::executor::block_on(verify_page(
+            &http,
+            &model,
+            &clock,
+            &panel,
+            &page(),
+            extract,
+            options,
+            2,
+        ));
+        assert_eq!(report.findings, [standalone.finding]);
     }
 
     #[test]

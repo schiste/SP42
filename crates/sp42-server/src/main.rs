@@ -253,7 +253,12 @@ async fn current_storage_document_on_conflict(
     config: &WikiConfig,
     title: &str,
 ) -> Option<WikiStorageLoadedDocument> {
-    load_wiki_storage_document(client, config, title).await.ok()
+    if let Ok(current) = load_wiki_storage_document(client, config, title).await {
+        Some(current)
+    } else {
+        warn!(wiki_id = %config.wiki_id, "conflict reread failed, omitting current document");
+        None
+    }
 }
 
 async fn wiki_storage_save_error_response(
@@ -286,7 +291,7 @@ async fn wiki_storage_save_error_response(
 
 #[tokio::main]
 async fn main() -> Result<(), std::io::Error> {
-    init_tracing();
+    init_tracing()?;
     let deployment = DeploymentConfig::load().map_err(io::Error::other)?;
     let wiki_registry = WikiRegistry::load().map_err(io::Error::other)?;
     let settings =
@@ -333,14 +338,18 @@ async fn main() -> Result<(), std::io::Error> {
         next_client_id: Arc::new(AtomicU64::new(1)),
         started_at: Instant::now(),
     };
-    ingestion_supervisor::spawn_ingestion_supervisors(
-        &state,
+    let supervisors = ingestion_supervisor::run_ingestion_supervisors(
+        state.clone(),
         settings.supervisor_wikis,
         settings.poll_ms,
     );
-    let router = build_router(state);
-
-    axum::serve(listener, router).await
+    let server = axum::serve(listener, build_router(state)).into_future();
+    tokio::pin!(server);
+    tokio::select! {
+        result = &mut server => result,
+        // Pollers are optional. A disabled or stopped set leaves on-demand reads available.
+        () = supervisors => server.await,
+    }
 }
 
 async fn authenticated_wiki_context(
@@ -411,8 +420,7 @@ async fn handle_socket(socket: WebSocket, wiki_id: String, actor: Option<String>
     let mut subscriber = state.coordination.subscribe(&wiki_id).await;
     let (mut sender, mut receiver) = socket.split();
 
-    let log_wiki_id = wiki_id.clone();
-    let send_task = tokio::spawn(async move {
+    let send_frames = async {
         loop {
             let envelope = match subscriber.recv().await {
                 Ok(envelope) => envelope,
@@ -422,7 +430,7 @@ async fn handle_socket(socket: WebSocket, wiki_id: String, actor: Option<String>
                 // silently stop delivering to an otherwise-open socket).
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                     warn!(
-                        wiki_id = %log_wiki_id,
+                        wiki_id = %wiki_id,
                         client_id,
                         skipped,
                         "coordination subscriber lagged; resyncing to live"
@@ -441,36 +449,43 @@ async fn handle_socket(socket: WebSocket, wiki_id: String, actor: Option<String>
                 .await
                 .is_err()
             {
+                warn!(wiki_id = %wiki_id, client_id, "coordination socket send failed");
                 break;
             }
         }
-    });
+    };
 
-    while let Some(message_result) = receiver.next().await {
-        let Ok(message) = message_result else {
-            break;
-        };
+    let receive_frames = async {
+        while let Some(message_result) = receiver.next().await {
+            let Ok(message) = message_result else {
+                warn!(wiki_id = %wiki_id, client_id, "coordination socket read failed");
+                break;
+            };
 
-        let payload = match message {
-            Message::Binary(bytes) => bytes.to_vec(),
-            Message::Text(text) => text.as_str().as_bytes().to_vec(),
-            Message::Close(_) => break,
-            Message::Ping(_) | Message::Pong(_) => continue,
-        };
-        state
-            .coordination
-            .publish_as(
-                &wiki_id,
-                CoordinationEnvelope {
-                    sender_id: client_id,
-                    payload,
-                },
-                actor.as_deref(),
-            )
-            .await;
+            let payload = match message {
+                Message::Binary(bytes) => bytes.to_vec(),
+                Message::Text(text) => text.as_str().as_bytes().to_vec(),
+                Message::Close(_) => break,
+                Message::Ping(_) | Message::Pong(_) => continue,
+            };
+            state
+                .coordination
+                .publish_as(
+                    &wiki_id,
+                    CoordinationEnvelope {
+                        sender_id: client_id,
+                        payload,
+                    },
+                    actor.as_deref(),
+                )
+                .await;
+        }
+    };
+    // End both halves together, even if the peer stops reading while still sending.
+    tokio::select! {
+        () = send_frames => (),
+        () = receive_frames => (),
     }
-
-    send_task.abort();
     state.coordination.disconnect_client(&wiki_id).await;
 }
 

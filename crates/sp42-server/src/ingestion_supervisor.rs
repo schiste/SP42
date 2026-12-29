@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use sp42_core::{QueuedEdit, WikiConfig, build_ranked_queue};
@@ -12,16 +13,43 @@ use crate::runtime_adapters::BearerHttpClient;
 use crate::runtime_status::{persisted_stream_status, runtime_storage_for};
 use crate::state::{AppState, IngestionSupervisorSnapshot};
 
-pub(crate) fn spawn_ingestion_supervisors(
-    state: &AppState,
+pub(crate) async fn run_ingestion_supervisors(
+    state: AppState,
     wiki_ids: Vec<String>,
     poll_interval_ms: u64,
 ) {
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut wikis = HashMap::new();
     for wiki_id in wiki_ids {
-        let state_clone = state.clone();
-        tokio::spawn(async move {
-            run_ingestion_supervisor_for_wiki(state_clone, wiki_id, poll_interval_ms).await;
-        });
+        let handle = tasks.spawn(run_ingestion_supervisor_for_wiki(
+            state.clone(),
+            wiki_id.clone(),
+            poll_interval_ms,
+        ));
+        wikis.insert(handle.id(), wiki_id);
+    }
+
+    // Dropping the set with the HTTP server cancels its workers. An earlier
+    // worker exit must never leave a stale active queue serving that wiki.
+    while let Some(result) = tasks.join_next_with_id().await {
+        let (id, panicked) = match result {
+            Ok((id, ())) => (id, false),
+            Err(error) => (error.id(), error.is_panic()),
+        };
+        let wiki_id = &wikis[&id];
+        tracing::error!(wiki_id = %wiki_id, panicked, "ingestion worker exited, reverting to on-demand reads");
+        let mut guard = state.ingestion_supervisor.write().await;
+        let previous = guard.get(wiki_id);
+        let inactive = supervisor_inactive_snapshot(
+            wiki_id,
+            poll_interval_ms,
+            previous.map_or(0, |snapshot| snapshot.status.run_count),
+            state.clock.now_ms(),
+            previous.and_then(|snapshot| snapshot.status.last_success_at_ms),
+            "Ingestion worker stopped.".into(),
+            "Falling back to on-demand reads.".into(),
+        );
+        guard.insert(wiki_id.clone(), inactive);
     }
 }
 
@@ -129,7 +157,14 @@ pub(crate) async fn supervisor_snapshot_iteration(
             previous_run_count,
             started_at_ms,
             previous_success,
-            error.to_string(),
+            match error {
+                sp42_core::BacklogRuntimeError::RecentChanges(_) => {
+                    "Recent changes poll failed.".into()
+                }
+                sp42_core::BacklogRuntimeError::Storage(_) => {
+                    "Ingestion checkpoint or queue processing failed.".into()
+                }
+            },
             "Supervisor poll failed; request path will continue to fall back.".to_string(),
         ),
     }

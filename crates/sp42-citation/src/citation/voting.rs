@@ -120,22 +120,10 @@ pub fn n_class_vote(verdicts: &[Verdict]) -> Option<NClassVote> {
     for &verdict in verdicts {
         counts[verdict_index(verdict)] += 1;
     }
-    let max_count = counts.iter().copied().max().unwrap_or(0);
-
-    let mut winner: Option<Verdict> = None;
-    for candidate in Verdict::ALL {
-        if counts[verdict_index(candidate)] != max_count {
-            continue;
-        }
-        match winner {
-            None => winner = Some(candidate),
-            Some(current) if tiebreaker_rank(candidate) > tiebreaker_rank(current) => {
-                winner = Some(candidate);
-            }
-            Some(_) => {}
-        }
-    }
-    let winner = winner?;
+    let winner = Verdict::ALL
+        .into_iter()
+        .max_by_key(|&candidate| (counts[verdict_index(candidate)], tiebreaker_rank(candidate)))?;
+    let max_count = counts[verdict_index(winner)];
 
     Some(NClassVote {
         winner,
@@ -178,6 +166,13 @@ pub fn binary_vote(verdicts: &[Verdict]) -> Option<BinaryVote> {
 mod tests {
     use super::{PanelAgreement, binary_vote, n_class_vote};
     use crate::citation::verdict::Verdict;
+
+    #[test]
+    fn four_way_tie_uses_skeptical_rank_without_inflating_agreement() {
+        let vote = n_class_vote(&Verdict::ALL).expect("one vote per class");
+        assert_eq!(vote.winner, Verdict::Partial);
+        assert_eq!(vote.agreement, PanelAgreement::new(4, 1));
+    }
 
     #[test]
     fn unanimous_panel_has_full_agreement() {

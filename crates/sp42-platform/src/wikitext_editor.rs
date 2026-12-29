@@ -143,10 +143,10 @@ impl BookIdentifier {
                     && (bytes[9].is_ascii_digit() || bytes[9] == b'X')
                     && bytes
                         .iter()
-                        .enumerate()
-                        .map(|(i, b)| {
+                        .zip((1..=10_u32).rev())
+                        .map(|(b, weight)| {
                             let value = if *b == b'X' { 10 } else { u32::from(b - b'0') };
-                            (10 - u32::try_from(i).unwrap_or(0)) * value
+                            weight * value
                         })
                         .sum::<u32>()
                         % 11
@@ -857,7 +857,9 @@ mod tests {
             BookIdentifier::isbn("0-8044-2957-x"),
             Some(BookIdentifier::Isbn("080442957X".to_string()))
         );
+        assert!(BookIdentifier::isbn("0306406152").is_some());
         // Bad checksum, wrong length, and garbage all yield no identifier.
+        assert_eq!(BookIdentifier::isbn("0306406153"), None);
         assert_eq!(BookIdentifier::isbn("978-0-14-032872-2"), None);
         assert_eq!(BookIdentifier::isbn("12345"), None);
         assert_eq!(BookIdentifier::isbn("not-an-isbn"), None);

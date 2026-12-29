@@ -84,6 +84,7 @@ fn test_wikitext_editor() -> std::sync::Arc<dyn sp42_core::WikitextEditor> {
 fn test_state() -> AppState {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     AppState {
+        operations: Arc::default(),
         capability_cache: Arc::new(tokio::sync::RwLock::new(None)),
         sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         pending_oauth_logins: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -1171,6 +1172,7 @@ async fn healthz_reports_ready_when_local_token_is_loaded() {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
 
     let state = AppState {
+        operations: Arc::default(),
         capability_cache: Arc::new(tokio::sync::RwLock::new(None)),
         sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         pending_oauth_logins: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -1681,6 +1683,7 @@ async fn capability_route_uses_injected_targets() {
     let (profile_base, server) = mock_capability_server().await;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let state = AppState {
+        operations: Arc::default(),
         capability_cache: Arc::new(tokio::sync::RwLock::new(None)),
         sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         pending_oauth_logins: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -1752,6 +1755,7 @@ async fn live_operator_route_returns_canonical_operator_contract() {
     let runtime_root = unique_test_temp_path("sp42-live-operator-runtime");
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let state = AppState {
+        operations: Arc::default(),
         capability_cache: Arc::new(tokio::sync::RwLock::new(None)),
         sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         pending_oauth_logins: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -1846,6 +1850,7 @@ async fn live_operator_route_surfaces_cached_backlog_state() {
     let runtime_root = unique_test_temp_path("sp42-live-operator-runtime-persist");
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let state = AppState {
+        operations: Arc::default(),
         capability_cache: Arc::new(tokio::sync::RwLock::new(None)),
         sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         pending_oauth_logins: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -2067,6 +2072,7 @@ async fn logical_storage_document_route_resolves_profile_page() {
     let (profile_base, server) = mock_capability_server().await;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let state = AppState {
+        operations: Arc::default(),
         capability_cache: Arc::new(tokio::sync::RwLock::new(None)),
         sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         pending_oauth_logins: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -2151,6 +2157,7 @@ async fn public_storage_document_route_returns_typed_preferences() {
     let (profile_base, server) = mock_capability_server().await;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let state = AppState {
+        operations: Arc::default(),
         capability_cache: Arc::new(tokio::sync::RwLock::new(None)),
         sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         pending_oauth_logins: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -2241,6 +2248,7 @@ async fn bootstrap_derives_username_and_scopes_from_validated_token() {
     let (profile_base, server) = mock_capability_server().await;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let state = AppState {
+        operations: Arc::default(),
         capability_cache: Arc::new(tokio::sync::RwLock::new(None)),
         sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         pending_oauth_logins: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -4538,6 +4546,62 @@ async fn review_test_router() -> (Router, String) {
         build_router(state),
         format!("{SESSION_COOKIE_NAME}=review-agent"),
     )
+}
+
+#[tokio::test]
+async fn ten_review_opens_queue_by_canonical_title_before_resolving_latest() {
+    use sp42_core::routes::DEV_REVIEW_OPEN_PATH;
+    use tokio::sync::Notify;
+
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let request_started = started.clone();
+    let resume = release.clone();
+    let mock = Router::new().fallback(move || {
+        let request_started = request_started.clone();
+        let resume = resume.clone();
+        async move {
+            request_started.notify_one();
+            resume.notified().await;
+            Json(serde_json::json!({"query":{"pages":[{"revisions":[{"revid":42}]}]}}))
+        }
+    });
+    let (base, server) = spawn_test_server(mock).await;
+    let mut state = test_state();
+    state.capability_targets.api_url = Some(format!("{base}/w/api.php"));
+    state.sessions.write().await.insert(
+        "agent".into(),
+        test_session("Reviewer", "fixture", now_ms()),
+    );
+    let router = build_router(state.clone());
+    let cookie = session_cookie_header("agent");
+    let latest = serde_json::json!({"wiki_id":"frwiki","target":"Page_name","rev_id":0});
+    let first = post_review_json(router.clone(), &cookie, DEV_REVIEW_OPEN_PATH, &latest);
+    tokio::pin!(first);
+    tokio::select! {
+        () = started.notified() => (),
+        result = &mut first => panic!("latest open finished prematurely: {:?}", result.0),
+    }
+    let opens = (1..=9)
+        .map(|rev_id| serde_json::json!({"wiki_id":"frwiki","target":"Page name","rev_id":rev_id}))
+        .collect::<Vec<_>>();
+    let rest = futures::future::join_all(
+        opens
+            .iter()
+            .map(|body| post_review_json(router.clone(), &cookie, DEV_REVIEW_OPEN_PATH, body)),
+    );
+    tokio::pin!(rest);
+    assert!(futures::poll!(&mut rest).is_pending());
+    assert!(state.review_sessions.read().await.is_empty());
+    release.notify_one();
+    assert_eq!(first.await.1["session"]["rev_id"], 42);
+    for (status, _) in rest.await {
+        assert_eq!(status, StatusCode::OK);
+    }
+    let sessions = state.review_sessions.read().await;
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions.values().next().expect("opened").session.rev_id, 9);
+    server.abort();
 }
 
 #[tokio::test]

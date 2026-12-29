@@ -278,14 +278,12 @@ impl WikitextEditor for ParsoidWikitextEditor {
         replacement_wikitext: &str,
     ) -> Result<WikitextEditOutcome, WikitextEditorError> {
         let client = editor_client(config)?;
-        let revision = client
-            .get_revision(&page.title, page.rev_id)
-            .await
-            .map_err(map_parsoid_error)?;
-        let fragment = client
-            .transform_to_html(replacement_wikitext)
-            .await
-            .map_err(map_parsoid_error)?;
+        let (revision, fragment) = tokio::join!(
+            client.get_revision(&page.title, page.rev_id),
+            client.transform_to_html(replacement_wikitext),
+        );
+        let revision = revision.map_err(map_parsoid_error)?;
+        let fragment = fragment.map_err(map_parsoid_error)?;
         match apply_revision_edit(revision, locator, &EditRequest::Replace { fragment })? {
             AppliedEdit::Refused(refusal) => Ok(WikitextEditOutcome::Refused(refusal)),
             AppliedEdit::Edited(edited) => {
@@ -562,12 +560,20 @@ mod tests {
     }
 
     async fn spawn_mock_parsoid(missing_revision: bool) -> MockParsoid {
+        mock_parsoid(missing_revision, None).await
+    }
+
+    async fn mock_parsoid(
+        missing_revision: bool,
+        preparation: Option<Arc<tokio::sync::Barrier>>,
+    ) -> MockParsoid {
         let revision_requests = Arc::new(AtomicUsize::new(0));
         let transform_bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
         let revision_counter = revision_requests.clone();
         let recorded_bodies = transform_bodies.clone();
         let handler = move |request: axum::extract::Request| {
             let revision_counter = revision_counter.clone();
+            let preparation = preparation.clone();
             let recorded_bodies = recorded_bodies.clone();
             async move {
                 let path = request.uri().path().to_string();
@@ -584,6 +590,9 @@ mod tests {
                         .status(200)
                         .body(axum::body::Body::from("CANNED WIKITEXT OUTPUT"))
                         .expect("mock response should build");
+                }
+                if let Some(barrier) = preparation {
+                    barrier.wait().await;
                 }
                 if path.contains("/transform/wikitext/to/html") {
                     return axum::response::Response::builder()
@@ -861,7 +870,7 @@ mod tests {
 
     #[tokio::test]
     async fn replace_reference_round_trips_through_parsoid() {
-        let mock = spawn_mock_parsoid(false).await;
+        let mock = mock_parsoid(false, Some(Arc::new(tokio::sync::Barrier::new(2)))).await;
         let editor = super::ParsoidWikitextEditor::new();
         let config = config_with_parsoid(&mock.base_url);
         let locator = WikitextNodeLocator {
@@ -869,10 +878,13 @@ mod tests {
             ordinal: 1,
             expected_text: "Plain text citation B".to_string(),
         };
-        let outcome = editor
-            .replace_node(&config, &fixture_page(), &locator, "Replaced citation text")
-            .await
-            .expect("parsoid round trip should succeed");
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            editor.replace_node(&config, &fixture_page(), &locator, "Replaced citation text"),
+        )
+        .await
+        .expect("revision and fragment preparation must overlap")
+        .expect("parsoid round trip should succeed");
         assert_eq!(
             outcome,
             WikitextEditOutcome::Applied {

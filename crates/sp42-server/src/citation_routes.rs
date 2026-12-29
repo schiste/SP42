@@ -5,6 +5,7 @@
 //! sequential Citoid fetch (1 req/s etiquette), and the route glue. Citoid
 //! failures decline the affected reference; they never fail the response.
 
+use std::collections::{HashMap, hash_map::Entry};
 use std::time::Duration;
 
 use sp42_core::{
@@ -79,6 +80,7 @@ async fn fetch_page_metadata(
     urls: Vec<String>,
 ) -> std::collections::HashMap<String, CitoidMetadata> {
     let mut metadata = std::collections::HashMap::new();
+    // serial-io: Space distinct Citoid lookups by the required one-second pause.
     for (index, url) in urls.iter().enumerate() {
         if index > 0 {
             tokio::time::sleep(CITOID_PACE).await;
@@ -119,21 +121,30 @@ pub(crate) async fn collect_bare_url_proposals(
         .map_err(|error| action_error_from_editor(&error))?;
 
     let mut response = BareUrlProposalsResponse::default();
-    for (index, reference) in bare_url_references(&descriptors).into_iter().enumerate() {
-        if let Some(duration) = pacing.filter(|_| index > 0) {
-            tokio::time::sleep(duration).await;
-        }
-        let raw = client.lookup(&reference.url).await;
-        let metadata = raw
-            .as_ref()
-            .and_then(|object| build_citoid_header(object, &reference.url));
-        let language = raw.as_ref().and_then(citoid_language);
-        match render_bare_url_citation(
-            &template,
-            metadata.as_ref(),
-            language.as_deref(),
-            access_date_iso,
-        ) {
+    let mut outcomes = HashMap::new();
+    for reference in bare_url_references(&descriptors) {
+        let first = outcomes.is_empty();
+        let outcome = match outcomes.entry(reference.url.clone()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                // serial-io: Pace distinct Citoid calls only, including failed lookups.
+                if let Some(duration) = pacing.filter(|_| !first) {
+                    tokio::time::sleep(duration).await;
+                }
+                let raw = client.lookup(&reference.url).await;
+                let metadata = raw
+                    .as_ref()
+                    .and_then(|object| build_citoid_header(object, &reference.url));
+                let language = raw.as_ref().and_then(citoid_language);
+                entry.insert(render_bare_url_citation(
+                    &template,
+                    metadata.as_ref(),
+                    language.as_deref(),
+                    access_date_iso,
+                ))
+            }
+        };
+        match outcome.clone() {
             BareUrlOutcome::Proposed {
                 replacement_wikitext,
             } => {
@@ -636,8 +647,8 @@ mod tests {
         );
         assert_eq!(
             citoid.requests.load(Ordering::SeqCst),
-            2,
-            "one fetch per bare reference"
+            1,
+            "one fetch per distinct URL"
         );
     }
 
@@ -656,6 +667,7 @@ mod tests {
             vec![
                 reference("https://ok.example/a"),
                 reference("https://fail.example/b"),
+                reference("https://fail.example/b"),
             ],
             String::new(),
         );
@@ -673,7 +685,17 @@ mod tests {
 
         assert_eq!(response.proposals.len(), 1);
         assert_eq!(response.proposals[0].locator.ordinal, 0);
-        assert_eq!(response.declined.len(), 1);
+        assert_eq!(
+            citoid.requests.load(Ordering::SeqCst),
+            2,
+            "one hit and one miss"
+        );
+        assert_eq!(response.declined.len(), 2);
+        assert_eq!(response.declined[1].ordinal, 2);
+        assert_eq!(
+            response.declined[1].reason,
+            BareUrlDeclineReason::MetadataUnavailable
+        );
         assert_eq!(response.declined[0].ordinal, 1);
         assert_eq!(response.declined[0].url, "https://fail.example/b");
         assert_eq!(

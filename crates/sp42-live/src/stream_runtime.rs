@@ -1,6 +1,9 @@
 //! Shared stream runtime around `EventSource` checkpointing and ingestion.
 
+mod batch;
+
 use crate::stream_ingestor::StreamIngestor;
+use batch::{Boundary, PendingBatch};
 use serde::{Deserialize, Serialize};
 use sp42_platform::{EditEvent, StreamRuntimeError, WikiConfig};
 use sp42_types::{EventSource, Storage, StorageError};
@@ -21,6 +24,7 @@ pub struct StreamRuntime<E, S> {
     event_source: E,
     storage: S,
     ingestor: StreamIngestor,
+    pending: PendingBatch,
     checkpoint_key: String,
     last_event_id: Option<String>,
     delivered_events: u64,
@@ -54,6 +58,7 @@ where
             event_source,
             storage,
             ingestor,
+            pending: PendingBatch::default(),
             checkpoint_key,
             last_event_id: None,
             delivered_events: 0,
@@ -84,24 +89,7 @@ where
     /// Returns [`StreamRuntimeError`] when the event source fails, cursor
     /// persistence fails, or the event payload is not valid recentchange JSON.
     pub async fn next_actionable_event(&mut self) -> Result<Option<EditEvent>, StreamRuntimeError> {
-        loop {
-            let Some(event) = self.event_source.next_event().await? else {
-                return Ok(None);
-            };
-
-            if let Some(edit) = self.ingestor.ingest(&event.data)? {
-                if let Some(id) = event.id.as_deref() {
-                    self.store_checkpoint(id).await?;
-                }
-                self.delivered_events = self.delivered_events.saturating_add(1);
-                return Ok(Some(edit));
-            }
-
-            if let Some(id) = event.id.as_deref() {
-                self.store_checkpoint(id).await?;
-            }
-            self.filtered_events = self.filtered_events.saturating_add(1);
-        }
+        Ok(self.drain_actionable_events(1).await?.pop())
     }
 
     /// Reconnect the underlying event source from the latest persisted cursor.
@@ -117,6 +105,7 @@ where
         };
 
         self.event_source.reconnect(checkpoint.clone()).await?;
+        self.pending.on_reconnect();
         self.reconnect_attempts = self.reconnect_attempts.saturating_add(1);
         self.last_event_id = checkpoint;
         Ok(())
@@ -164,7 +153,9 @@ where
         self.last_event_id.as_deref()
     }
 
-    /// Drain up to `limit` actionable events from the source.
+    /// Drain up to `limit` actionable events from the source. Commit one
+    /// checkpoint at the limit or end of input. A failed or cancelled drain
+    /// retains staged edits for the next read, even if its limit is smaller.
     ///
     /// # Errors
     ///
@@ -174,24 +165,30 @@ where
         &mut self,
         limit: usize,
     ) -> Result<Vec<EditEvent>, StreamRuntimeError> {
-        let mut events = Vec::new();
-
-        while events.len() < limit {
-            match self.next_actionable_event().await? {
-                Some(event) => events.push(event),
-                None => break,
+        let boundary = loop {
+            if self.pending.len() >= limit {
+                break Boundary::Limit(limit);
             }
+            let Some(event) = self.event_source.next_event().await? else {
+                break Boundary::Exhausted;
+            };
+            let edit = self.ingestor.ingest(&event.data)?;
+            self.pending.stage(event.id, edit);
+        };
+
+        if let Some(cursor) = self.pending.cursor(boundary) {
+            self.storage
+                .set(self.checkpoint_key.clone(), cursor.as_bytes().to_vec())
+                .await?;
+            self.last_event_id = Some(cursor.to_owned());
         }
 
+        let (events, filtered) = self.pending.commit(boundary);
+        self.filtered_events = self.filtered_events.saturating_add(filtered);
+        self.delivered_events = self
+            .delivered_events
+            .saturating_add(u64::try_from(events.len()).unwrap_or(u64::MAX));
         Ok(events)
-    }
-
-    async fn store_checkpoint(&mut self, event_id: &str) -> Result<(), StreamRuntimeError> {
-        self.storage
-            .set(self.checkpoint_key.clone(), event_id.as_bytes().to_vec())
-            .await?;
-        self.last_event_id = Some(event_id.to_string());
-        Ok(())
     }
 }
 
@@ -205,6 +202,9 @@ fn decode_checkpoint(value: Option<Vec<u8>>) -> Result<Option<String>, StreamRun
         None => Ok(None),
     }
 }
+
+#[cfg(test)]
+mod batch_tests;
 
 #[cfg(test)]
 mod tests {

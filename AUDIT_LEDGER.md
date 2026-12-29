@@ -14,7 +14,7 @@ Green topics go directly to a worker. For Yellow topics, scope each turn to one 
 ## Wave 2 · Trust and architectural boundaries
 
 - [ ] #11 Configuration hygiene and secret isolation — Green · A–D verified locally for host and browser, Tauri CI and merge pending
-- [ ] #5 Type safety and boundary validation — Green · A recorded
+- [ ] #5 Type safety and boundary validation — Green · A–D verified locally, merge pending
 - [ ] #12 Redundant defensive checks — Green
 - [ ] #14 Architectural layer violations — Red
 
@@ -248,3 +248,17 @@ Preserve zero as the documented latest-revision sentinel where supported. Exclud
 ### #5 B · Regression checks
 
 - The boundary scan reproduced 11 violations in 0.23 s. It detects unchecked integer casts, premature float narrowing, untyped browser responses in the affected adapters, raw JavaScript parsing, MediaWiki page array pointer shortcuts and actor rewrite fallbacks. Fixtures include malformed and permitted forms. Unit tests cover semantic checks that cannot be inferred from syntax.
+
+### #5 C · Changes
+
+- Typed event, list, session and save-acknowledgement records replace browser property filtering. Validate revision IDs, timestamp conversion and byte deltas. An initial session failure displays a retry action. Unknown worker messages cannot change cache information.
+- Validate the selected score as a finite in-range number before converting to the public f32 type. Preserve sparse Wikibase payloads and redirects. Distinguish invalid catalog and search records from clean misses.
+- Project MediaWiki pages and revisions into typed arrays. Keep the existing missing-content and missing-revision codes. Accept integer and decimal-string section indices and both supported HTML formats. Retain the HTML sanitizer. Skip transcluded template sections explicitly.
+- Validate all patrol IDs and undo ordering before requesting capabilities or mutating a wiki. Preserve the session, CSRF and permission checks. Decode and rewrite coordination messages once, reject mismatched room and nested review identities before presence tracking and relay, and count rejected frames in the existing invalid-message counter.
+- [ADR-0035](docs/platform/adr/0035-validate-runtime-inputs-at-the-edge.md) records the configuration and input validation decisions for maintainer review.
+
+### #5 D · Verification and review
+
+- Passed the workspace build and 1,274 host tests with the credentialed live inference test ignored. All 100 browser tests passed, including a rerun with the final positive revision and nonblank title constraints. Clippy, formatting, static checks, Gitleaks, architecture, design and docs gates passed. The new scan returned zero findings.
+- The packaged browser measured 1,809,815 bytes raw and 683,420 gzip. Six browser paths passed with fixtures. A separate Chromium test returned a malformed session, verified the setup form stayed hidden, clicked Retry and reached the workspace after a valid second response.
+- Diff review confirmed the permission mapping, session and CSRF checks, accepted wire representations and missing-data codes. Rejected frames do not reach peers. A mixed valid and malformed list now fails as a unit. The first Clippy run flagged markup in a new doc comment. Corrected it and reran successfully.

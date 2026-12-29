@@ -81,8 +81,14 @@ pub(crate) async fn post_execute_action(
         kind = ?payload.kind,
         "executing session action"
     );
-    let outcome =
-        execute_session_action(&client, &config, action, state.wikitext_editor.as_ref()).await;
+    let outcome = execute_session_action(
+        &client,
+        &config,
+        action,
+        state.wikitext_editor.as_ref(),
+        executed_at_ms,
+    )
+    .await;
 
     match outcome {
         Ok(response) => {
@@ -264,6 +270,7 @@ pub(crate) async fn execute_session_action(
     config: &sp42_core::WikiConfig,
     action: ValidatedAction<'_>,
     editor: &dyn WikitextEditor,
+    executed_at_ms: i64,
 ) -> Result<ExecutedAction, ActionError> {
     match action {
         ValidatedAction::Rollback {
@@ -315,7 +322,7 @@ pub(crate) async fn execute_session_action(
             .map(ExecutedAction::from)
         }
         ValidatedAction::TagCitationNeeded { page, selected } => {
-            execute_tag_citation_needed_action(client, config, page, selected).await
+            execute_tag_citation_needed_action(client, config, page, selected, executed_at_ms).await
         }
         ValidatedAction::InlineEdit {
             page,
@@ -327,7 +334,18 @@ pub(crate) async fn execute_session_action(
             selected,
             kind,
             reason,
-        } => execute_flag_citation_action(client, config, page, selected, kind, reason).await,
+        } => {
+            execute_flag_citation_action(
+                client,
+                config,
+                page,
+                selected,
+                kind,
+                reason,
+                executed_at_ms,
+            )
+            .await
+        }
     }
 }
 
@@ -336,12 +354,13 @@ async fn execute_tag_citation_needed_action(
     config: &sp42_core::WikiConfig,
     page: PageEdit<'_>,
     selected_text: SelectedText<'_>,
+    executed_at_ms: i64,
 ) -> Result<ExecutedAction, ActionError> {
     let token = execute_fetch_token(client, config, TokenKind::Csrf).await?;
     let selected_text =
         selected_text.for_execution("selected_text is required for citation tagging")?;
     let template = citation_needed_template(config)?;
-    let date = current_french_date();
+    let date = crate::calendar::french_month(executed_at_ms);
     let page_text = crate::fetch_page_wikitext(client, config, page.title).await?;
     let updated_text = apply_citation_template(&page_text, selected_text, template, &date)?;
     let summary = page.summary.map_or_else(
@@ -569,6 +588,7 @@ async fn execute_flag_citation_action(
     selected_text: SelectedText<'_>,
     kind: CitationConcernKind,
     reason: Option<&str>,
+    executed_at_ms: i64,
 ) -> Result<ExecutedAction, ActionError> {
     if kind == CitationConcernKind::FailedVerification {
         return Err(ActionError::Execution {
@@ -586,7 +606,7 @@ async fn execute_flag_citation_action(
         selected_text.for_execution("selected_text is required for flag citation")?;
     let template = citation_concern_template(config, kind)?;
     let token = execute_fetch_token(client, config, TokenKind::Csrf).await?;
-    let date = current_french_date();
+    let date = crate::calendar::french_month(executed_at_ms);
     let page_text = crate::fetch_page_wikitext(client, config, page.title).await?;
     let updated_text = apply_concern_template(&page_text, selected_text, template, &date, reason)?;
     let summary = page.summary.map_or_else(
@@ -729,59 +749,6 @@ impl ActionOutcome {
             None => format!("MediaWiki HTTP {status}"),
         })
     }
-}
-
-/// Current month and year in French for template date parameters.
-fn current_french_date() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let days = secs / 86400;
-    // Approximate year/month from epoch days
-    let mut y = 1970i32;
-    let mut remaining = i32::try_from(days).unwrap_or(i32::MAX);
-    loop {
-        let days_in_year = if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) {
-            366
-        } else {
-            365
-        };
-        if remaining < days_in_year {
-            break;
-        }
-        remaining -= days_in_year;
-        y += 1;
-    }
-    let months_days = if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) {
-        [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-    } else {
-        [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-    };
-    let mut m = 0usize;
-    for (i, &d) in months_days.iter().enumerate() {
-        if remaining < d {
-            m = i;
-            break;
-        }
-        remaining -= d;
-    }
-    let month_name = match m {
-        0 => "janvier",
-        1 => "février",
-        2 => "mars",
-        3 => "avril",
-        4 => "mai",
-        5 => "juin",
-        6 => "juillet",
-        7 => "août",
-        8 => "septembre",
-        9 => "octobre",
-        10 => "novembre",
-        _ => "décembre",
-    };
-    format!("{month_name} {y}")
 }
 
 struct ActionHistoryStats {

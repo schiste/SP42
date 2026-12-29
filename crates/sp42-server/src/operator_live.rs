@@ -48,11 +48,11 @@ async fn load_live_operator_assembly(
 ) -> Result<LiveOperatorAssembly, (StatusCode, Json<serde_json::Value>)> {
     let mut phase_timings = Vec::new();
     let phase_started = Instant::now();
-    let (bootstrap, access_token) = load_live_operator_bootstrap(state, headers, wiki_id).await?;
+    let (bootstrap, access) = load_live_operator_bootstrap(state, headers, wiki_id).await?;
     phase_timings.push(operator_phase_timing("bootstrap", phase_started));
 
     let phase_started = Instant::now();
-    let client = BearerHttpClient::new(state.http_client.clone(), access_token.clone());
+    let client = BearerHttpClient::new(state.http_client.clone(), access.token.clone());
     let public_context = storage_routes::load_live_operator_public_context(
         state,
         headers,
@@ -89,7 +89,7 @@ async fn load_live_operator_assembly(
         bootstrap.session_count,
         wiki_id,
         &bootstrap.config,
-        &access_token,
+        &access,
         &bootstrap.auth,
         selected,
     )

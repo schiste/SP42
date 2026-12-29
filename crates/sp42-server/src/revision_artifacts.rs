@@ -14,13 +14,15 @@ use sp42_core::{
 };
 use tracing::warn;
 
+use crate::config_for_state_wiki;
 use crate::cpu;
 use crate::http_errors::{gateway_error, unauthorized_error};
+use crate::session_runtime::current_session_snapshot;
+use crate::state::RevisionAccess;
 use crate::state::{
     AppState, CachedEntity, CachedRenderedHunkPreview, CachedRevisionArtifacts, RevisionArtifacts,
 };
 use crate::wiki_reads::WikiQuery;
-use crate::{access_token_for_request, config_for_state_wiki};
 
 const REVISION_ARTIFACT_CACHE_TTL_MS: i64 = 5 * 60 * 1000;
 const RENDERED_HUNK_CACHE_TTL_MS: i64 = 5 * 60 * 1000;
@@ -33,16 +35,23 @@ async fn shared_json<T: serde::Serialize + Send + Sync + 'static>(
         .map_err(cpu::internal_error)
 }
 
+async fn request_access(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<RevisionAccess, (StatusCode, Json<serde_json::Value>)> {
+    let session = current_session_snapshot(state, headers, true).await;
+    RevisionAccess::resolve(state, session.as_ref())
+        .ok_or_else(|| unauthorized_error("No authenticated Wikimedia session is active."))
+}
+
 pub(crate) async fn get_revision_diff(
     Path((wiki_id, rev_id, old_rev_id)): Path<(String, u64, u64)>,
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
-    let access_token = access_token_for_request(&state, &headers)
-        .await
-        .ok_or_else(|| unauthorized_error("No authenticated Wikimedia session is active."))?;
+    let access = request_access(&state, &headers).await?;
     let config = config_for_state_wiki(&state, &wiki_id)?;
-    let diff = fetch_revision_diff_by_ids(&state, &access_token, &config, rev_id, old_rev_id)
+    let diff = fetch_revision_diff_by_ids(&state, &access, &config, rev_id, old_rev_id)
         .await
         .map_err(|error| {
             (
@@ -58,19 +67,16 @@ pub(crate) async fn get_revision_content_diff(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
-    let access_token = access_token_for_request(&state, &headers)
-        .await
-        .ok_or_else(|| unauthorized_error("No authenticated Wikimedia session is active."))?;
+    let access = request_access(&state, &headers).await?;
     let config = config_for_state_wiki(&state, &wiki_id)?;
-    let report =
-        fetch_revision_content_diff_by_ids(&state, &access_token, &config, rev_id, old_rev_id)
-            .await
-            .map_err(|error| {
-                (
-                    StatusCode::BAD_GATEWAY,
-                    Json(serde_json::json!({"error": error})),
-                )
-            })?;
+    let report = fetch_revision_content_diff_by_ids(&state, &access, &config, rev_id, old_rev_id)
+        .await
+        .map_err(|error| {
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({"error": error})),
+            )
+        })?;
     cpu::json(move || report).await
 }
 
@@ -79,19 +85,16 @@ pub(crate) async fn get_revision_media_diff(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
-    let access_token = access_token_for_request(&state, &headers)
-        .await
-        .ok_or_else(|| unauthorized_error("No authenticated Wikimedia session is active."))?;
+    let access = request_access(&state, &headers).await?;
     let config = config_for_state_wiki(&state, &wiki_id)?;
-    let report =
-        fetch_revision_media_diff_by_ids(&state, &access_token, &config, rev_id, old_rev_id)
-            .await
-            .map_err(|error| {
-                (
-                    StatusCode::BAD_GATEWAY,
-                    Json(serde_json::json!({"error": error})),
-                )
-            })?;
+    let report = fetch_revision_media_diff_by_ids(&state, &access, &config, rev_id, old_rev_id)
+        .await
+        .map_err(|error| {
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({"error": error})),
+            )
+        })?;
     shared_json(report).await
 }
 
@@ -100,17 +103,10 @@ pub(crate) async fn get_rendered_hunk_preview(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
-    let access_token = access_token_for_request(&state, &headers)
-        .await
-        .ok_or_else(|| unauthorized_error("No authenticated Wikimedia session is active."))?;
+    let access = request_access(&state, &headers).await?;
     let config = config_for_state_wiki(&state, &wiki_id)?;
     let preview = fetch_rendered_hunk_preview_by_ids(
-        &state,
-        &access_token,
-        &config,
-        rev_id,
-        old_rev_id,
-        hunk_index,
+        &state, &access, &config, rev_id, old_rev_id, hunk_index,
     )
     .await
     .map_err(gateway_error)?;
@@ -120,7 +116,7 @@ pub(crate) async fn get_rendered_hunk_preview(
 /// A missing revision is a single result for both text and media.
 pub(crate) async fn selected_artifacts(
     state: &AppState,
-    access_token: &str,
+    access: &RevisionAccess,
     config: &WikiConfig,
     selected: Option<&QueuedEdit>,
 ) -> Result<Option<RevisionArtifacts>, String> {
@@ -130,44 +126,44 @@ pub(crate) async fn selected_artifacts(
     let Some(old_rev_id) = event.old_rev_id else {
         return Ok(None);
     };
-    revision_artifacts_for_pair(state, access_token, config, event.rev_id, old_rev_id)
+    revision_artifacts_for_pair(state, access, config, event.rev_id, old_rev_id)
         .await
         .map(|pair| pair.map(|cached| cached.artifacts.clone()))
 }
 
 pub(crate) async fn fetch_revision_diff_by_ids(
     state: &AppState,
-    access_token: &str,
+    access: &RevisionAccess,
     config: &WikiConfig,
     rev_id: u64,
     old_rev_id: u64,
 ) -> Result<Option<Arc<sp42_core::StructuredDiff>>, String> {
-    revision_artifacts_for_pair(state, access_token, config, rev_id, old_rev_id)
+    revision_artifacts_for_pair(state, access, config, rev_id, old_rev_id)
         .await
         .map(|artifacts| artifacts.map(|cached| cached.artifacts.diff.clone()))
 }
 
 pub(crate) async fn fetch_revision_media_diff_by_ids(
     state: &AppState,
-    access_token: &str,
+    access: &RevisionAccess,
     config: &WikiConfig,
     rev_id: u64,
     old_rev_id: u64,
 ) -> Result<Option<Arc<sp42_core::MediaDiffReport>>, String> {
-    revision_artifacts_for_pair(state, access_token, config, rev_id, old_rev_id)
+    revision_artifacts_for_pair(state, access, config, rev_id, old_rev_id)
         .await
         .map(|artifacts| artifacts.and_then(|cached| cached.artifacts.media_diff.clone()))
 }
 
 pub(crate) async fn fetch_revision_content_diff_by_ids(
     state: &AppState,
-    access_token: &str,
+    access: &RevisionAccess,
     config: &WikiConfig,
     rev_id: u64,
     old_rev_id: u64,
 ) -> Result<Option<ContentDiffReport>, String> {
     let Some(cached) =
-        revision_artifacts_for_pair(state, access_token, config, rev_id, old_rev_id).await?
+        revision_artifacts_for_pair(state, access, config, rev_id, old_rev_id).await?
     else {
         return Ok(None);
     };
@@ -190,7 +186,7 @@ pub(crate) async fn fetch_revision_content_diff_by_ids(
                 })
                 .await?;
                 let labels =
-                    resolve_entity_labels(&state.http_client, access_token, config, &ids).await;
+                    resolve_entity_labels(&state.http_client, &access.token, config, &ids).await;
                 let report = cpu::run(move || render_entity_diff_report(&diff, &labels)).await?;
                 entity.pending.lock().await.take();
                 Ok::<_, &'static str>(Arc::new(report))
@@ -212,13 +208,13 @@ pub(crate) async fn fetch_revision_content_diff_by_ids(
 
 pub(crate) async fn fetch_rendered_hunk_preview_by_ids(
     state: &AppState,
-    access_token: &str,
+    access: &RevisionAccess,
     config: &WikiConfig,
     rev_id: u64,
     old_rev_id: u64,
     hunk_index: usize,
 ) -> Result<Option<Arc<RenderedHunkPreview>>, String> {
-    let cache_key = rendered_hunk_cache_key(&config.wiki_id, rev_id, old_rev_id, hunk_index);
+    let cache_key = access.key(&config.wiki_id, rev_id, old_rev_id, Some(hunk_index));
     let now_ms = state.clock.now_ms();
     {
         let guard = state.rendered_hunks.read().await;
@@ -230,7 +226,7 @@ pub(crate) async fn fetch_rendered_hunk_preview_by_ids(
     }
 
     let Some(cached) =
-        revision_artifacts_for_pair(state, access_token, config, rev_id, old_rev_id).await?
+        revision_artifacts_for_pair(state, access, config, rev_id, old_rev_id).await?
     else {
         return Ok(None);
     };
@@ -241,14 +237,14 @@ pub(crate) async fn fetch_rendered_hunk_preview_by_ids(
     let (before, after) = tokio::join!(
         render_revision_section_side(
             &state.http_client,
-            access_token,
+            &access.token,
             config,
             old_rev_id,
             hunk.section.before.as_deref()
         ),
         render_revision_section_side(
             &state.http_client,
-            access_token,
+            &access.token,
             config,
             rev_id,
             hunk.section.after.as_deref()
@@ -295,12 +291,12 @@ pub(crate) async fn fetch_rendered_hunk_preview_by_ids(
 
 async fn revision_artifacts_for_pair(
     state: &AppState,
-    access_token: &str,
+    access: &RevisionAccess,
     config: &WikiConfig,
     rev_id: u64,
     old_rev_id: u64,
 ) -> Result<Option<Arc<CachedRevisionArtifacts>>, String> {
-    let cache_key = revision_artifact_cache_key(&config.wiki_id, rev_id, old_rev_id);
+    let cache_key = access.key(&config.wiki_id, rev_id, old_rev_id, None);
     let now_ms = state.clock.now_ms();
     {
         let guard = state.revision_artifacts.read().await;
@@ -311,9 +307,14 @@ async fn revision_artifacts_for_pair(
         }
     }
 
-    let Some((before, after)) =
-        fetch_revision_content_pair(&state.http_client, access_token, config, rev_id, old_rev_id)
-            .await?
+    let Some((before, after)) = fetch_revision_content_pair(
+        &state.http_client,
+        &access.token,
+        config,
+        rev_id,
+        old_rev_id,
+    )
+    .await?
     else {
         return Ok(None);
     };
@@ -458,19 +459,6 @@ async fn resolve_entity_labels(
         return BTreeMap::new();
     };
     labels.into_map()
-}
-
-fn revision_artifact_cache_key(wiki_id: &str, rev_id: u64, old_rev_id: u64) -> String {
-    format!("{wiki_id}:{old_rev_id}:{rev_id}")
-}
-
-fn rendered_hunk_cache_key(
-    wiki_id: &str,
-    rev_id: u64,
-    old_rev_id: u64,
-    hunk_index: usize,
-) -> String {
-    format!("{wiki_id}:{old_rev_id}:{rev_id}:hunk:{hunk_index}")
 }
 
 async fn render_revision_section_side(
@@ -650,10 +638,10 @@ mod tests {
         };
         let pair = build_artifacts(&config, None, &after, state.clock.now_ms());
         state.revision_artifacts.write().await.insert(
-            revision_artifact_cache_key(&config.wiki_id, 2, 1),
+            RevisionAccess::fixture().key(&config.wiki_id, 2, 1, None),
             pair.clone(),
         );
-        let diff = fetch_revision_diff_by_ids(&state, "fixture", &config, 2, 1)
+        let diff = fetch_revision_diff_by_ids(&state, &RevisionAccess::fixture(), &config, 2, 1)
             .await
             .unwrap()
             .unwrap();

@@ -31,7 +31,7 @@ use crate::runtime_status::{
 };
 use crate::session_runtime::{inspect_session, session_cookie_value, snapshot, snapshot_status};
 use crate::state::supervisor_snapshot_for_wiki;
-use crate::state::{AppState, IngestionSupervisorSnapshot};
+use crate::state::{AppState, IngestionSupervisorSnapshot, RevisionAccess};
 use crate::storage_routes::LiveOperatorPublicContextState;
 use crate::{capability_report_for_snapshot, live_operator_backend_status, resolved_wiki_config};
 
@@ -126,8 +126,10 @@ pub(crate) async fn load_live_operator_bootstrap(
     state: &AppState,
     headers: &HeaderMap,
     wiki_id: &str,
-) -> Result<(LiveOperatorBootstrap, String), (axum::http::StatusCode, axum::Json<serde_json::Value>)>
-{
+) -> Result<
+    (LiveOperatorBootstrap, RevisionAccess),
+    (axum::http::StatusCode, axum::Json<serde_json::Value>),
+> {
     use crate::http_errors::{gateway_error, unauthorized_error};
 
     // Keep authorization, the bearer and both action views tied to one identity.
@@ -140,10 +142,7 @@ pub(crate) async fn load_live_operator_bootstrap(
             )
         })
         .await;
-    let access_token = session
-        .as_ref()
-        .map(|session| session.access_token.clone())
-        .or_else(|| state.shared_local_access_token().map(str::to_owned))
+    let access = RevisionAccess::resolve(state, session.as_ref())
         .ok_or_else(|| unauthorized_error("No authenticated Wikimedia session is active."))?;
     let config = resolved_wiki_config(state, wiki_id).map_err(gateway_error)?;
     let (capabilities, stream_status) = tokio::join!(
@@ -160,7 +159,7 @@ pub(crate) async fn load_live_operator_bootstrap(
             capabilities,
             stream_status: stream_status.map_err(gateway_error)?,
         },
-        access_token,
+        access,
     ))
 }
 
@@ -389,6 +388,17 @@ async fn queue_state_from_recentchanges(
     })
 }
 
+/// Allow one missed supervisor tick. A future timestamp cannot be fresh.
+fn supervisor_fresh(status: &LiveIngestionSupervisorStatus, now: i64) -> bool {
+    let budget = status.poll_interval_ms.max(1_000).saturating_mul(2);
+    status.active
+        && status
+            .last_success_at_ms
+            .and_then(|then| now.checked_sub(then))
+            .and_then(|age| u64::try_from(age).ok())
+            .is_some_and(|age| age < budget)
+}
+
 pub(crate) async fn load_live_queue_state(
     state: &AppState,
     wiki_id: &str,
@@ -402,7 +412,7 @@ pub(crate) async fn load_live_queue_state(
     let status = supervisor.as_ref().map(|snapshot| snapshot.status.clone());
     let queue = if query.can_use_supervisor_snapshot()
         && let Some(snapshot) = supervisor
-        && snapshot.status.active
+        && supervisor_fresh(&snapshot.status, state.clock.now_ms())
     {
         queue_state_from_supervisor(wiki_id, query, &snapshot, &config.scoring, public_context)?
     } else {
@@ -446,7 +456,7 @@ pub(crate) async fn load_selected_review_state(
     session_count: usize,
     wiki_id: &str,
     config: &WikiConfig,
-    access_token: &str,
+    access: &RevisionAccess,
     auth: &DevAuthSessionStatus,
     selected: Option<&QueuedEdit>,
 ) -> Result<SelectedReviewState, String> {
@@ -457,8 +467,8 @@ pub(crate) async fn load_selected_review_state(
         })
     });
     let (liftwing_risk, artifacts, cache, (coordination, coordination_state)) = tokio::join!(
-        selected_liftwing_risk(state, config, access_token, selected),
-        selected_artifacts(state, access_token, config, selected),
+        selected_liftwing_risk(state, config, &access.token, selected),
+        selected_artifacts(state, access, config, selected),
         capability_cache_status(state, state.default_wiki_id()),
         state.coordination.snapshot_with_room(Some(wiki_id)),
     );
@@ -935,6 +945,28 @@ pub(crate) fn finalize_live_operator_view(
 #[cfg(test)]
 mod tests {
     use super::{LiveOperatorPublicContextState, LiveOperatorQuery, queue_state_from_supervisor};
+
+    #[test]
+    fn supervisor_rejects_missing_stale_and_future_success_times() {
+        let mut status = crate::ingestion_supervisor::supervisor_inactive_snapshot(
+            "frwiki",
+            1000,
+            0,
+            0,
+            None,
+            String::new(),
+            String::new(),
+        )
+        .status;
+        status.active = true;
+        assert!(!super::supervisor_fresh(&status, 10));
+        status.last_success_at_ms = Some(10);
+        assert!(!super::supervisor_fresh(&status, 9));
+        assert!(super::supervisor_fresh(&status, 2009));
+        assert!(!super::supervisor_fresh(&status, 2010));
+        status.active = false;
+        assert!(!super::supervisor_fresh(&status, 10));
+    }
 
     #[test]
     fn trust_provenance_preserves_source_order_and_exact_registration() {

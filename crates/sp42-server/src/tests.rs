@@ -2514,7 +2514,7 @@ async fn selected_missing_pair_is_read_once_alongside_risk() {
             0,
             &config.wiki_id,
             &config,
-            "fixture",
+            &crate::state::RevisionAccess::fixture(),
             &auth,
             queue.first(),
         ),
@@ -2582,19 +2582,32 @@ async fn entity_labels_are_requested_once_by_content_only_with_raw_id_fallback()
     let mut config = state.wiki_registry.default_config();
     config.api_url = format!("{url}/api").parse().unwrap();
     assert!(
-        fetch_revision_diff_by_ids(&state, "fixture", &config, 1, 0)
-            .await
-            .unwrap()
-            .is_some()
+        fetch_revision_diff_by_ids(
+            &state,
+            &crate::state::RevisionAccess::fixture(),
+            &config,
+            1,
+            0
+        )
+        .await
+        .unwrap()
+        .is_some()
     );
     assert!(
-        fetch_revision_media_diff_by_ids(&state, "fixture", &config, 1, 0)
-            .await
-            .unwrap()
-            .is_none()
+        fetch_revision_media_diff_by_ids(
+            &state,
+            &crate::state::RevisionAccess::fixture(),
+            &config,
+            1,
+            0
+        )
+        .await
+        .unwrap()
+        .is_none()
     );
     assert_eq!(labels.load(Ordering::SeqCst), 0);
-    let read = |rev| fetch_revision_content_diff_by_ids(&state, "fixture", &config, rev, 0);
+    let access = crate::state::RevisionAccess::fixture();
+    let read = |rev| fetch_revision_content_diff_by_ids(&state, &access, &config, rev, 0);
     let (first, second) = tokio::join!(read(1), read(1));
     assert_eq!(first, second);
     let Some(sp42_core::ContentDiffReport::Entity { diff }) = first.unwrap() else {
@@ -2633,7 +2646,12 @@ async fn rendered_hunk_requests_overlap_and_keep_revision_order() {
     let preview = tokio::time::timeout(
         Duration::from_secs(3),
         crate::revision_artifacts::fetch_rendered_hunk_preview_by_ids(
-            &state, "fixture", &config, 123_456, 123_455, 0,
+            &state,
+            &crate::state::RevisionAccess::fixture(),
+            &config,
+            123_456,
+            123_455,
+            0,
         ),
     )
     .await
@@ -2666,7 +2684,7 @@ async fn selected_scoring_failure_is_not_an_absent_score() {
         0,
         &config.wiki_id,
         &config,
-        "fixture",
+        &crate::state::RevisionAccess::fixture(),
         &auth,
         queue.first(),
     )

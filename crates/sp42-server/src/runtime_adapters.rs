@@ -1,9 +1,10 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::io;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use rand::Rng as _;
+use sp42_fetch::{AUTH_BODY_BYTES, DOCUMENT_BODY_BYTES, read_bounded};
 use sp42_types::{HttpClient, HttpClientError, HttpMethod, HttpRequest, HttpResponse};
 use tracing_subscriber::EnvFilter;
 
@@ -46,11 +47,10 @@ pub(crate) async fn auth_json<T: serde::de::DeserializeOwned>(
     if !status.is_success() {
         return Err(format!("{stage} returned HTTP {status}"));
     }
-    let body = response
-        .text()
+    let body = read_bounded(response, AUTH_BODY_BYTES)
         .await
         .map_err(|_| format!("{stage}: unreadable response (HTTP {status})"))?;
-    serde_json::from_str(&body).map_err(|_| format!("{stage}: invalid response (HTTP {status})"))
+    serde_json::from_slice(&body).map_err(|_| format!("{stage}: invalid response (HTTP {status})"))
 }
 
 pub(crate) fn init_tracing() -> io::Result<()> {
@@ -113,14 +113,13 @@ impl HttpClient for BearerHttpClient {
         })?;
 
         let status = response.status().as_u16();
-        let mut headers = HashMap::new();
+        let mut headers = BTreeMap::new();
         for (key, value) in response.headers() {
             if let Ok(value) = value.to_str() {
                 headers.insert(key.to_string(), value.to_string());
             }
         }
-        let body = response
-            .bytes()
+        let body = read_bounded(response, DOCUMENT_BODY_BYTES)
             .await
             .map_err(|_| HttpClientError::InvalidResponse {
                 message: format!("unreadable wiki response (HTTP {status})"),
@@ -128,8 +127,95 @@ impl HttpClient for BearerHttpClient {
 
         Ok(HttpResponse {
             status,
-            headers: headers.into_iter().collect(),
-            body: body.to_vec(),
+            headers,
+            body,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wiki_reads::{Citoid, CitoidLookup, WikiQuery};
+    use axum::Router;
+    use axum::body::{Body, Bytes};
+    use axum::routing::{get, post};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn oversized_auth_and_metadata_are_rejected_without_provider_details() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let routes = Router::new().fallback(|| async {
+            let metadata = include_str!("../../../fixtures/citoid/basic.json");
+            format!(
+                "{metadata}{}",
+                " ".repeat(usize::try_from(AUTH_BODY_BYTES).unwrap())
+            )
+        });
+        let _server = crate::tests::MockServer::start(listener, routes);
+        let client = build_http_client().unwrap();
+        let error =
+            auth_json::<serde_json::Value>(client.get(format!("{base}/private")), "profile")
+                .await
+                .expect_err("oversized valid JSON");
+        assert_eq!(error, "profile: unreadable response (HTTP 200 OK)");
+        assert!(
+            Citoid::mock(&client, &base)
+                .lookup("https://example.org/item")
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_wiki_receipts_are_rejected_once_even_after_post() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let calls = attempts.clone();
+        let oversized = move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async {
+                let pending = futures::stream::pending::<Result<Bytes, std::io::Error>>();
+                (
+                    [("content-length", (DOCUMENT_BODY_BYTES + 1).to_string())],
+                    Body::from_stream(pending),
+                )
+            }
+        };
+        let routes = Router::new()
+            .route("/read", get(oversized.clone()))
+            .route("/write", post(oversized));
+        let _server = crate::tests::MockServer::start(listener, routes);
+        let client = build_http_client().unwrap();
+        let mut config = sp42_wiki::WikiRegistry::embedded_default()
+            .unwrap()
+            .default_config();
+        config.api_url = format!("{base}/read").parse().unwrap();
+        let error = client
+            .query_bytes("fixture", &config, &[], "lookup")
+            .await
+            .expect_err("oversize");
+        assert_eq!(error, "lookup body failed after HTTP 200 on attempt 1/3");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        let write = BearerHttpClient::new(client, "private".into());
+        let error = write
+            .execute(HttpRequest {
+                url: format!("{base}/write").parse().unwrap(),
+                method: HttpMethod::Post,
+                headers: BTreeMap::new(),
+                body: b"mutation".to_vec(),
+            })
+            .await
+            .expect_err("oversized receipt");
+        assert_eq!(
+            error,
+            HttpClientError::InvalidResponse {
+                message: "unreadable wiki response (HTTP 200)".into(),
+            }
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
 }

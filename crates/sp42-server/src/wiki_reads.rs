@@ -2,6 +2,7 @@
 
 use reqwest::StatusCode;
 use sp42_core::{ActionError, WikiConfig, build_citoid_request};
+use sp42_fetch::{AUTH_BODY_BYTES, DOCUMENT_BODY_BYTES, read_bounded};
 use sp42_types::{HttpClient, HttpMethod, HttpRequest};
 use std::time::Duration;
 use tracing::warn;
@@ -50,7 +51,7 @@ impl CitoidLookup for Citoid<'_> {
             warn!(status = status.as_u16(), "Citoid declined metadata request");
             return None;
         }
-        let Ok(body) = response.bytes().await else {
+        let Ok(body) = read_bounded(response, AUTH_BODY_BYTES).await else {
             warn!("Citoid response read failed, omitting metadata");
             return None;
         };
@@ -108,21 +109,6 @@ pub(crate) async fn fetch_latest_revid(
 
 const WIKIMEDIA_API_RETRY_ATTEMPTS: usize = 3;
 const WIKIMEDIA_API_RETRY_DELAY_MS: u64 = 150;
-const RESPONSE_BODY_PREVIEW_LIMIT: usize = 1_000;
-
-pub(crate) fn truncate_response_body(body: &[u8]) -> String {
-    let text = String::from_utf8_lossy(body);
-    if text.chars().count() > RESPONSE_BODY_PREVIEW_LIMIT {
-        let truncated = text
-            .chars()
-            .take(RESPONSE_BODY_PREVIEW_LIMIT)
-            .collect::<String>();
-        format!("{truncated}...")
-    } else {
-        text.into_owned()
-    }
-}
-
 /// Authenticated action API reads. Implementations own transport and retry policy.
 pub(crate) trait WikiQuery {
     async fn query_bytes(
@@ -157,7 +143,7 @@ impl WikiQuery for reqwest::Client {
                 Ok(response) => {
                     let status = response.status();
                     if status.is_success() {
-                        return response.bytes().await.map(|body| body.to_vec()).map_err(|_| {
+                        return read_bounded(response, DOCUMENT_BODY_BYTES).await.map_err(|_| {
                             format!("{label} body failed after HTTP {} on attempt {attempt}/{WIKIMEDIA_API_RETRY_ATTEMPTS}", status.as_u16())
                         });
                     }

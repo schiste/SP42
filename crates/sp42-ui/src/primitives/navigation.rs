@@ -3,7 +3,7 @@
 use leptos::prelude::*;
 
 use super::data_display::ScoreTone;
-use super::layout::State;
+use super::layout::{State, ValueState};
 use super::util::{class_names, push_class};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -22,7 +22,7 @@ impl NavigationItemState {
 
 pub struct NavigationPaneProps {
     aria_label: String,
-    heading: String,
+    heading: ValueState,
     children: Children,
 }
 
@@ -35,9 +35,15 @@ impl NavigationPaneProps {
     ) -> Self {
         Self {
             aria_label: aria_label.into(),
-            heading: heading.into(),
+            heading: ValueState::Static(heading.into()),
             children,
         }
+    }
+    /// Update the label without remounting scroll content.
+    #[must_use]
+    pub fn with_heading_signal(mut self, heading: Signal<String>) -> Self {
+        self.heading = ValueState::Signal(heading);
+        self
     }
 }
 
@@ -47,7 +53,7 @@ pub fn navigation_pane(props: NavigationPaneProps) -> impl IntoView {
 
     view! {
         <nav role="navigation" aria-label=props.aria_label class="sp42-navigation-pane">
-            <div class="sp42-navigation-header">{props.heading}</div>
+            <div class="sp42-navigation-header">{move || props.heading.get()}</div>
             <div class="sp42-navigation-scroll">{children()}</div>
         </nav>
     }

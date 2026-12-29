@@ -6,6 +6,7 @@ use sp42_core::{
 
 use crate::http_errors::invalid_payload;
 use crate::local_env::LocalOAuthConfig;
+use crate::runtime_adapters::auth_json;
 use crate::state::{AppState, PendingOAuthLogin};
 
 #[derive(serde::Deserialize)]
@@ -203,33 +204,6 @@ pub(crate) async fn fetch_oauth_profile(
         "oauth profile fetch",
     )
     .await
-}
-
-/// Errors cross the HTTP and logging boundaries. Neither a request URL, a
-/// provider response nor serde's diagnostic text is safe to include there.
-pub(crate) async fn auth_json<T: serde::de::DeserializeOwned>(
-    request: reqwest::RequestBuilder,
-    stage: &'static str,
-) -> Result<T, String> {
-    let response = request.send().await.map_err(|error| {
-        let reason = if error.is_timeout() {
-            "timed out"
-        } else if error.is_connect() {
-            "connection failed"
-        } else {
-            "request failed"
-        };
-        format!("{stage}: {reason}")
-    })?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(format!("{stage} returned HTTP {status}"));
-    }
-    let body = response
-        .text()
-        .await
-        .map_err(|_| format!("{stage}: unreadable response (HTTP {status})"))?;
-    serde_json::from_str(&body).map_err(|_| format!("{stage}: invalid response (HTTP {status})"))
 }
 
 pub(crate) fn validate_bootstrap_payload(

@@ -12,7 +12,7 @@ use sp42_wiki::{
     derive_wiki_capability_profile,
 };
 
-use crate::oauth_runtime::auth_json;
+use crate::runtime_adapters::auth_json;
 
 const PROFILE_URL: &str = "https://meta.wikimedia.org/w/rest.php/oauth2/resource/profile";
 

@@ -1,6 +1,8 @@
 use axum::http::HeaderValue;
 use url::Url;
 
+use crate::config::parse_http_url;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeploymentMode {
     Local,
@@ -137,24 +139,6 @@ fn default_origins_for_mode(mode: DeploymentMode) -> Vec<HeaderValue> {
 
 fn header_value(value: &str) -> Result<HeaderValue, String> {
     HeaderValue::from_str(value).map_err(|error| format!("invalid HTTP header value: {error}"))
-}
-
-pub(crate) fn parse_http_url(label: &str, value: &str) -> Result<Url, String> {
-    let url =
-        Url::parse(value).map_err(|error| format!("{label} contains invalid URL: {error}"))?;
-    if matches!(url.scheme(), "http" | "https")
-        && url.has_host()
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.query().is_none()
-        && url.fragment().is_none()
-    {
-        Ok(url)
-    } else {
-        Err(format!(
-            "{label} must use HTTP(S) without credentials, query or fragment"
-        ))
-    }
 }
 
 fn origin_header_value(label: &str, value: &str) -> Result<HeaderValue, String> {

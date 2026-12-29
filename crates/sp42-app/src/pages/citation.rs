@@ -7,9 +7,8 @@ use sp42_citation::{
     render_page_verification_text, source_unavailable_detail,
 };
 use sp42_core::{
-    CitationConcernKind, CitationFinding, CitationVerdict, CitoidMetadata, DevAuthBootstrapRequest,
-    GroundingStatus, PageVerificationReport, SupportLevel, apply_reverified_finding,
-    parse_page_target,
+    CitationConcernKind, CitationFinding, CitationVerdict, CitoidMetadata, GroundingStatus,
+    PageVerificationReport, SupportLevel, apply_reverified_finding, parse_page_target,
 };
 use sp42_reporting::ReportSection;
 use sp42_ui::{
@@ -28,7 +27,7 @@ use sp42_ui::{
 use crate::components::style::wiki_base_url;
 use crate::components::ui_children;
 use crate::platform::auth::{
-    bootstrap_dev_auth_session, execute_dev_auth_action, fetch_dev_auth_session_status,
+    bootstrap_local_session, execute_dev_auth_action, fetch_dev_auth_session_status,
 };
 use crate::platform::citation::{fetch_bare_url_proposals, fetch_page_report, reverify_finding};
 use crate::platform::config::{is_local_deployment, selected_wiki_id};
@@ -118,12 +117,7 @@ pub fn CitationSurface() -> impl IntoView {
                     Ok(status) if status.authenticated
                 );
                 if !have_session {
-                    let bootstrap = DevAuthBootstrapRequest {
-                        username: String::new(),
-                        scopes: Vec::new(),
-                        expires_at_ms: None,
-                    };
-                    match bootstrap_dev_auth_session(&bootstrap).await {
+                    match bootstrap_local_session().await {
                         Ok(status) if status.authenticated => {}
                         Ok(_) => {
                             set_report.set(None);

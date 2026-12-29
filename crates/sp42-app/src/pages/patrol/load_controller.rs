@@ -5,7 +5,7 @@ use sp42_patrol::LiveOperatorView;
 use super::revision_artifacts::{
     RevisionArtifactController, cache_initial_artifacts, prefetch_queue_diffs, rev_id_from_hash,
 };
-use crate::platform::auth::bootstrap_dev_auth_session;
+use crate::platform::auth::bootstrap_local_session;
 use crate::platform::console;
 use crate::platform::live::{PatrolFilterParams, fetch_live_operator_view};
 
@@ -72,12 +72,7 @@ pub(super) fn create_patrol_load_controller(
                 Ok(view) => {
                     if view.auth.username.is_none() && !bootstrap_attempted.get_untracked() {
                         set_bootstrap_attempted.set(true);
-                        let request = sp42_core::DevAuthBootstrapRequest {
-                            username: String::new(),
-                            scopes: Vec::new(),
-                            expires_at_ms: None,
-                        };
-                        match bootstrap_dev_auth_session(&request).await {
+                        match bootstrap_local_session().await {
                             Ok(status) if status.authenticated => {
                                 set_bootstrap_error.set(None);
                                 match fetch_live_operator_view(&wiki_id, &current_filters).await {

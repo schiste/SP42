@@ -79,6 +79,8 @@ def imports(modules):
 
 def rules(crate, name):
     if crate == "sp42-app":
+        if name[0] != "platform":
+            yield r"\bDevAuthBootstrapRequest\s*\{", "view or controller builds a bootstrap request"
         if name[0] == "platform":
             yield r"\bcrate::(?:components|pages|app)\b", "browser adapter imports view"
         if name[0] == "components" or (name[0] == "pages" and
@@ -121,6 +123,7 @@ def self_test():
     assert not list(cycles({"a": ["b"], "b": ["c"]}))
     for crate, name, bad in [
         ("sp42-app", ("platform", "live"), "use crate::components::Filter;"),
+        ("sp42-app", ("app",), "let start = DevAuthBootstrapRequest {"),
         ("sp42-app", ("components", "view"), "let dto = BareUrlApplyRequest {"),
         ("sp42-server", ("article_routes",), "use reqwest::Client;"),
         ("sp42-ui", ("button",), "use sp42_patrol::Status;"),

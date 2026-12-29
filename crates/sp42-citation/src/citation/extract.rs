@@ -1,7 +1,7 @@
 //! Article-level claim↔ref extraction: turning the editor's `ParsoidBlock`
 //! intermediate into per-use-site verification inputs. Pure, no DOM, no I/O.
 
-use crate::citation::page::PageVerificationRequest;
+use crate::citation::contracts::PageVerificationRequest;
 use crate::citation::prompts::ClaimContext;
 use crate::citation::segment::{Sentence, segment_sentences};
 use crate::citation::verify::CitationVerificationRequest;

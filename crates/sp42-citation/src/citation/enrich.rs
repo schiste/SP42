@@ -25,23 +25,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use crate::citation::contracts::EnrichmentCandidate;
 use crate::citation::openlibrary::OpenLibraryEdition;
 use crate::citation::verify::sha256_hex;
 use crate::wikitext_editor::BookIdentifier;
-
-/// A field-level enrichment candidate: what could be added, from where.
-/// Display-ready strings — the report's read-only proposal listing
-/// (PRD-0009's "read-only proposal listing" surface) renders these directly.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EnrichmentCandidate {
-    /// The raw-record field the candidate fills (e.g. `isbn_13`).
-    pub field: String,
-    /// The proposed value, verbatim.
-    pub proposed: String,
-    /// The named source the value traces to, human-readable
-    /// (e.g. `derived from ISBN-10 0140328726 (record)`).
-    pub source: String,
-}
 
 /// The ISBN-13 for an ISBN-10: `978` + the nine data digits + the EAN-13
 /// check digit. Pure arithmetic; `None` for anything that is not a

@@ -2,6 +2,7 @@
 
 use crate::citation::citoid::CitoidMetadata;
 use crate::citation::concurrency::map_with_concurrency;
+pub use crate::citation::contracts::PageVerificationRequest;
 use crate::citation::extract::{
     BlockFailure, BookUseSite, CitationUseSite, ExtractOutcome, SkippedReason, SkippedRef,
 };
@@ -35,19 +36,6 @@ const MAX_PREFETCH_CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// the cache can hold far more than the intended cap.
 fn prefetch_retained_bytes(source: &FetchedSource) -> usize {
     source.text.len() + source.raw_html.as_ref().map_or(0, String::len)
-}
-
-/// Identity of the page to verify.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct PageVerificationRequest {
-    pub wiki_id: String,
-    pub title: String,
-    /// The revision to verify. `0` (or an absent field) means **the latest
-    /// revision**: the server resolves it to a concrete id before verifying and
-    /// records that id in the report, so the result stays reproducible. `MediaWiki`
-    /// revision ids are always `>= 1`, so `0` is an unambiguous sentinel.
-    #[serde(default)]
-    pub rev_id: u64,
 }
 
 /// Identifies one finding to re-verify (PRD-0014): the page it lives on, plus

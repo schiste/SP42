@@ -34,3 +34,35 @@ pub mod urls;
 pub mod verdict;
 pub mod verify;
 pub mod voting;
+
+// The lookup and extraction steps share these contracts with their callers.
+mod contracts {
+    use serde::{Deserialize, Serialize};
+
+    /// Identity of the page to verify.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct PageVerificationRequest {
+        pub wiki_id: String,
+        pub title: String,
+        /// The revision to verify. `0` (or an absent field) means **the latest
+        /// revision**: the server resolves it to a concrete id before verifying and
+        /// records that id in the report, so the result stays reproducible. `MediaWiki`
+        /// revision ids are always `>= 1`, so `0` is an unambiguous sentinel.
+        #[serde(default)]
+        pub rev_id: u64,
+    }
+
+    /// A field-level enrichment candidate: what could be added, from where.
+    /// Display-ready strings — the report's read-only proposal listing
+    /// (PRD-0009's "read-only proposal listing" surface) renders these directly.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct EnrichmentCandidate {
+        /// The raw-record field the candidate fills (e.g. `isbn_13`).
+        pub field: String,
+        /// The proposed value, verbatim.
+        pub proposed: String,
+        /// The named source the value traces to, human-readable
+        /// (e.g. `derived from ISBN-10 0140328726 (record)`).
+        pub source: String,
+    }
+}

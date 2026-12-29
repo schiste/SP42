@@ -10,7 +10,7 @@ use crate::platform::console;
 pub(super) struct PatrolActionController {
     pub(super) set_action_trigger: WriteSignal<Option<SessionActionKind>>,
     pub(super) set_skip_trigger: WriteSignal<bool>,
-    pub(super) action_pending: ReadSignal<bool>,
+    pub(super) action_pending: Memo<bool>,
     pub(super) action_status: ReadSignal<String>,
     pub(super) set_action_status: WriteSignal<String>,
 }
@@ -35,10 +35,9 @@ pub(super) fn create_patrol_action_controller(
 ) -> PatrolActionController {
     let (action_trigger, set_action_trigger) = signal(None::<SessionActionKind>);
     let (skip_trigger, set_skip_trigger) = signal(false);
-    let (action_pending, set_action_pending) = signal(false);
     let (action_status, set_action_status) = signal(String::new());
 
-    install_action_effect(
+    let action_pending = install_action_effect(
         input.view_data,
         input.selected_edit,
         input.review_note,
@@ -52,7 +51,6 @@ pub(super) fn create_patrol_action_controller(
         input.reload_after_action,
         action_trigger,
         set_action_trigger,
-        set_action_pending,
         set_action_status,
     );
     install_skip_effect(
@@ -87,22 +85,15 @@ fn install_action_effect(
     reload_after_action: Action<(), ()>,
     action_trigger: ReadSignal<Option<SessionActionKind>>,
     set_action_trigger: WriteSignal<Option<SessionActionKind>>,
-    set_action_pending: WriteSignal<bool>,
     set_action_status: WriteSignal<String>,
-) {
+) -> Memo<bool> {
     let execute_action = Action::new_local(move |kind: &SessionActionKind| {
         let kind = *kind;
         async move {
-            set_action_pending.set(true);
-
             let Some(view) = view_data.get() else {
-                set_action_pending.set(false);
-                set_action_trigger.set(None);
                 return;
             };
             let Some(edit) = selected_edit.get_untracked() else {
-                set_action_pending.set(false);
-                set_action_trigger.set(None);
                 return;
             };
 
@@ -141,17 +132,19 @@ fn install_action_effect(
                     set_action_status.set(format!("Action error: {error}"));
                 }
             }
-
-            set_action_pending.set(false);
-            set_action_trigger.set(None);
         }
     });
 
+    let pending = execute_action.pending();
     Effect::new(move |_| {
         if let Some(kind) = action_trigger.get() {
-            execute_action.dispatch_local(kind);
+            set_action_trigger.set(None);
+            if !pending.get_untracked() {
+                execute_action.dispatch_local(kind);
+            }
         }
     });
+    pending
 }
 
 fn install_skip_effect(

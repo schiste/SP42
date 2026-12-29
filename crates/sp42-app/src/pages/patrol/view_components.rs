@@ -494,7 +494,7 @@ pub(super) fn ActionFooter(
     review_note: ReadSignal<String>,
     set_review_note: WriteSignal<String>,
     has_selection: Memo<bool>,
-    action_pending: ReadSignal<bool>,
+    action_pending: Memo<bool>,
     set_action_trigger: WriteSignal<Option<SessionActionKind>>,
     set_skip_trigger: WriteSignal<bool>,
 ) -> impl IntoView {

@@ -175,32 +175,14 @@ impl PatrolScenarioReport {
             lead_lines.push("selected=none".to_string());
         }
 
-        let mut sections = Vec::new();
-
-        if self.findings.is_empty() {
-            sections.push(ReportSection {
-                name: "Findings".to_string(),
-                available: false,
-                summary_lines: vec!["no findings".to_string()],
-            });
-        } else {
-            sections.push(ReportSection {
-                name: "Findings".to_string(),
-                available: true,
-                summary_lines: self
-                    .findings
-                    .iter()
-                    .map(|finding| {
-                        format!(
-                            "{} {}: {}",
-                            format_severity(finding.severity),
-                            finding.code,
-                            finding.message
-                        )
-                    })
-                    .collect(),
-            });
-        }
+        let mut sections = vec![findings_section(&self.findings, |finding| {
+            format!(
+                "{} {}: {}",
+                format_severity(finding.severity),
+                finding.code,
+                finding.message
+            )
+        })];
 
         sections.extend(self.sections.iter().map(|section| ReportSection {
             name: section.name.clone(),
@@ -460,6 +442,27 @@ fn build_diff_section(diff: Option<&StructuredDiff>) -> PatrolScenarioSection {
     }
 }
 
+pub(crate) fn findings_section(
+    findings: &[PatrolScenarioFinding],
+    format_finding: impl Fn(&PatrolScenarioFinding) -> String,
+) -> ReportSection {
+    ReportSection {
+        name: "Findings".to_owned(),
+        available: !findings.is_empty(),
+        summary_lines: if findings.is_empty() {
+            vec!["no findings".to_owned()]
+        } else {
+            findings.iter().map(format_finding).collect()
+        },
+    }
+}
+
+// Both exports are produced from the same labels. JSONL escapes embedded
+// newlines, whereas a single quoted CSV record can span several lines.
+pub(crate) fn training_record_count(workbench: &ReviewWorkbench) -> usize {
+    workbench.training_jsonl.lines().count()
+}
+
 fn build_review_workbench_section(workbench: Option<&ReviewWorkbench>) -> PatrolScenarioSection {
     match workbench {
         Some(workbench) => PatrolScenarioSection {
@@ -469,10 +472,7 @@ fn build_review_workbench_section(workbench: Option<&ReviewWorkbench>) -> Patrol
                 format!("rev_id={}", workbench.rev_id),
                 format!("title=\"{}\"", workbench.title),
                 format!("requests={}", workbench.requests.len()),
-                format!(
-                    "training_rows={}",
-                    workbench.training_csv.lines().skip(1).count()
-                ),
+                format!("training_rows={}", training_record_count(workbench)),
                 format!(
                     "request_labels={}",
                     workbench

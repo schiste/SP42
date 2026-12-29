@@ -7,10 +7,10 @@ use crate::operator_summary::{
     PatrolOperatorSummary, PatrolOperatorSummaryInputs, build_patrol_operator_summary,
 };
 use crate::patrol_scenario_report::{PatrolScenarioReadiness, PatrolScenarioReport};
-use crate::patrol_session_digest::PatrolSessionSelectedSummary;
 use crate::report_document::{
     ReportDocument, ReportSection, render_report_document_markdown, render_report_document_text,
 };
+use crate::summary_types::{PatrolSessionSelectedSummary, PatrolSessionWorkbenchSummary};
 use sp42_platform::review_workbench::ReviewWorkbench;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,15 +68,7 @@ pub fn build_shell_state_model(inputs: &ShellStateInputs<'_>) -> ShellStateModel
         report,
         review_workbench: inputs.review_workbench,
     });
-    let selected = report
-        .selected
-        .as_ref()
-        .map(|selected| PatrolSessionSelectedSummary {
-            rev_id: selected.rev_id,
-            title: selected.title.clone(),
-            score: selected.score,
-            signals: selected.signals,
-        });
+    let selected = operator_summary.selected.clone();
 
     let panels = report
         .sections
@@ -93,13 +85,8 @@ pub fn build_shell_state_model(inputs: &ShellStateInputs<'_>) -> ShellStateModel
         })
         .collect::<Vec<_>>();
 
-    let timeline = build_timeline_entries(
-        report,
-        selected.as_ref(),
-        inputs.review_workbench,
-        &operator_summary,
-    );
-    let notes = build_shell_notes(report, inputs.review_workbench, &timeline);
+    let timeline = build_timeline_entries(report, &operator_summary);
+    let notes = build_shell_notes(report, operator_summary.workbench.as_ref(), &timeline);
 
     ShellStateModel {
         wiki_id: report.wiki_id.clone(),
@@ -190,13 +177,12 @@ impl ShellStateModel {
 
 fn build_timeline_entries(
     report: &PatrolScenarioReport,
-    selected: Option<&PatrolSessionSelectedSummary>,
-    review_workbench: Option<&ReviewWorkbench>,
     operator_summary: &PatrolOperatorSummary,
 ) -> Vec<ShellTimelineEntry> {
+    let review_workbench = operator_summary.workbench.as_ref();
     vec![
         queue_timeline_entry(report),
-        selected_timeline_entry(selected),
+        selected_timeline_entry(operator_summary.selected.as_ref()),
         section_timeline_entry(
             report,
             ShellTimelineStage::Context,
@@ -266,7 +252,7 @@ fn section_timeline_entry(
     report: &PatrolScenarioReport,
     stage: ShellTimelineStage,
     name: &str,
-    review_workbench: Option<&ReviewWorkbench>,
+    review_workbench: Option<&PatrolSessionWorkbenchSummary>,
 ) -> ShellTimelineEntry {
     match section_by_name(report, name) {
         Some(section) => section_found_timeline_entry(stage, section, review_workbench),
@@ -280,18 +266,18 @@ fn section_timeline_entry(
 fn section_found_timeline_entry(
     stage: ShellTimelineStage,
     section: &crate::patrol_scenario_report::PatrolScenarioSection,
-    review_workbench: Option<&ReviewWorkbench>,
+    review_workbench: Option<&PatrolSessionWorkbenchSummary>,
 ) -> ShellTimelineEntry {
     let mut detail_lines: Vec<String> = section.summary_lines.iter().skip(1).cloned().collect();
 
     if matches!(stage, ShellTimelineStage::Workbench)
         && let Some(workbench) = review_workbench
     {
-        detail_lines.push(format!("request_labels={}", request_labels(workbench)));
         detail_lines.push(format!(
-            "training_rows={}",
-            workbench.training_csv.lines().skip(1).count()
+            "request_labels={}",
+            workbench.request_labels.join(",")
         ));
+        detail_lines.push(format!("training_rows={}", workbench.training_rows));
     }
 
     ShellTimelineEntry {
@@ -308,7 +294,7 @@ fn section_found_timeline_entry(
 
 fn workbench_fallback_timeline_entry(
     stage: ShellTimelineStage,
-    review_workbench: Option<&ReviewWorkbench>,
+    review_workbench: Option<&PatrolSessionWorkbenchSummary>,
     name: &str,
 ) -> ShellTimelineEntry {
     match review_workbench {
@@ -317,11 +303,8 @@ fn workbench_fallback_timeline_entry(
             available: true,
             headline: format!("rev={} title=\"{}\"", workbench.rev_id, workbench.title),
             detail_lines: vec![
-                format!("request_labels={}", request_labels(workbench)),
-                format!(
-                    "training_rows={}",
-                    workbench.training_csv.lines().skip(1).count()
-                ),
+                format!("request_labels={}", workbench.request_labels.join(",")),
+                format!("training_rows={}", workbench.training_rows),
             ],
         },
         None => missing_timeline_entry(stage, name),
@@ -364,7 +347,7 @@ fn readiness_timeline_entry(report: &PatrolScenarioReport) -> ShellTimelineEntry
 
 fn build_shell_notes(
     report: &PatrolScenarioReport,
-    review_workbench: Option<&ReviewWorkbench>,
+    review_workbench: Option<&PatrolSessionWorkbenchSummary>,
     timeline: &[ShellTimelineEntry],
 ) -> Vec<String> {
     let mut notes = vec![
@@ -385,15 +368,7 @@ fn build_shell_notes(
     ];
 
     if let Some(workbench) = review_workbench {
-        notes.push(format!(
-            "workbench request_labels={}",
-            workbench
-                .requests
-                .iter()
-                .map(|request| request.label.as_str())
-                .collect::<Vec<_>>()
-                .join(",")
-        ));
+        notes.push(workbench.request_labels_line());
     }
 
     notes.extend(
@@ -412,15 +387,6 @@ fn section_by_name<'a>(
     name: &str,
 ) -> Option<&'a crate::patrol_scenario_report::PatrolScenarioSection> {
     report.sections.iter().find(|section| section.name == name)
-}
-
-fn request_labels(workbench: &ReviewWorkbench) -> String {
-    workbench
-        .requests
-        .iter()
-        .map(|request| request.label.as_str())
-        .collect::<Vec<_>>()
-        .join(",")
 }
 
 fn timeline_line(entry: &ShellTimelineEntry) -> String {
@@ -489,7 +455,7 @@ mod tests {
             queue.first().expect("queue item"),
             "token-123",
             "Reviewer",
-            Some("summary"),
+            Some("summary\nsecond line"),
         )
         .expect("workbench should build");
         let report = build_patrol_scenario_report(&PatrolScenarioReportInputs {
@@ -510,6 +476,13 @@ mod tests {
         });
 
         assert_eq!(model.wiki_id, "frwiki");
+        assert_eq!(model.selected, model.operator_summary.selected);
+        assert!(model.timeline.iter().any(|entry| {
+            entry
+                .detail_lines
+                .iter()
+                .any(|line| line == "training_rows=3")
+        }));
         assert_eq!(model.timeline.len(), 10);
         assert!(
             model

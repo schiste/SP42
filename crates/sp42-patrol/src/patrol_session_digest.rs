@@ -6,7 +6,7 @@ use crate::operator_summary::{
     PatrolOperatorSummary, PatrolOperatorSummaryInputs, build_patrol_operator_summary,
 };
 use crate::patrol_scenario_report::{
-    PatrolScenarioFinding, PatrolScenarioReadiness, PatrolScenarioReport,
+    PatrolScenarioFinding, PatrolScenarioReadiness, PatrolScenarioReport, findings_section,
 };
 use crate::report_document::{
     ReportDocument, ReportSection, render_report_document_markdown, render_report_document_text,
@@ -14,6 +14,7 @@ use crate::report_document::{
 pub use crate::summary_types::{
     PatrolSessionSelectedSummary, PatrolSessionSeverityCount, PatrolSessionWorkbenchSummary,
 };
+use crate::summary_types::{format_finding_text, selected_line, summary_lead_lines};
 use sp42_platform::review_workbench::ReviewWorkbench;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,28 +53,9 @@ pub fn build_patrol_session_digest(inputs: &PatrolSessionDigestInputs<'_>) -> Pa
         report,
         review_workbench: inputs.review_workbench,
     });
-    let selected = report
-        .selected
-        .as_ref()
-        .map(|selected| PatrolSessionSelectedSummary {
-            rev_id: selected.rev_id,
-            title: selected.title.clone(),
-            score: selected.score,
-            signals: selected.signals,
-        });
-    let workbench = inputs
-        .review_workbench
-        .map(|workbench| PatrolSessionWorkbenchSummary {
-            rev_id: workbench.rev_id,
-            title: workbench.title.clone(),
-            request_labels: workbench
-                .requests
-                .iter()
-                .map(|request| request.label.clone())
-                .collect(),
-            training_rows: workbench.training_csv.lines().skip(1).count(),
-        });
-
+    let selected = operator_summary.selected.clone();
+    let workbench = operator_summary.workbench.clone();
+    let explanation_lines = build_explanation_lines(report, &operator_summary);
     let severity_counts = operator_summary.severity_counts.clone();
     let sections = report
         .sections
@@ -95,7 +77,7 @@ pub fn build_patrol_session_digest(inputs: &PatrolSessionDigestInputs<'_>) -> Pa
         operator_summary,
         sections,
         workbench,
-        explanation_lines: build_explanation_lines(report, inputs.review_workbench),
+        explanation_lines,
     }
 }
 
@@ -114,31 +96,14 @@ pub fn render_patrol_session_digest_markdown(digest: &PatrolSessionDigest) -> St
 impl PatrolSessionDigest {
     #[must_use]
     pub fn to_report_document(&self) -> ReportDocument {
-        let mut lead_lines = vec![
+        let lead_lines = summary_lead_lines(
             format!("wiki={}", self.wiki_id),
-            format!("readiness={:?}", self.readiness),
-            format!("queue_depth={}", self.queue_depth),
-            severity_counts_line(&self.severity_counts),
-        ];
-
-        if let Some(selected) = &self.selected {
-            lead_lines.push(format!(
-                "selected rev={} title=\"{}\" score={} signals={}",
-                selected.rev_id, selected.title, selected.score, selected.signals
-            ));
-        } else {
-            lead_lines.push("selected=none".to_string());
-        }
-
-        if let Some(workbench) = &self.workbench {
-            lead_lines.push(format!(
-                "workbench rev={} title=\"{}\" requests={} training_rows={}",
-                workbench.rev_id,
-                workbench.title,
-                workbench.request_labels.len(),
-                workbench.training_rows
-            ));
-        }
+            self.readiness,
+            self.queue_depth,
+            &self.severity_counts,
+            self.selected.as_ref(),
+            self.workbench.as_ref(),
+        );
 
         let mut sections = vec![ReportSection {
             name: "Operator summary".to_string(),
@@ -146,19 +111,7 @@ impl PatrolSessionDigest {
             summary_lines: self.operator_summary.notes.clone(),
         }];
 
-        if self.findings.is_empty() {
-            sections.push(ReportSection {
-                name: "Findings".to_string(),
-                available: false,
-                summary_lines: vec!["no findings".to_string()],
-            });
-        } else {
-            sections.push(ReportSection {
-                name: "Findings".to_string(),
-                available: true,
-                summary_lines: self.findings.iter().map(format_finding_text).collect(),
-            });
-        }
+        sections.push(findings_section(&self.findings, format_finding_text));
 
         sections.push(ReportSection {
             name: "Sections".to_string(),
@@ -193,7 +146,7 @@ impl PatrolSessionDigest {
 
 fn build_explanation_lines(
     report: &PatrolScenarioReport,
-    review_workbench: Option<&ReviewWorkbench>,
+    summary: &PatrolOperatorSummary,
 ) -> Vec<String> {
     let mut lines = vec![
         format!("wiki_id={}", report.wiki_id),
@@ -201,14 +154,7 @@ fn build_explanation_lines(
         format!("queue_depth={}", report.queue_depth),
     ];
 
-    if let Some(selected) = &report.selected {
-        lines.push(format!(
-            "selected rev={} title=\"{}\" score={} signals={}",
-            selected.rev_id, selected.title, selected.score, selected.signals
-        ));
-    } else {
-        lines.push("selected=none".to_string());
-    }
+    lines.push(selected_line(summary.selected.as_ref()));
 
     lines.extend(report.findings.iter().map(format_finding_text));
 
@@ -220,42 +166,17 @@ fn build_explanation_lines(
         lines.extend(section.summary_lines.iter().map(|line| format!("  {line}")));
     }
 
-    if let Some(workbench) = review_workbench {
+    if let Some(workbench) = &summary.workbench {
         lines.push(format!(
             "workbench rev={} requests={} training_rows={}",
             workbench.rev_id,
-            workbench.requests.len(),
-            workbench.training_csv.lines().skip(1).count()
+            workbench.request_labels.len(),
+            workbench.training_rows
         ));
-        lines.push(format!(
-            "workbench request_labels={}",
-            workbench
-                .requests
-                .iter()
-                .map(|request| request.label.as_str())
-                .collect::<Vec<_>>()
-                .join(",")
-        ));
+        lines.push(workbench.request_labels_line());
     }
 
     lines
-}
-
-fn severity_counts_line(counts: &[PatrolSessionSeverityCount]) -> String {
-    let mut parts = Vec::new();
-
-    for count in counts {
-        parts.push(format!("{:?}={}", count.severity, count.count));
-    }
-
-    format!("severity_counts {}", parts.join(" "))
-}
-
-fn format_finding_text(finding: &PatrolScenarioFinding) -> String {
-    format!(
-        "{:?} {}: {}",
-        finding.severity, finding.code, finding.message
-    )
 }
 
 #[cfg(test)]
@@ -321,7 +242,7 @@ mod tests {
             queue.first().expect("queue item"),
             "token-123",
             "Reviewer",
-            Some("digest"),
+            Some("digest,\"quoted\"\nsecond line"),
         )
         .expect("workbench should build");
         let report = build_patrol_scenario_report(&PatrolScenarioReportInputs {
@@ -342,6 +263,23 @@ mod tests {
         });
 
         assert_eq!(digest.wiki_id, "frwiki");
+        assert_eq!(digest.selected, digest.operator_summary.selected);
+        assert_eq!(digest.workbench, digest.operator_summary.workbench);
+        assert_eq!(
+            digest.workbench.as_ref().expect("workbench").training_rows,
+            3
+        );
+        assert!(
+            digest
+                .explanation_lines
+                .iter()
+                .any(|line| line.ends_with("training_rows=3"))
+        );
+        let lead = digest.to_report_document().lead_lines;
+        let operator_lead = digest.operator_summary.to_report_document().lead_lines;
+        assert_eq!(lead[0], "wiki=frwiki");
+        assert_eq!(operator_lead[0], "wiki_id=frwiki");
+        assert_eq!(lead[1..], operator_lead[1..]);
         assert_eq!(digest.readiness, PatrolScenarioReadiness::Limited);
         assert!(
             digest

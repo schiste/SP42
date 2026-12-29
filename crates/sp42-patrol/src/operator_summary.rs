@@ -3,13 +3,14 @@
 use serde::{Deserialize, Serialize};
 
 use crate::patrol_scenario_report::{
-    PatrolScenarioReadiness, PatrolScenarioReport, ReportSeverity,
+    PatrolScenarioReadiness, PatrolScenarioReport, ReportSeverity, training_record_count,
 };
 use crate::report_document::{
     ReportDocument, ReportSection, render_report_document_markdown, render_report_document_text,
 };
 use crate::summary_types::{
     PatrolSessionSelectedSummary, PatrolSessionSeverityCount, PatrolSessionWorkbenchSummary,
+    format_finding_text, summary_lead_lines,
 };
 use sp42_platform::review_workbench::ReviewWorkbench;
 
@@ -62,7 +63,7 @@ pub fn build_patrol_operator_summary(
                 .iter()
                 .map(|request| request.label.clone())
                 .collect(),
-            training_rows: workbench.training_csv.lines().skip(1).count(),
+            training_rows: training_record_count(workbench),
         });
 
     let severity_counts = severity_counts(&report.findings);
@@ -87,8 +88,8 @@ pub fn build_patrol_operator_summary(
         selected,
         severity_counts,
         section_overview,
+        notes: build_operator_notes(report, workbench.as_ref()),
         workbench,
-        notes: build_operator_notes(report, inputs.review_workbench),
     }
 }
 
@@ -105,31 +106,14 @@ pub fn render_patrol_operator_summary_markdown(summary: &PatrolOperatorSummary) 
 impl PatrolOperatorSummary {
     #[must_use]
     pub fn to_report_document(&self) -> ReportDocument {
-        let mut lead_lines = vec![
+        let lead_lines = summary_lead_lines(
             format!("wiki_id={}", self.wiki_id),
-            format!("readiness={:?}", self.readiness),
-            format!("queue_depth={}", self.queue_depth),
-            severity_counts_line(&self.severity_counts),
-        ];
-
-        if let Some(selected) = &self.selected {
-            lead_lines.push(format!(
-                "selected rev={} title=\"{}\" score={} signals={}",
-                selected.rev_id, selected.title, selected.score, selected.signals
-            ));
-        } else {
-            lead_lines.push("selected=none".to_string());
-        }
-
-        if let Some(workbench) = &self.workbench {
-            lead_lines.push(format!(
-                "workbench rev={} title=\"{}\" requests={} training_rows={}",
-                workbench.rev_id,
-                workbench.title,
-                workbench.request_labels.len(),
-                workbench.training_rows
-            ));
-        }
+            self.readiness,
+            self.queue_depth,
+            &self.severity_counts,
+            self.selected.as_ref(),
+            self.workbench.as_ref(),
+        );
 
         ReportDocument::new("Patrol operator summary")
             .with_lead_lines(lead_lines)
@@ -159,7 +143,7 @@ impl PatrolOperatorSummary {
 
 fn build_operator_notes(
     report: &PatrolScenarioReport,
-    review_workbench: Option<&ReviewWorkbench>,
+    review_workbench: Option<&PatrolSessionWorkbenchSummary>,
 ) -> Vec<String> {
     let mut notes = vec![
         format!("findings={}", report.findings.len()),
@@ -188,12 +172,7 @@ fn build_operator_notes(
         .findings
         .iter()
         .take(3)
-        .map(|finding| {
-            format!(
-                "{:?} {}: {}",
-                finding.severity, finding.code, finding.message
-            )
-        })
+        .map(format_finding_text)
         .collect::<Vec<_>>();
     if !top_findings.is_empty() {
         notes.push("top_findings".to_string());
@@ -201,15 +180,7 @@ fn build_operator_notes(
     }
 
     if let Some(workbench) = review_workbench {
-        notes.push(format!(
-            "workbench request_labels={}",
-            workbench
-                .requests
-                .iter()
-                .map(|request| request.label.as_str())
-                .collect::<Vec<_>>()
-                .join(",")
-        ));
+        notes.push(workbench.request_labels_line());
     }
 
     notes
@@ -244,16 +215,6 @@ fn severity_counts(
             count: blocker,
         },
     ]
-}
-
-fn severity_counts_line(counts: &[PatrolSessionSeverityCount]) -> String {
-    let mut parts = Vec::new();
-
-    for count in counts {
-        parts.push(format!("{:?}={}", count.severity, count.count));
-    }
-
-    format!("severity_counts {}", parts.join(" "))
 }
 
 #[cfg(test)]

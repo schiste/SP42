@@ -1,3 +1,6 @@
+use sp42_core::OAuthClientConfig;
+use url::Url;
+
 const FALLBACK_DEFAULT_WIKI_ID: &str = "frwiki";
 
 #[must_use]
@@ -137,6 +140,46 @@ pub fn normalize_base_url(value: &str) -> String {
     value.trim().trim_end_matches('/').to_string()
 }
 
+// The preview only needs public OAuth metadata. The server owns the
+// client secret and the token exchange.
+pub(super) fn oauth_preview_config() -> Result<OAuthClientConfig, &'static str> {
+    let client_id =
+        option_env!("SP42_WIKIMEDIA_CLIENT_APPLICATION_KEY").unwrap_or("local-dev-client-id");
+    let callback = option_env!("SP42_WIKIMEDIA_OAUTH_CALLBACK_URL")
+        .unwrap_or("http://localhost:4173/oauth/callback");
+    parse_oauth_preview_config(client_id, callback)
+}
+
+fn parse_oauth_preview_config(
+    client_id: &str,
+    callback: &str,
+) -> Result<OAuthClientConfig, &'static str> {
+    let invalid_callback =
+        "Configure an HTTP or HTTPS callback URL without credentials or a fragment.";
+    let redirect_uri = Url::parse(callback).map_err(|_| invalid_callback)?;
+    if !matches!(redirect_uri.scheme(), "http" | "https")
+        || !redirect_uri.username().is_empty()
+        || redirect_uri.password().is_some()
+        || redirect_uri.fragment().is_some()
+    {
+        return Err(invalid_callback);
+    }
+    Ok(OAuthClientConfig {
+        client_id: client_id.to_string(),
+        authorize_url: Url::parse("https://meta.wikimedia.org/w/rest.php/oauth2/authorize")
+            .map_err(|_| "Invalid Wikimedia authorization URL.")?,
+        token_url: Url::parse("https://meta.wikimedia.org/w/rest.php/oauth2/access_token")
+            .map_err(|_| "Invalid Wikimedia token URL.")?,
+        redirect_uri,
+        scopes: vec![
+            "basic".to_string(),
+            "editpage".to_string(),
+            "patrol".to_string(),
+            "rollback".to_string(),
+        ],
+    })
+}
+
 fn build_api_base_url() -> Option<String> {
     option_env!("SP42_API_BASE_URL").and_then(non_empty_string)
 }
@@ -201,6 +244,24 @@ fn runtime_meta_content(name: &str) -> Option<String> {
 mod tests {
     use super::{configured_default_wiki_id, join_base_and_path, normalize_base_url};
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn preview_rejects_invalid_callbacks_without_echoing_input() {
+        for callback in [
+            "invalid-canary",
+            "file:///canary",
+            "https://user:canary@example.org/callback",
+            "https://example.org/callback#canary",
+        ] {
+            let Err(message) = super::parse_oauth_preview_config("public-id", callback) else {
+                panic!("unsafe callback accepted");
+            };
+            assert!(!message.contains("canary"));
+        }
+        let callback = "https://example.org/oauth/callback";
+        let config = super::parse_oauth_preview_config("public-id", callback).unwrap();
+        assert_eq!(config.redirect_uri.as_str(), callback);
+    }
 
     // origin parsing/comparison is now tested in sp42_platform::origin.
 

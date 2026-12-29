@@ -143,12 +143,7 @@ impl<T: Expiring> ExpiringEntries<T> {
 }
 
 pub(crate) type SharedSessions = Arc<RwLock<ExpiringEntries<StoredSession>>>;
-#[derive(Default)]
-pub(crate) struct LocalCapabilities {
-    pub(crate) report: RwLock<Option<CachedCapabilityReport>>,
-    pub(crate) probes: Flights<String, DevAuthCapabilityReport>,
-}
-pub(crate) type SharedCapabilityCache = Arc<LocalCapabilities>;
+pub(crate) type SharedCapabilityCache = Arc<SessionCache>;
 pub(crate) type SharedPendingOAuthLogins = Arc<RwLock<ExpiringEntries<PendingOAuthLogin>>>;
 pub(crate) type SharedIngestionSupervisor =
     Arc<RwLock<HashMap<String, Arc<IngestionSupervisorSnapshot>>>>;
@@ -377,15 +372,63 @@ pub(crate) struct CachedCapabilityReport {
     pub(crate) report: DevAuthCapabilityReport,
 }
 
+/// One sign-in and wiki. The numeric identifier isolates new fills
+/// from retired work without putting a bearer in a key.
+#[derive(Debug)]
+pub(crate) struct WikiGrant {
+    valid: AtomicBool,
+}
+
+impl WikiGrant {
+    pub(crate) fn active(&self) -> bool {
+        self.valid.load(Ordering::Acquire)
+    }
+}
+
+/// Only the registry owns this wrapper. Expiration, capacity eviction and
+/// explicit revocation all fence outstanding readers before reusing a wiki.
+struct RegisteredGrant(Arc<WikiGrant>);
+
+impl Drop for RegisteredGrant {
+    fn drop(&mut self) {
+        self.0.valid.store(false, Ordering::Release);
+    }
+}
+
+enum Reports {
+    Session(BoundedCache<String, CachedCapabilityReport>),
+    // Keep the latest observation even after its TTL for the health endpoint.
+    Local(Option<Arc<CachedCapabilityReport>>),
+}
+
+impl Reports {
+    fn evict(&mut self, wiki_id: &str) {
+        match self {
+            Self::Session(reports) => {
+                reports.remove(&wiki_id.to_owned());
+            }
+            Self::Local(last) => {
+                if last
+                    .as_ref()
+                    .is_some_and(|cache| cache.report.wiki_id == wiki_id)
+                {
+                    *last = None;
+                }
+            }
+        }
+    }
+}
+
 /// A fresh owner for each sign-in. Snapshots can outlive a logout, but
 /// cannot repopulate the retired owner's reports.
 pub(crate) struct SessionCache {
     permission_epoch: AtomicU64,
+    grants: std::sync::Mutex<BoundedCache<String, RegisteredGrant>>,
     revisions: OnceLock<Weak<RevisionStore>>,
     generation: u64,
     pub(crate) probes: Flights<String, DevAuthCapabilityReport>,
     active: AtomicBool,
-    reports: std::sync::Mutex<BoundedCache<String, CachedCapabilityReport>>,
+    reports: std::sync::Mutex<Reports>,
 }
 
 impl Default for SessionCache {
@@ -394,19 +437,48 @@ impl Default for SessionCache {
         Self {
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
             permission_epoch: AtomicU64::new(0),
+            grants: std::sync::Mutex::new(BoundedCache::new(128, 64 * 1024, 5 * 60_000)),
             revisions: OnceLock::new(),
             active: AtomicBool::new(true),
             probes: Flights::default(),
-            reports: std::sync::Mutex::new(BoundedCache::new(
+            reports: std::sync::Mutex::new(Reports::Session(BoundedCache::new(
                 16,
                 512 * 1024,
                 crate::CAPABILITY_CACHE_TTL_MS,
-            )),
+            ))),
         }
     }
 }
 
 impl SessionCache {
+    pub(crate) fn local() -> Self {
+        Self {
+            reports: std::sync::Mutex::new(Reports::Local(None)),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn local_report(&self) -> Option<Arc<CachedCapabilityReport>> {
+        match &*self.reports.lock().expect("reports") {
+            Reports::Local(cache) => cache.clone(),
+            Reports::Session(_) => None,
+        }
+    }
+
+    pub(crate) fn grant(&self, wiki_id: &str, now: i64) -> Arc<WikiGrant> {
+        let mut grants = self.grants.lock().expect("grants");
+        let key = wiki_id.to_owned();
+        if let Some(scope) = grants.get(&key, now) {
+            return Arc::clone(&scope.0);
+        }
+        let grant = Arc::new(WikiGrant {
+            valid: AtomicBool::new(self.active()),
+        });
+        let bytes = key.len().saturating_add(std::mem::size_of::<WikiGrant>());
+        grants.insert(key, RegisteredGrant(Arc::clone(&grant)), bytes, now);
+        grant
+    }
+
     pub(crate) fn seeded(report: DevAuthCapabilityReport, fetched_at_ms: i64) -> Arc<Self> {
         let owner = Arc::new(Self::default());
         owner.insert(
@@ -421,9 +493,13 @@ impl SessionCache {
 
     fn retire(&self) {
         self.active.store(false, Ordering::Release);
+        self.grants.lock().expect("grants").clear();
         self.probes.clear();
         self.purge_revisions(None);
-        self.reports.lock().expect("reports").clear();
+        match &mut *self.reports.lock().expect("reports") {
+            Reports::Session(reports) => reports.clear(),
+            Reports::Local(last) => *last = None,
+        }
     }
 
     pub(crate) fn active(&self) -> bool {
@@ -438,28 +514,32 @@ impl SessionCache {
     }
 
     pub(crate) fn invalidate(&self, wiki_id: &str) {
-        self.purge_revisions(Some(wiki_id));
+        // Admission uses the same mutex. A new request cannot observe a
+        // replacement grant before the previous owner's values are gone.
+        let mut grants = self.grants.lock().expect("grants");
+        self.permission_epoch.fetch_add(1, Ordering::Release);
+        drop(grants.remove(&wiki_id.to_owned()));
         self.probes
             .invalidate(&wiki_id.to_owned(), || self.evict(wiki_id));
-        // Fence responses already in progress, even after a warm pair hit.
-        self.permission_epoch.fetch_add(1, Ordering::Release);
+        self.purge_revisions(Some(wiki_id));
     }
 
     pub(crate) fn evict(&self, wiki_id: &str) {
-        self.reports
-            .lock()
-            .expect("reports")
-            .remove(&wiki_id.to_owned());
+        self.reports.lock().expect("reports").evict(wiki_id);
     }
 
     pub(crate) fn get(&self, wiki_id: &str, now: i64) -> Option<DevAuthCapabilityReport> {
         let mut reports = self.reports.lock().expect("reports");
-        if !self.active.load(Ordering::Acquire) {
+        if !self.active() {
             return None;
         }
-        reports
-            .get(&wiki_id.to_owned(), now)
-            .map(|entry| entry.report.clone())
+        let cache = match &mut *reports {
+            Reports::Session(cache) => cache.get(&wiki_id.to_owned(), now),
+            Reports::Local(last) => last.as_deref().filter(|cache| {
+                cache.report.wiki_id == wiki_id && crate::cache_is_fresh(cache, now)
+            }),
+        }?;
+        Some(cache.report.clone())
     }
 
     pub(crate) fn insert(&self, wiki_id: String, entry: CachedCapabilityReport) {
@@ -477,9 +557,14 @@ impl SessionCache {
         }
         if let Some(weight) = weight {
             let time = entry.fetched_at_ms;
-            reports.insert(wiki_id, entry, weight, time);
+            match &mut *reports {
+                Reports::Session(cache) => {
+                    cache.insert(wiki_id, entry, weight, time);
+                }
+                Reports::Local(last) => *last = Some(Arc::new(entry)),
+            }
         } else {
-            reports.remove(&wiki_id);
+            reports.evict(&wiki_id);
         }
     }
 }
@@ -592,7 +677,9 @@ mod tests {
                 },
             );
         }
-        assert_eq!(cache.reports.lock().unwrap().len(), 16);
+        assert!(
+            matches!(&*cache.reports.lock().unwrap(), super::Reports::Session(reports) if reports.len() == 16)
+        );
         assert!(cache.get("wiki0", 51).is_none());
         assert!(cache.get("wiki19", 51).is_some());
         assert!(

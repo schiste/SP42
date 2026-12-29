@@ -74,7 +74,7 @@ use crate::runtime_status::{
 };
 use crate::session_runtime::current_session_snapshot;
 use crate::state::{AppState, CachedCapabilityReport, SessionSnapshot};
-use crate::wikimedia_capabilities::probe_with_targets;
+use crate::wikimedia_capabilities::probe_scoped;
 
 const CAPABILITY_CACHE_TTL_MS: i64 = 30_000;
 
@@ -349,7 +349,7 @@ async fn start() -> io::Result<()> {
     let state = AppState {
         verification: settings.verification,
         operations: Arc::default(),
-        capability_cache: Arc::default(),
+        capability_cache: Arc::new(state::SessionCache::local()),
         sessions: Arc::default(),
         pending_oauth_logins: Arc::default(),
         revisions: Arc::default(),
@@ -879,59 +879,45 @@ async fn capability_report_for_subject(
 ) -> DevAuthCapabilityReport {
     let (owner, token) = match &subject {
         CapabilityProbeSubject::Session(session) => (
-            Some(&session.capability_cache),
+            &session.capability_cache,
             Some(session.access_token.as_str()),
         ),
-        CapabilityProbeSubject::LocalToken => (None, state.shared_local_access_token()),
+        CapabilityProbeSubject::LocalToken => {
+            (&state.capability_cache, state.shared_local_access_token())
+        }
     };
     let config = match resolved_wiki_config(state, wiki_id) {
         Ok(config) => config,
-        Err(error) => {
-            if let Some(owner) = owner {
-                owner.invalidate(wiki_id);
-            }
-            return unavailable_probe(wiki_id, error);
-        }
+        Err(error) => return unavailable_probe(wiki_id, error),
     };
     let oauth = state.local_oauth.status();
-    // Never consult or seed local-token state outside the local deployment.
+    let on_denial = session_runtime::revoke_grant(owner, wiki_id);
     let probe = || {
-        probe_with_targets(
+        probe_scoped(
             &state.http_client,
             token,
             &oauth,
             &config,
             &state.capability_targets,
-            None,
+            &on_denial,
         )
     };
+    // Never consult or seed local-token state outside the local deployment.
     if token.is_none() {
         return probe().await;
     }
-    let flights = owner.map_or(&state.capability_cache.probes, |owner| &owner.probes);
-    let ticket = flights.enter(wiki_id.to_owned(), force_refresh);
+    let grant = owner.grant(wiki_id, state.clock.now_ms());
+    let ticket = owner.probes.enter(wiki_id.to_owned(), force_refresh);
     let superseded = || unavailable_probe(wiki_id, "capability probe is no longer current".into());
-    ticket
+    let report = ticket
         .result(async {
-            if let Some(owner) = owner {
-                if !owner.active() {
-                    return superseded();
-                }
-                if ticket.forced() {
-                    ticket.commit(|| owner.evict(wiki_id));
-                } else if let Some(report) = owner.get(wiki_id, state.clock.now_ms()) {
-                    return report;
-                }
-            } else {
-                let mut slot = state.capability_cache.report.write().await;
-                if let Some(cache) = slot.as_ref()
-                    && cache.report.wiki_id == wiki_id
-                {
-                    if !ticket.forced() && cache_is_fresh(cache, state.clock.now_ms()) {
-                        return cache.report.clone();
-                    }
-                    ticket.commit(|| *slot = None);
-                }
+            if !owner.active() || !grant.active() {
+                return superseded();
+            }
+            if ticket.forced() {
+                ticket.commit(|| owner.evict(wiki_id));
+            } else if let Some(report) = owner.get(wiki_id, state.clock.now_ms()) {
+                return report;
             }
 
             let report = probe().await;
@@ -940,29 +926,28 @@ async fn capability_report_for_subject(
                 fetched_at_ms: state.clock.now_ms(),
                 report: report.clone(),
             };
-            let current = if let Some(owner) = owner {
-                state.sessions.write().await.expire(state.clock.now_ms());
-                ticket.commit(|| owner.insert(wiki_id.to_owned(), entry)) && owner.active()
-            } else {
-                let mut slot = state.capability_cache.report.write().await;
-                ticket.commit(|| {
-                    if report.checked && report.error.is_none() {
-                        *slot = Some(entry);
-                    } else if slot
-                        .as_ref()
-                        .is_some_and(|old| old.report.wiki_id == wiki_id)
-                    {
-                        *slot = None;
-                    }
-                })
-            };
+            let current = ticket.commit(|| {
+                if grant.active() {
+                    owner.insert(wiki_id.to_owned(), entry);
+                }
+            });
             if current || report.error.is_some() {
                 report
             } else {
                 superseded()
             }
         })
-        .await
+        .await;
+    // A follower may not resume until after the leader's successful probe
+    // and a subsequent logout, expiry or authoritative refusal.
+    if matches!(subject, CapabilityProbeSubject::Session(_)) {
+        state.sessions.write().await.expire(state.clock.now_ms());
+    }
+    if report.error.is_some() || (owner.active() && grant.active()) {
+        report
+    } else {
+        superseded()
+    }
 }
 
 async fn capability_report_for_local_token(

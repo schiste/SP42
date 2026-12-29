@@ -1,3 +1,5 @@
+pub(crate) mod file_lock;
+
 use std::time::Instant;
 
 use axum::{

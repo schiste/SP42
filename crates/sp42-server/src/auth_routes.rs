@@ -411,7 +411,12 @@ pub(crate) async fn post_local_credentials(
     }
 
     let saved_keys: Vec<String> = updates.iter().map(|(key, _)| key.clone()).collect();
-    match crate::local_env::write_local_credentials(&updates) {
+    let saved =
+        tokio::task::spawn_blocking(move || crate::local_env::write_local_credentials(&updates))
+            .await
+            .map_err(std::io::Error::other)
+            .and_then(std::convert::identity);
+    match saved {
         Ok(file_name) => {
             info!(
                 file_name = file_name.as_str(),

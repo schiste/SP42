@@ -155,7 +155,7 @@ mod tests {
 
     #[wasm_bindgen_test]
     fn grouping_preserves_order_and_handles_delimiters_and_noncontiguous_members() {
-        let mut edits = vec![test_edit(3), test_edit(4), test_edit(2)];
+        let mut edits = [test_edit(3), test_edit(4), test_edit(2)];
         for index in [0, 2] {
             let item = Arc::make_mut(&mut edits[index]);
             item.event.title = "Article|X".into();

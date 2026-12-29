@@ -149,7 +149,7 @@ impl InitialArtifacts {
                 .active
                 .with_value(|active| active.as_ref() == Some(&self.key))
         {
-            activate(artifacts, self.key, self.diff, self.media);
+            activate(artifacts, &self.key, self.diff, self.media);
             return;
         }
         if let Some(diff) = self.diff {
@@ -316,7 +316,7 @@ fn install_selected_diff_effect(selected: SelectedEdit, artifacts: RevisionArtif
             return;
         }
         if let Some(key) = next {
-            activate(artifacts, key, None, None);
+            activate(artifacts, &key, None, None);
         } else {
             clear_selection(artifacts);
         }
@@ -333,14 +333,14 @@ fn clear_selection(artifacts: RevisionArtifactController) {
 
 fn activate(
     artifacts: RevisionArtifactController,
-    key: RevisionPair,
+    key: &RevisionPair,
     diff: Option<ContentDiffReport>,
     media: Option<MediaDiffReport>,
 ) {
     set_hash_rev(key.rev);
     artifacts.active.set_value(Some(key.clone()));
-    select_content(artifacts, &key, diff);
-    select_media(artifacts, &key, media);
+    select_content(artifacts, key, diff);
+    select_media(artifacts, key, media);
 }
 
 fn select_content(
@@ -544,10 +544,12 @@ pub(super) fn invalidate_after_write(
         clear_selection(artifacts);
         // Inline edits keep their source selected. An action that removed
         // it must leave the new selection to the normal pair effect.
-        if selected_edit.with_untracked(|item| item.as_deref().map(RevisionPair::from))
-            == Some(active.clone())
+        if selected_edit
+            .with_untracked(|item| item.as_deref().map(RevisionPair::from))
+            .as_ref()
+            == Some(&active)
         {
-            activate(artifacts, active, None, None);
+            activate(artifacts, &active, None, None);
         }
     }
 }
@@ -556,16 +558,13 @@ pub(super) fn invalidate_after_write(
 fn set_hash_rev(rev_id: u64) {
     #[cfg(target_arch = "wasm32")]
     {
-        if let Some(window) = web_sys::window() {
-            if window
+        if let Some(window) = web_sys::window()
+            && window
                 .location()
                 .set_hash(&format!("rev={rev_id}"))
                 .is_err()
-            {
-                console::warn(
-                    "[SP42] Revision selected, but the address bar could not be updated.",
-                );
-            }
+        {
+            console::warn("[SP42] Revision selected, but the address bar could not be updated.");
         }
     }
 }
@@ -574,6 +573,7 @@ fn set_hash_rev(rev_id: u64) {
 mod tests {
     use super::{Arc, Artifact, create_revision_artifact_controller, invalidate_after_write};
     use leptos::prelude::*;
+    use sp42_types::cache::BoundedCache;
     use wasm_bindgen_test::wasm_bindgen_test;
 
     #[wasm_bindgen_test]
@@ -672,7 +672,7 @@ mod tests {
 
     fn content() -> super::ContentDiffReport {
         super::ContentDiffReport::Entity {
-            diff: Default::default(),
+            diff: sp42_core::EntityDiffReport::default(),
         }
     }
 
@@ -700,7 +700,11 @@ mod tests {
                 other.clone(),
             ] {
                 super::store(artifacts.diff_cache, item.clone(), content());
-                super::store(artifacts.media_cache, item, Default::default());
+                super::store(
+                    artifacts.media_cache,
+                    item,
+                    super::MediaDiffReport::default(),
+                );
             }
             let ticket = Arc::new(());
             artifacts.active.set_value(Some(key.clone()));
@@ -721,8 +725,8 @@ mod tests {
             );
             assert!(matches!(artifacts.content.get_untracked(), Artifact::Empty));
             assert!(matches!(artifacts.media.get_untracked(), Artifact::Empty));
-            assert_eq!(artifacts.diff_cache.with_value(|cache| cache.len()), 1);
-            assert_eq!(artifacts.media_cache.with_value(|cache| cache.len()), 1);
+            assert_eq!(artifacts.diff_cache.with_value(BoundedCache::len), 1);
+            assert_eq!(artifacts.media_cache.with_value(BoundedCache::len), 1);
             assert!(super::lookup(artifacts.diff_cache, &other).is_some());
             assert!(super::lookup(artifacts.media_cache, &other).is_some());
             assert!(super::lookup(artifacts.diff_cache, &key).is_none());
@@ -740,7 +744,11 @@ mod tests {
         let key = pair("enwiki", 10);
         let prefetch = artifacts.prefetch_reads.begin();
         super::store(artifacts.diff_cache, key.clone(), content());
-        super::store(artifacts.media_cache, key.clone(), Default::default());
+        super::store(
+            artifacts.media_cache,
+            key.clone(),
+            super::MediaDiffReport::default(),
+        );
         let request = super::content_request(artifacts, key.clone()).expect("active");
         drop(owner);
         assert!(artifacts.diff_cache.is_disposed());
@@ -751,8 +759,8 @@ mod tests {
         next.with(|| {
             let fresh = create_revision_artifact_controller();
             super::publish_prefetch(&prefetch, artifacts.diff_cache, &key, content());
-            assert!(fresh.diff_cache.with_value(|items| items.is_empty()));
-            assert!(fresh.media_cache.with_value(|items| items.is_empty()));
+            assert!(fresh.diff_cache.with_value(BoundedCache::is_empty));
+            assert!(fresh.media_cache.with_value(BoundedCache::is_empty));
             assert!(fresh.pending_diffs.with_value(Vec::is_empty));
         });
         drop(request);
@@ -775,7 +783,7 @@ mod tests {
                 }),
             };
             initial.apply(artifacts, Some(edit.as_ref()));
-            assert!(artifacts.media_cache.with_value(|cache| cache.is_empty()));
+            assert!(artifacts.media_cache.with_value(BoundedCache::is_empty));
             assert!(
                 artifacts
                     .media
@@ -792,7 +800,7 @@ mod tests {
                     },
                 );
             }
-            assert_eq!(artifacts.diff_cache.with_value(|cache| cache.len()), 16);
+            assert_eq!(artifacts.diff_cache.with_value(BoundedCache::len), 16);
             artifacts.media_cache.with_value(|cache| {
                 assert!(cache.len() < 8);
                 assert!(cache.weight() <= MediaDiffReport::LIMIT);

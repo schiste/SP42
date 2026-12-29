@@ -13,7 +13,7 @@ Green topics go directly to a worker. For Yellow topics, scope each turn to one 
 
 ## Wave 2 · Trust and architectural boundaries
 
-- [ ] #11 Configuration hygiene and secret isolation — Green
+- [ ] #11 Configuration hygiene and secret isolation — Green · A recorded
 - [ ] #5 Type safety and boundary validation — Green
 - [ ] #12 Redundant defensive checks — Green
 - [ ] #14 Architectural layer violations — Red
@@ -184,3 +184,31 @@ Preserve security engines and required compatibility facades. No JS package tree
 - `index.html:28` disabled release Wasm optimization. With the patched dependencies the previous raw ceiling failed locally (3,490,411 bytes) and on the first GitHub run of #199 (3,495,272). The first experiment stripped symbols before binding generation. Its browser smoke tests passed but it changed generated imports and exports. Discarded that approach.
 - Trunk 0.22.3 with Binaryen 131 after binding generation reduced the packaged release from 3,490,411 to 1,789,016 bytes raw and from 913,028 to 676,042 bytes gzip. All 33 generated exports matched. The only import removed was the unused `createElementNS` binding. The same six mobile/light and desktop/dark Chromium smoke paths passed with local fixture responses. Reduced aggregate ceilings to 1,835,008 raw and 720,896 gzip. The result remains above the Constitution's 800 KB / 400 KB goal. No A+ claim.
 - Dead-code batches are [#200](https://github.com/schiste/SP42/pull/200) through [#206](https://github.com/schiste/SP42/pull/206). The dependency batches build on their combined tree with #199. Local results are distinct from CI, project lead approval and merge status.
+
+## #11 · Configuration and secret isolation
+
+### A · Manifest at 03d13e9
+
+The full tracked snapshot passed Gitleaks 8.28.0 (6.65 MB). No private value was confirmed in the browser release. Remaining issues concern runtime exposure, configuration validation and repeated reads. File paths below start in `crates/`.
+
+| Location | Risk | Proposed action |
+|---|---|---|
+| `sp42-server/src/auth_routes.rs:347–353,444–446`, `action_routes.rs:72–77`, `main.rs:931–950` | Traces include session cookie identifiers and personal data. | Keep event names, operation status and safe numeric metadata. |
+| `sp42-server/src/local_env.rs:9–14`, `state.rs:77–111`, `runtime_adapters.rs:53–56` | Derived Debug includes credentials. | Remove unnecessary derives or mask sensitive fields. |
+| `sp42-server/src/wikimedia_capabilities.rs:105–131,342–416`, `oauth_runtime.rs:197–234` | Token and profile failures copy remote response text into reports or errors. | Keep stage and status, test with sentinel values. |
+| `sp42-server/src/deployment.rs:80–90,137–149`, `oauth_runtime.rs:73–96`, `main.rs:291–304` | Unchecked public URL components, repeated environment read, raw URL in errors and logs. | Validate before binding, reuse the startup value and constrain forwarded protocol. |
+| `sp42-server/src/ingestion_supervisor.rs:16–40`, `wikimedia_capabilities.rs:28–41`, `main.rs:1167–1179` | Bad poll values silently default, worker list can be empty, override URLs are parsed late. | Parse once, reject malformed settings and retain loopback test fixtures. |
+| `sp42-server/src/static_assets.rs:32,87`, `routes.rs:52`, `runtime_adapters.rs:42`, `citation_routes.rs:309–323,409–422` | Multiple config reads on request paths. | Share startup paths and configured clients, keep optional features disabled when absent. |
+| `sp42-app/build.rs:22–50`, `src/platform/auth.rs:35–39,123–132,327–350`, `src/app.rs:237–250,288–318` | Public OAuth inputs read in auth code. Preview displays callback data. Saved secrets remain in form state. | Isolate public inputs, redact preview and clear successfully submitted values. |
+| `sp42-app/src/platform/http.rs:59–67`, `src/lib.rs:34–38,58–59`, `sp42-desktop/src-tauri/src/desktop.rs:66–85,189–210` | Raw errors reach diagnostics and unchecked URLs reach public config. | Avoid raw bodies and reject userinfo, queries and fragments. |
+| `sp42-fetch/src/client.rs:168,204–226,268`, `sp42-mcp/src/http.rs:26`, `src/server.rs:219`, `src/verify.rs:89` | Duplicate private-address flag reads and sensitive URLs in errors. | Use one strict opt-in and sanitize failures. |
+| `sp42-inference/src/lib.rs:184,195,227–233`, `sp42-cli/src/main.rs:38,897,3241–3254` | Unvalidated provider URL, duplicate config and raw review errors. | Validate at construction, share provider configuration, retain actionable refusal guidance. |
+| `sp42-coordination/src/runtime.rs:105–107,139–141,173–175,206–209,242–244,274–276,295` | Usernames, free text and messages in traces. | Log safe event and numeric metadata. |
+| `sp42-types/src/model.rs:204–217`, `transport.rs:17–33`, `sp42-platform/src/oauth.rs:28–55`, `action_contracts.rs:11–38`, `dev_auth.rs:34–44`, `wiki_storage.rs:133–139` | Candidate Debug exposures on public types. | Check actual fields, retain Debug trait and serialization contracts. |
+
+Exclude build metadata, smoke tests, public Wikimedia client IDs, deliberate protocol URLs, test fixtures and dedicated startup parsers. Screen the browser output for private settings without mistaking setup instructions for actual credentials. Wave 1 coverage completed at 93.38% for platform-independent code, 64.54% for the server and 84.27% for the workspace excluding xtask.
+
+### #11 B · Regression checks
+
+- The initial source check identified 30 environment reads and sensitive trace fields in 0.19 s. A scan of the packaged release flagged private setting names in two setup messages in 0.14 s. They were instructions, with no evidence of an embedded value. Synthetic tests include an unauthorized browser build variable, a credential trace, and a binary file containing a private prefix.
+- Gitleaks checks a temporary copy of tracked files including working tree edits. The negative control uses a synthetic pattern and a distinct failure code. This check covers the current snapshot, not Git history.

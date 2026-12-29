@@ -12,12 +12,13 @@ use sp42_ui::{
 use crate::components::ui_children;
 use crate::pages::LoadState;
 use crate::platform::auth::{
-    AuthSession, begin_login, bootstrap_local_session, fetch_auth_session, logout,
-    save_local_credentials,
+    AuthSession, bootstrap_local_session, fetch_auth_session, logout, save_local_credentials,
+    try_begin_login,
 };
 use crate::platform::config::{
-    is_local_deployment, is_split_origin_deployment, request_wiki_switch, selected_wiki_id,
+    is_local_deployment, is_split_origin_deployment, selected_wiki_id, try_request_wiki_switch,
 };
+use crate::platform::console;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkspaceView {
@@ -71,6 +72,10 @@ pub fn App() -> impl IntoView {
             Err(_) => {
                 if matches!(auth.get_untracked(), AuthState::Loading) {
                     set_auth.set(AuthState::Unavailable);
+                } else {
+                    console::warn(
+                        "[SP42] Could not refresh the session. Keeping the last known state.",
+                    );
                 }
             }
         }
@@ -162,11 +167,27 @@ fn register_visibility_recheck(refresh: Callback<()>) {
             refresh.run(());
         }
     });
-    let _ = document
-        .add_event_listener_with_callback("visibilitychange", callback.as_ref().unchecked_ref());
+    if document
+        .add_event_listener_with_callback("visibilitychange", callback.as_ref().unchecked_ref())
+        .is_err()
+    {
+        console::warn("[SP42] Could not enable session refresh when returning to this tab.");
+        return;
+    }
     // Leak the closure intentionally — it must live for the page lifetime (the
     // same pattern as the PWA install-prompt listener in `platform/pwa.rs`).
     callback.forget();
+}
+
+fn failure_notice(message: ReadSignal<Option<&'static str>>) -> impl IntoView {
+    move || {
+        message.get().map(|text| {
+            sp42_ui::StatusRegion(
+                sp42_ui::StatusRegionProps::new(ui_children(move || view! { {text} }.into_any()))
+                    .with_tone(Tone::Danger),
+            )
+        })
+    }
 }
 
 /// The unauthenticated login screen (required before the workspace renders).
@@ -183,7 +204,10 @@ fn LoginGate(session: AuthSession, refresh: Callback<()>) -> impl IntoView {
     }
 
     let login_path = session.login_path.clone();
-    let start_login = move |_| begin_login(&login_path, &current_login_next());
+    let (login_error, set_login_error) = signal(None::<&'static str>);
+    let start_login = move |_| {
+        set_login_error.set(try_begin_login(&login_path, &current_login_next()).err());
+    };
 
     let primary = if session.oauth_client_ready {
         Button(
@@ -212,15 +236,27 @@ fn LoginGate(session: AuthSession, refresh: Callback<()>) -> impl IntoView {
     // hard-gated to local mode server-side, so showing it in vps/desktop would
     // be a dead button that posts to a rejected endpoint. Codex review #90.
     let dev_bootstrap = Action::new_local(move |(): &()| async move {
-        let _ = bootstrap_local_session().await;
-        refresh.run(());
+        set_login_error.set(None);
+        match bootstrap_local_session().await {
+            Ok(session) if session.authenticated => refresh.run(()),
+            Ok(_) => set_login_error.set(Some(
+                "The developer token did not start a session. Check the local token and try again.",
+            )),
+            Err(_) => set_login_error.set(Some(
+                "Could not start the local session. Check the server and try again.",
+            )),
+        }
     });
+    let bootstrap_pending = dev_bootstrap.pending();
     let secondary = if is_local_deployment() && session.local_token_available {
         Button(
             ButtonProps::new("Use local developer token")
                 .with_surface(ButtonSurface::Ghost)
+                .with_disabled(Signal::derive(move || bootstrap_pending.get()))
                 .on_click(move |_| {
-                    dev_bootstrap.dispatch_local(());
+                    if !bootstrap_pending.get_untracked() {
+                        dev_bootstrap.dispatch_local(());
+                    }
                 }),
         )
         .into_any()
@@ -248,6 +284,7 @@ fn LoginGate(session: AuthSession, refresh: Callback<()>) -> impl IntoView {
                 )}
                 {primary}
                 {secondary}
+                {failure_notice(login_error)}
             }.into_any())))}
         }
         .into_any()
@@ -411,21 +448,34 @@ fn Workspace(session: AuthSession, refresh: Callback<()>) -> impl IntoView {
         .username
         .clone()
         .unwrap_or_else(|| "Wikimedia user".to_string());
+    let (logout_error, set_logout_error) = signal(None::<&'static str>);
     let do_logout = Action::new_local(move |(): &()| async move {
-        let _ = logout().await;
-        refresh.run(());
+        set_logout_error.set(None);
+        match logout().await {
+            Ok(()) => refresh.run(()),
+            Err(_) => set_logout_error.set(Some(
+                "Could not confirm logout. Check your connection and try again.",
+            )),
+        }
     });
 
+    let logout_pending = do_logout.pending();
     // Wiki picker: point the workspace at any Wikimedia project the server can
     // resolve (ADR-0014). Submitting sets the ?wiki= override and reloads. The
     // datalist is the full embedded site list, fetched once, so the input is a
     // type-to-filter dropdown over every Wikimedia project.
     let (wiki_input, set_wiki_input) = signal(selected_wiki_id());
     let (wiki_options, set_wiki_options) = signal(Vec::<String>::new());
+    let (wiki_error, set_wiki_error) = signal(None::<&'static str>);
     Effect::new(move |ran: Option<bool>| {
         if ran.is_none() {
             wasm_bindgen_futures::spawn_local(async move {
-                set_wiki_options.set(fetch_known_wikis().await);
+                match fetch_known_wikis().await {
+                    Ok(wikis) => set_wiki_options.set(wikis),
+                    Err(_) => set_wiki_error.set(Some(
+                        "Wiki suggestions unavailable. Enter a wiki ID manually.",
+                    )),
+                }
             });
         }
         true
@@ -501,19 +551,24 @@ fn Workspace(session: AuthSession, refresh: Callback<()>) -> impl IntoView {
                         }.into_any()))
                         .on_submit(move |ev| {
                             ev.prevent_default();
-                            request_wiki_switch(&wiki_input.get_untracked());
+                            set_wiki_error.set(try_request_wiki_switch(&wiki_input.get_untracked()).err());
                         })
                     )}
+                    {failure_notice(wiki_error)}
                     {WorkspaceSession(WorkspaceSessionProps::new(ui_children(move || view! {
                         <span>{username.clone()}</span>
                         {Button(
                             ButtonProps::new("Log out")
                                 .with_surface(ButtonSurface::Ghost)
                                 .with_density(Density::Compact)
+                                .with_disabled(Signal::derive(move || logout_pending.get()))
                                 .on_click(move |_| {
-                                    do_logout.dispatch_local(());
+                                    if !logout_pending.get_untracked() {
+                                        do_logout.dispatch_local(());
+                                    }
                                 })
                         )}
+                        {failure_notice(logout_error)}
                     }.into_any())))}
                     {ThemeToggle(theme)}
                 }.into_any()),
@@ -540,13 +595,11 @@ fn Workspace(session: AuthSession, refresh: Callback<()>) -> impl IntoView {
 }
 
 /// Fetch the full list of resolvable Wikimedia `wiki_id`s for the picker
-/// dropdown (`GET /wikis`, the embedded `SiteMatrix` snapshot). Empty on failure.
-async fn fetch_known_wikis() -> Vec<String> {
+/// dropdown (`GET /wikis`, the embedded `SiteMatrix` snapshot).
+async fn fetch_known_wikis() -> Result<Vec<String>, String> {
     let url = crate::platform::config::api_url(sp42_core::routes::WIKIS_PATH);
-    let Ok(bytes) = crate::platform::http::get_bytes(&url, "fetch wiki list").await else {
-        return Vec::new();
-    };
-    parse_known_wikis(&bytes).unwrap_or_default()
+    let bytes = crate::platform::http::get_bytes(&url, "fetch wiki list").await?;
+    parse_known_wikis(&bytes).map_err(|_| "Invalid wiki list".to_string())
 }
 
 fn parse_known_wikis(bytes: &[u8]) -> Result<Vec<String>, serde_json::Error> {
@@ -605,7 +658,9 @@ fn set_workspace_hash(view: WorkspaceView) {
             WorkspaceView::Article => "view=article",
             WorkspaceView::Citation => "view=citation",
         };
-        let _ = window.location().set_hash(hash);
+        if window.location().set_hash(hash).is_err() {
+            console::warn("[SP42] View changed, but the address bar could not be updated.");
+        }
     }
 }
 

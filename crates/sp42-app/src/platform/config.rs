@@ -27,18 +27,27 @@ pub fn selected_wiki_id() -> String {
 /// reloading (the patrol surface binds its wiki at construction).
 #[cfg(target_arch = "wasm32")]
 pub fn request_wiki_switch(wiki_id: &str) {
+    if let Err(message) = try_request_wiki_switch(wiki_id) {
+        super::console::warn(message);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn try_request_wiki_switch(wiki_id: &str) -> Result<(), &'static str> {
     let trimmed = wiki_id.trim();
     if trimmed.is_empty() {
-        return;
+        return Err("Enter a wiki ID before switching.");
     }
-    if let Some(window) = web_sys::window() {
-        let encoded = String::from(js_sys::encode_uri_component(trimmed));
-        // Preserve the view hash (#view=…); replace the query.
-        let hash = window.location().hash().unwrap_or_default();
-        let _ = window
-            .location()
-            .set_href(&format!("/?wiki={encoded}{hash}"));
-    }
+    let location = web_sys::window()
+        .ok_or("Switching wikis needs a browser window.")?
+        .location();
+    let encoded = String::from(js_sys::encode_uri_component(trimmed));
+    let hash = location
+        .hash()
+        .map_err(|_| "Could not read the current view. Try reloading.")?;
+    location
+        .set_href(&format!("/?wiki={encoded}{hash}"))
+        .map_err(|_| "Could not switch wikis. Try again.")
 }
 
 #[cfg(target_arch = "wasm32")]

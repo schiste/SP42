@@ -749,3 +749,13 @@ The host workspace lint skips the Wasm-gated shell. A strict Wasm run at the cac
 - `platform/runtime.rs:349,392`
 
 A separate privacy review found that `pages/patrol/eventstream_controller.rs:58–63` logs the performer and title of each queued edit, potentially including IP addresses. Remove per-edit identifying diagnostics. Extend the configuration gate to detect sensitive fields inside browser console calls. Add a strict Wasm Clippy CI job step as a compiler backstop alongside the fast static checks.
+
+### Changes and browser verification
+
+The new fast check caught one actual browser log in 0.25 s. The stricter compiler run failed on the checkpoint drop before reaching the app. Both now pass, including the browser library, its tests and dependency graph. The public root component carries `#[must_use]`. Leptos removes this attribute from its generated hidden function, confirmed with a minimal macro expansion. Three targeted lint expectations cover that generated function and independent public flags on `StreamEvent` and `PwaEnvironmentStatus`. They fail on obsolete expectations. There are no crate-wide exemptions.
+
+Shared helpers keep filter continuation resets, action ownership, error propagation, ordered history aliases and server query strings. The stream log now reports only a score. A new filter regression test brings Wasm to 171 passed. All 14 worker tests passed. The recurring Chrome report test now also switches accounts while a draft is open, checks the old editor is detached, verifies five session diagnostics are absent and requires one POST from ten logout clicks. The full loopback suite passed against the release. The other static checks passed, with 1.20% duplicated production lines.
+
+Trunk and Binaryen produced 1,600,118 raw and 672,611 gzip bytes. The release gate now permits at most 1,703,936 raw and 704,512 gzip across all Wasm chunks. This is a regression limit, still above the constitutional goal.
+
+The native build, 1,428 host tests (one credentialed test ignored), strict workspace Clippy, documentation with warnings denied, secret and supply-chain scans passed. Diff review checked filter event timing, stale response handling, wire flags, closure ownership and checkpoint cleanup. A separate server review found additional permission invalidation paths under #15. Keep that item open through the follow-up.

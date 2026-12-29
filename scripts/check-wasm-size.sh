@@ -38,8 +38,10 @@ dist="${1:-target/dist/sp42-app}"
 # Audit 13 enables Binaryen size optimization after binding generation.
 # Trunk measures 1,789,016 raw / 676,042 gzip. Round up to the next
 # 64 KiB boundary to allow for build differences across environments.
-readonly raw_ceiling=1835008   # 1792 KiB
-readonly gzip_ceiling=720896   # 704 KiB
+# Following the payload and startup work, the cache checkpoint measured
+# 1,604,407 raw and 674,335 gzip. Keep headroom for runner differences.
+readonly raw_ceiling=1703936   # 1664 KiB
+readonly gzip_ceiling=704512   # 688 KiB
 
 if [[ "$dist" == "--self-test" ]]; then
   fixture="$(mktemp -d)"

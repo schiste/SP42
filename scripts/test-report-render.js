@@ -41,6 +41,31 @@
     if (editor !== await field(editor.id) || editor.value !== "Unsaved change") {
       throw new Error("Expanding findings reset the editor");
     }
+    // Restore the same document after the session changed in another tab.
+    // Saved shell preferences may survive. The old editor and diagnostics may not.
+    const diagnostics = ["DEV_AUTH_BOOTSTRAP", "COORDINATION_ROOMS", "RUNTIME_STATUS",
+      "SERVER_DEBUG", "BOOTSTRAP_ERRORS"].map(name => "__SP42_" + name + "__");
+    const seed = () => diagnostics.forEach(key => { window[key] = ["first session"]; });
+    const checkCleared = () => {
+      if (editor.isConnected || diagnostics.some(key => window[key] !== undefined)) {
+        throw new Error("Workspace or session diagnostics survived");
+      }
+    };
+    seed();
+    document.cookie = "restored=yes; path=/";
+    window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+    await waitFor(() => document.body.innerText.includes("Second"), "replacement account");
+    checkCleared();
+    (await button("Citations")).click();
+    if ((await field("citation-title")).value === "Fixture article" || document.getElementById(editor.id)) {
+      throw new Error("Prior draft restored in another account");
+    }
+    seed();
+    const logout = await button("Log out");
+    for (let i = 0; i < 10; i++) logout.click();
+    await waitFor(() => document.body.innerText.includes("Sign in to continue"), "login view");
+    checkCleared();
+    if (document.getElementById("citation-title")) throw new Error("Draft remained after logout");
     await fetch("/render-passed", { method: "POST" });
   } catch (error) {
     await fail(error);

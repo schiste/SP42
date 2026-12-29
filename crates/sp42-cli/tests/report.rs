@@ -6,7 +6,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 mod fixtures;
 
-fn report(fail: bool) -> Output {
+fn report(status: &'static str, declared: usize) -> Output {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
@@ -21,10 +21,9 @@ fn report(fail: bool) -> Output {
         let health = requests.remove("/healthz").unwrap();
         // Complete the first endpoint last, so arrival order cannot select the error.
         for mut socket in requests.into_values().chain([health]) {
-            let status = if fail { "503 Unavailable" } else { "200 OK" };
             write!(
                 socket,
-                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{{}}"
+                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {declared}\r\n\r\n{{}}"
             )
             .unwrap();
         }
@@ -67,7 +66,7 @@ fn report(fail: bool) -> Output {
 
 #[test]
 fn report_overlaps_all_nine_unique_reads() {
-    let output = report(false);
+    let output = report("200 OK", 2);
     assert!(
         output.status.success(),
         "{}",
@@ -81,9 +80,18 @@ fn report_overlaps_all_nine_unique_reads() {
 
 #[test]
 fn report_preserves_endpoint_error_priority() {
-    let output = report(true);
+    let output = report("503 Unavailable", 2);
     assert!(!output.status.success());
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("server endpoint /healthz request failed")
     );
+}
+
+#[test]
+fn report_refuses_large_declared_bodies_without_waiting_for_payloads() {
+    let output = report("200 OK", 33 * 1024 * 1024);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains(
+        "server endpoint /healthz payload was invalid: unreadable or oversized response"
+    ));
 }

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use leptos::prelude::*;
-use sp42_core::{EditorIdentity, QueuedEdit};
+use sp42_core::QueuedEdit;
 use sp42_live::live_operator_query_matches;
 
 use crate::platform::console;
@@ -102,7 +102,7 @@ fn group_edits(edits: Vec<QueuedEdit>) -> (Vec<QueuedEdit>, HashMap<u64, Vec<u64
         let key = format!(
             "{}|{}",
             item.event.title,
-            performer_key(&item.event.performer)
+            item.event.performer.stable_label()
         );
         if let Some(group) = groups.iter_mut().find(|(k, _)| k == &key) {
             group.1.push(item);
@@ -141,12 +141,4 @@ fn group_edits(edits: Vec<QueuedEdit>) -> (Vec<QueuedEdit>, HashMap<u64, Vec<u64
     }
 
     (grouped, rev_map)
-}
-
-fn performer_key(performer: &EditorIdentity) -> String {
-    match performer {
-        EditorIdentity::Registered { username } => username.clone(),
-        EditorIdentity::Anonymous { label } => label.clone(),
-        EditorIdentity::Temporary { label } => label.clone(),
-    }
 }

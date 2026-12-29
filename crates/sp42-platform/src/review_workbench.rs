@@ -9,7 +9,7 @@ use crate::action_contracts::{
 use crate::action_executor::{build_patrol_request, build_rollback_request, build_undo_request};
 use crate::errors::ReviewWorkbenchError;
 use crate::training_data::{TrainingLabel, encode_csv, encode_json_line};
-use crate::types::{Action, EditorIdentity, HttpMethod, QueuedEdit, WikiConfig};
+use crate::types::{Action, HttpMethod, QueuedEdit, WikiConfig};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreparedRequestPreview {
@@ -57,7 +57,7 @@ pub fn build_review_workbench(
         config,
         &RollbackRequest {
             title: item.event.title.clone(),
-            user: performer_label(&item.event.performer),
+            user: item.event.performer.stable_label().to_owned(),
             token: token.to_string(),
             summary: note.map(ToString::to_string),
         },
@@ -136,7 +136,7 @@ pub fn build_session_action_execution_requests(
             kind: SessionActionKind::Rollback,
             rev_id: item.event.rev_id,
             title: Some(item.event.title.clone()),
-            target_user: Some(performer_label(&item.event.performer)),
+            target_user: Some(item.event.performer.stable_label().to_owned()),
             undo_after_rev_id: None,
             summary: note.map(ToString::to_string),
             selected_text: None,
@@ -201,13 +201,6 @@ fn to_preview(label: &str, request: &crate::types::HttpRequest) -> PreparedReque
         method: request.method.clone(),
         url: request.url.clone(),
         body: String::from_utf8_lossy(&request.body).into_owned(),
-    }
-}
-
-fn performer_label(performer: &EditorIdentity) -> String {
-    match performer {
-        EditorIdentity::Registered { username } => username.clone(),
-        EditorIdentity::Anonymous { label } | EditorIdentity::Temporary { label } => label.clone(),
     }
 }
 

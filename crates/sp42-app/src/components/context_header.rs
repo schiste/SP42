@@ -42,11 +42,7 @@ pub fn ContextHeader(edit: Option<QueuedEdit>) -> impl IntoView {
     });
 
     let score = edit.score.total;
-    let user_label = match &edit.event.performer {
-        EditorIdentity::Registered { username } => username.clone(),
-        EditorIdentity::Anonymous { label } => label.clone(),
-        EditorIdentity::Temporary { label } => format!("{label} (temp)"),
-    };
+    let user_label = edit.event.performer.stable_label().to_owned();
     let user_type = match &edit.event.performer {
         EditorIdentity::Registered { .. } => "registered",
         EditorIdentity::Anonymous { .. } => "IP",

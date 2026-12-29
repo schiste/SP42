@@ -1,5 +1,5 @@
 use leptos::prelude::*;
-use sp42_core::{EditorIdentity, QueuedEdit};
+use sp42_core::QueuedEdit;
 use sp42_ui::{
     Align, DeltaText, DeltaTextProps, Gap, Inline, InlineProps, InlineState, NavigationItem,
     NavigationItemProps, NavigationItemState, NavigationPane, NavigationPaneProps, ScoreText,
@@ -32,11 +32,7 @@ pub fn QueueColumn(
                         let score = item.score.total;
                         let title = item.event.title.clone();
                         let is_patrolled = item.event.is_patrolled.is_enabled();
-                        let user = match &item.event.performer {
-                            EditorIdentity::Registered { username } => username.clone(),
-                            EditorIdentity::Anonymous { label } => label.clone(),
-                            EditorIdentity::Temporary { label } => label.clone(),
-                        };
+                        let user = item.event.performer.stable_label().to_owned();
                         let delta = item.event.byte_delta;
 
                         let rev_id = item.event.rev_id;

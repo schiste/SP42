@@ -1,4 +1,6 @@
+use axum::body::Bytes;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use axum::{
     Json,
@@ -73,23 +75,34 @@ pub(crate) async fn browser_shell_unavailable() -> impl IntoResponse {
     )
 }
 
-fn static_asset_path(file_name: &str) -> std::io::Result<PathBuf> {
-    let dist_candidate = browser_app_dist_dir().join(file_name);
-    if dist_candidate.try_exists()? {
-        Ok(dist_candidate)
-    } else if file_name == "sw.js" {
-        Ok(app_static_dir().join(file_name))
-    } else {
-        Ok(ui_static_dir().join(file_name))
+async fn read_asset(
+    dist: &std::path::Path,
+    fallback: &std::path::Path,
+) -> std::io::Result<Vec<u8>> {
+    match tokio::fs::read(dist).await {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            tokio::fs::read(fallback).await
+        }
+        result => result,
     }
 }
 
-pub(crate) async fn get_manifest_json() -> impl IntoResponse {
-    serve_static_file(
-        static_asset_path("manifest.json"),
-        "application/manifest+json",
+async fn serve_asset(file_name: &str, content_type: &'static str) -> Response {
+    let fallback = if file_name == "sw.js" {
+        app_static_dir()
+    } else {
+        ui_static_dir()
+    };
+    let result = read_asset(
+        &browser_app_dist_dir().join(file_name),
+        &fallback.join(file_name),
     )
-    .await
+    .await;
+    static_response(result, content_type)
+}
+
+pub(crate) async fn get_manifest_json() -> impl IntoResponse {
+    serve_asset("manifest.json", "application/manifest+json").await
 }
 
 pub(crate) async fn get_runtime_config_js(State(state): State<AppState>) -> impl IntoResponse {
@@ -111,8 +124,12 @@ pub(crate) async fn get_runtime_config_js(State(state): State<AppState>) -> impl
 
 /// The full list of resolvable Wikimedia `wiki_id`s (the embedded `SiteMatrix`
 /// snapshot, ADR-0014), for the workspace wiki picker's filterable dropdown.
-pub(crate) async fn get_wikis() -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "wiki_ids": sp42_wiki::known_wiki_ids() }))
+pub(crate) async fn get_wikis() -> impl IntoResponse {
+    static WIKIS: LazyLock<Bytes> = LazyLock::new(|| {
+        let ids = serde_json::json!({ "wiki_ids": sp42_wiki::known_wiki_ids() });
+        Bytes::from(serde_json::to_vec(&ids).expect("wiki IDs serialize as JSON strings"))
+    });
+    ([(CONTENT_TYPE, "application/json")], Bytes::clone(&WIKIS))
 }
 
 /// The resolved default namespace allowlist for one wiki, so the patrol filter UI
@@ -131,25 +148,20 @@ pub(crate) async fn get_wiki_defaults(
 }
 
 pub(crate) async fn get_service_worker() -> impl IntoResponse {
-    serve_static_file(static_asset_path("sw.js"), "application/javascript").await
+    serve_asset("sw.js", "application/javascript").await
 }
 
 pub(crate) async fn get_offline_html() -> impl IntoResponse {
-    serve_static_file(
-        static_asset_path("offline.html"),
-        "text/html; charset=utf-8",
-    )
-    .await
+    serve_asset("offline.html", "text/html; charset=utf-8").await
 }
 
 pub(crate) async fn get_static_icon(Path(icon_name): Path<String>) -> impl IntoResponse {
     let candidate = ui_static_dir().join("icons").join(&icon_name);
-    match tokio::fs::metadata(&candidate).await {
-        Ok(metadata) if metadata.is_file() => {
-            serve_static_file(Ok(candidate), "image/svg+xml").await
+    match tokio::fs::read(candidate).await {
+        Err(error) if error.kind() == std::io::ErrorKind::IsADirectory => {
+            StatusCode::NOT_FOUND.into_response()
         }
-        Ok(_) => StatusCode::NOT_FOUND.into_response(),
-        Err(error) => static_file_error(&error),
+        result => static_response(result, "image/svg+xml"),
     }
 }
 
@@ -157,12 +169,8 @@ pub(crate) async fn get_favicon() -> impl IntoResponse {
     Redirect::temporary(route_contracts::SP42_ICON_192_PATH)
 }
 
-async fn serve_static_file(path: std::io::Result<PathBuf>, content_type: &'static str) -> Response {
-    let path = match path {
-        Ok(path) => path,
-        Err(error) => return static_file_error(&error),
-    };
-    match tokio::fs::read(path).await {
+fn static_response(result: std::io::Result<Vec<u8>>, content_type: &'static str) -> Response {
+    match result {
         Ok(bytes) => (
             StatusCode::OK,
             [(CONTENT_TYPE, HeaderValue::from_static(content_type))],
@@ -185,6 +193,33 @@ fn static_file_error(error: &std::io::Error) -> Response {
 mod tests {
     use super::{StatusCode, static_file_error};
     use std::io::{Error, ErrorKind};
+
+    #[tokio::test]
+    async fn only_missing_dist_files_use_the_source_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        let dist = root.path().join("dist");
+        let fallback = root.path().join("source");
+        tokio::fs::write(&fallback, b"source").await.unwrap();
+        assert_eq!(
+            super::read_asset(&dist, &fallback).await.unwrap(),
+            b"source"
+        );
+        tokio::fs::write(&dist, b"built").await.unwrap();
+        assert_eq!(super::read_asset(&dist, &fallback).await.unwrap(), b"built");
+        assert!(super::read_asset(root.path(), &fallback).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn wiki_list_keeps_json_type_and_bytes() {
+        use axum::response::IntoResponse;
+        let response = super::get_wikis().await.into_response();
+        assert_eq!(response.headers()[super::CONTENT_TYPE], "application/json");
+        let body = axum::body::to_bytes(response.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let expected = serde_json::json!({"wiki_ids":sp42_wiki::known_wiki_ids()});
+        assert_eq!(body, serde_json::to_vec(&expected).unwrap());
+    }
 
     #[test]
     fn only_missing_assets_return_not_found() {

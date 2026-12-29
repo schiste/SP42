@@ -55,20 +55,25 @@ pub(crate) fn find_rendered_highlight_matches(
     phrases: &[RenderedHighlightPhrase],
 ) -> Vec<(usize, usize)> {
     let mut matches = Vec::new();
-    let mut cursor = 0usize;
-
-    while cursor < text.len() {
-        let candidate = phrases
-            .iter()
-            .filter_map(|phrase| find_rendered_phrase_match(text, cursor, phrase))
-            .min_by(|left, right| left.0.cmp(&right.0).then_with(|| right.1.cmp(&left.1)));
-
-        let Some((start, len)) = candidate else {
-            break;
-        };
+    // A phrase that is absent or starts beyond the winning span does not
+    // need another suffix search. Advance only the overlapping candidates.
+    let mut next = phrases
+        .iter()
+        .map(|phrase| find_rendered_phrase_match(text, 0, phrase))
+        .collect::<Vec<_>>();
+    while let Some((start, len)) = next
+        .iter()
+        .flatten()
+        .copied()
+        .min_by(|left, right| left.0.cmp(&right.0).then_with(|| right.1.cmp(&left.1)))
+    {
         let end = start + len;
         matches.push((start, end));
-        cursor = end;
+        for (candidate, phrase) in next.iter_mut().zip(phrases) {
+            if candidate.is_some_and(|(offset, _)| offset < end) {
+                *candidate = find_rendered_phrase_match(text, end, phrase);
+            }
+        }
     }
 
     matches
@@ -200,6 +205,9 @@ fn find_rendered_phrase_match(
     cursor: usize,
     phrase: &RenderedHighlightPhrase,
 ) -> Option<(usize, usize)> {
+    if phrase.text.is_empty() {
+        return None;
+    }
     let mut search_from = cursor;
     while search_from < text.len() {
         let offset = text[search_from..].find(&phrase.text)?;
@@ -268,6 +276,29 @@ mod tests {
         );
 
         assert_eq!(matches, vec![(0, "Added a major".len())]);
+    }
+
+    #[wasm_bindgen_test]
+    fn retained_matches_handle_overlaps_unicode_and_exhausted_phrases() {
+        let phrases = ["île", "île bleue", "bleue", "absent", "fin", ""].map(|text| {
+            RenderedHighlightPhrase {
+                text: text.into(),
+                whole_word_only: true,
+            }
+        });
+        let text = format!("{}fin", "île bleue îles île ".repeat(1_000));
+        let found = find_rendered_highlight_matches(&text, &phrases);
+        assert_eq!(found.len(), 2_001);
+        assert!(
+            found
+                .into_iter()
+                .map(|(start, end)| &text[start..end])
+                .eq(["île bleue", "île"]
+                    .into_iter()
+                    .cycle()
+                    .take(2_000)
+                    .chain(["fin"]))
+        );
     }
 
     #[wasm_bindgen_test]

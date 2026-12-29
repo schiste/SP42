@@ -16,6 +16,7 @@ use sp42_ui::{
     SectionHeaderProps, Size, Spacer, Stack, StackProps, StatusRegion, StatusRegionProps, Surface,
     Text, TextProps, Tone,
 };
+use std::sync::{Arc, OnceLock};
 
 #[cfg(target_arch = "wasm32")]
 use crate::components::rendered_highlight::find_rendered_highlight_matches;
@@ -27,7 +28,7 @@ use crate::components::rendered_hunk_preview::{
     create_rendered_hunk_preview_controller,
 };
 
-use super::{split_text_lines, ui_children};
+use super::{paged_rows, split_text_lines, ui_children};
 
 /// Action triggered from the diff context menu.
 #[derive(Debug, Clone)]
@@ -99,16 +100,9 @@ fn compute_visibility(segments: &[DiffSegment], context_lines: usize) -> Vec<Seg
     result
 }
 
-#[derive(Clone)]
-struct SegmentData {
-    kind: DiffSegmentKind,
-    text: String,
-    before: Option<DiffLineSpan>,
-    after: Option<DiffLineSpan>,
-    inline_highlights: Vec<InlineSpan>,
-}
+type SegmentData = DiffSegment;
+type Phrases = Arc<[RenderedHighlightPhrase]>;
 
-#[derive(Clone)]
 struct HunkData {
     kind: DiffHunkKind,
     before: Option<DiffLineSpan>,
@@ -120,6 +114,21 @@ struct HunkData {
     move_group: Option<usize>,
     move_role: Option<DiffMoveRole>,
     segments: Vec<SegmentData>,
+    highlights: OnceLock<(Phrases, Phrases)>,
+}
+
+impl HunkData {
+    fn highlights(&self) -> &(Phrases, Phrases) {
+        self.highlights.get_or_init(|| {
+            let phrases = |kind| {
+                collect_rendered_highlight_phrases(rendered_highlight_sources(self), kind).into()
+            };
+            (
+                phrases(DiffSegmentKind::Delete),
+                phrases(DiffSegmentKind::Insert),
+            )
+        })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -152,7 +161,7 @@ pub fn DiffViewer(
     #[prop(optional)] on_edit: Option<Callback<EditAction, bool>>,
 ) -> impl IntoView {
     let (menu_pos, set_menu_pos) = signal(None::<(i32, i32, String)>);
-    let (editing_line, set_editing_line) = signal(None::<(usize, String)>);
+    let (editing_line, set_editing_line) = signal(None::<usize>);
     let rendered_hunks = create_rendered_hunk_preview_controller();
 
     let Some(diff) = diff else {
@@ -182,7 +191,6 @@ pub fn DiffViewer(
 
     let (show_full, set_show_full) = signal(false);
     let (display_mode, set_display_mode) = signal(DiffDisplayMode::SideBySide);
-    let collapsed_plan = compute_visibility(&diff.segments, 3);
     let rendered_context = old_rev_id.and_then(|old_rev_id| {
         Some(RenderedHunkContext::new(
             wiki_id.clone()?,
@@ -191,43 +199,26 @@ pub fn DiffViewer(
         ))
     });
 
-    let seg_data: Vec<SegmentData> = diff
-        .segments
-        .into_iter()
-        .map(|s| SegmentData {
-            kind: s.kind,
-            text: s.text,
-            before: s.before,
-            after: s.after,
-            inline_highlights: s.inline_highlights,
-        })
-        .collect();
-    let hunk_data: Vec<HunkData> = diff
+    let seg_data = Arc::new(diff.segments);
+    let hunk_data = diff
         .hunks
         .into_iter()
-        .map(|hunk| HunkData {
-            kind: hunk.kind,
-            before: hunk.before,
-            after: hunk.after,
-            before_section: hunk.section.before,
-            after_section: hunk.section.after,
-            markers: hunk.markers,
-            notes: hunk.notes,
-            move_group: hunk.move_group,
-            move_role: hunk.move_role,
-            segments: hunk
-                .segments
-                .into_iter()
-                .map(|segment| SegmentData {
-                    kind: segment.kind,
-                    text: segment.text,
-                    before: segment.before,
-                    after: segment.after,
-                    inline_highlights: segment.inline_highlights,
-                })
-                .collect(),
+        .map(|hunk| {
+            Arc::new(HunkData {
+                kind: hunk.kind,
+                before: hunk.before,
+                after: hunk.after,
+                before_section: hunk.section.before,
+                after_section: hunk.section.after,
+                markers: hunk.markers,
+                notes: hunk.notes,
+                move_group: hunk.move_group,
+                move_role: hunk.move_role,
+                segments: hunk.segments,
+                highlights: OnceLock::new(),
+            })
         })
-        .collect();
+        .collect::<Vec<_>>();
 
     DiffViewerShell(DiffViewerShellProps::new(
         "Diff viewer",
@@ -248,87 +239,39 @@ pub fn DiffViewer(
             {DiffBody(DiffBodyProps::new(ui_children(move || view! {
                 {move || {
                     let has_menu = on_tag.is_some();
-                    let render = |seg: &SegmentData, line: usize| {
-                        render_segment_data(seg, line, diff_mode, has_menu, set_menu_pos, editing_line, set_editing_line, on_edit)
-                    };
-                    if diff_mode == DiffMode::Lines && display_mode.get() == DiffDisplayMode::SideBySide {
-                        if show_full.get() {
-                            render_side_by_side_rows(
-                                build_side_by_side_rows(&seg_data, diff_mode),
-                                has_menu,
-                                set_menu_pos,
+                    let split = diff_mode == DiffMode::Lines && display_mode.get() == DiffDisplayMode::SideBySide;
+                    let full = show_full.get();
+                    if !full && !hunk_data.is_empty() {
+                        let context = rendered_context.clone();
+                        return paged_rows(hunk_data.iter().cloned().enumerate().collect(), move |(index, hunk)| {
+                            render_hunk(
+                                hunk, index, split, diff_mode, has_menu, set_menu_pos,
+                                editing_line, set_editing_line, on_edit, context.clone(), rendered_hunks,
                             )
-                        } else if !hunk_data.is_empty() {
-                            hunk_data
-                                .iter()
-                                .enumerate()
-                                .map(|(index, hunk)| {
-                                    render_hunk_side_by_side(
-                                        hunk,
-                                        index + 1,
-                                        index,
-                                        diff_mode,
-                                        has_menu,
-                                        set_menu_pos,
-                                        rendered_context.clone(),
-                                        rendered_hunks,
-                                    )
-                                })
-                                .collect_view()
-                                .into_any()
-                        } else {
-                            render_side_by_side_rows(
-                                build_side_by_side_rows(&seg_data, diff_mode),
-                                has_menu,
-                                set_menu_pos,
-                            )
-                        }
-                    } else if show_full.get() {
-                        seg_data
-                            .iter()
-                            .enumerate()
-                            .map(|(idx, seg)| render(seg, idx + 1))
-                            .collect_view()
-                            .into_any()
-                    } else if !hunk_data.is_empty() {
-                        hunk_data
-                            .iter()
-                            .enumerate()
-                            .map(|(index, hunk)| {
-                                render_hunk(
-                                    hunk,
-                                    index + 1,
-                                    index,
-                                    diff_mode,
-                                    has_menu,
-                                    set_menu_pos,
-                                    editing_line,
-                                    set_editing_line,
-                                    on_edit,
-                                    rendered_context.clone(),
-                                    rendered_hunks,
-                                )
-                            })
-                            .collect_view()
-                            .into_any()
-                    } else {
-                        collapsed_plan
-                            .iter()
-                            .map(|vis| match vis {
-                                SegmentVisibility::Separator(n) => {
-                                    let n = *n;
-                                    DiffSeparator(DiffSeparatorProps::new(format!(
-                                        "... {n} unchanged lines ..."
-                                    )))
-                                    .into_any()
-                                }
-                                SegmentVisibility::Visible(idx) => {
-                                    render(&seg_data[*idx], *idx + 1)
-                                }
-                            })
-                            .collect_view()
-                            .into_any()
+                        });
                     }
+                    if split {
+                        return render_side_by_side_rows(
+                            build_side_by_side_rows(&seg_data, diff_mode), has_menu, set_menu_pos,
+                        );
+                    }
+                    let plan = if full {
+                        (0..seg_data.len()).map(SegmentVisibility::Visible).collect()
+                    } else {
+                        compute_visibility(&seg_data, 3)
+                    };
+                    let segments = Arc::clone(&seg_data);
+                    paged_rows(plan, move |vis| match vis {
+                        SegmentVisibility::Separator(n) => {
+                            DiffSeparator(DiffSeparatorProps::new(format!(
+                                "... {n} unchanged lines ..."
+                            ))).into_any()
+                        }
+                        SegmentVisibility::Visible(idx) => render_segment_data(
+                            &segments[idx], idx + 1, diff_mode, has_menu, set_menu_pos,
+                            editing_line, set_editing_line, on_edit,
+                        ),
+                    })
                 }}
             }.into_any())))}
             {move || {
@@ -472,92 +415,58 @@ fn render_display_mode_controls(
 }
 
 fn render_hunk(
-    hunk: &HunkData,
-    ordinal: usize,
+    hunk: Arc<HunkData>,
     hunk_index: usize,
+    split: bool,
     diff_mode: DiffMode,
     has_menu: bool,
     set_menu_pos: WriteSignal<Option<(i32, i32, String)>>,
-    editing_line: ReadSignal<Option<(usize, String)>>,
-    set_editing_line: WriteSignal<Option<(usize, String)>>,
+    editing_line: ReadSignal<Option<usize>>,
+    set_editing_line: WriteSignal<Option<usize>>,
     on_edit: Option<Callback<EditAction, bool>>,
     rendered_context: Option<RenderedHunkContext>,
     rendered_hunks: RenderedHunkPreviewController,
-) -> leptos::tachys::view::any_view::AnyView {
+) -> AnyView {
+    let ordinal = hunk_index + 1;
     let rendered_toggle =
         render_rendered_hunk_toggle(hunk_index, rendered_context.clone(), rendered_hunks);
-    let hunk_data = hunk.clone();
-    let preview_hunk = hunk_data.clone();
-
+    let preview = render_rendered_hunk_preview(
+        Arc::clone(&hunk),
+        hunk_index,
+        rendered_context,
+        rendered_hunks,
+    );
     DiffHunk(DiffHunkProps::new(ui_children(move || {
-        view! {
-            {render_hunk_header(&hunk_data, ordinal, rendered_toggle)}
-            {render_rendered_hunk_preview(
-                &preview_hunk,
-                hunk_index,
-                rendered_context.clone(),
-                rendered_hunks,
-            )}
-            {DiffRows(DiffRowsProps::new(ui_children(move || view! {
-                {hunk_data
-                    .segments
-                    .iter()
-                    .enumerate()
-                    .map(|(index, segment)| {
-                        let fallback = hunk_data
-                            .before
-                            .as_ref()
-                            .map_or_else(
-                                || hunk_data.after.as_ref().map_or(ordinal, |span| span.start_line + index),
-                                |span| span.start_line + index,
-                            );
-                        render_segment_data(
-                            segment,
-                            fallback,
-                            diff_mode,
-                            has_menu,
-                            set_menu_pos,
-                            editing_line,
-                            set_editing_line,
-                            on_edit,
-                        )
-                    })
-                    .collect_view()}
-            }.into_any())))}
-        }
-        .into_any()
-    })))
-    .into_any()
-}
-
-fn render_hunk_side_by_side(
-    hunk: &HunkData,
-    ordinal: usize,
-    hunk_index: usize,
-    diff_mode: DiffMode,
-    has_menu: bool,
-    set_menu_pos: WriteSignal<Option<(i32, i32, String)>>,
-    rendered_context: Option<RenderedHunkContext>,
-    rendered_hunks: RenderedHunkPreviewController,
-) -> leptos::tachys::view::any_view::AnyView {
-    let rows = build_side_by_side_rows(&hunk.segments, diff_mode);
-    let rendered_toggle =
-        render_rendered_hunk_toggle(hunk_index, rendered_context.clone(), rendered_hunks);
-    let hunk_data = hunk.clone();
-    let preview_hunk = hunk_data.clone();
-
-    DiffHunk(DiffHunkProps::new(ui_children(move || {
-        view! {
-            {render_hunk_header(&hunk_data, ordinal, rendered_toggle)}
-            {render_rendered_hunk_preview(
-                &preview_hunk,
-                hunk_index,
-                rendered_context.clone(),
-                rendered_hunks,
-            )}
-            {render_side_by_side_rows(rows, has_menu, set_menu_pos)}
-        }
-        .into_any()
+        let header = render_hunk_header(&hunk, ordinal, rendered_toggle);
+        let rows = if split {
+            render_side_by_side_rows(
+                build_side_by_side_rows(&hunk.segments, diff_mode),
+                has_menu,
+                set_menu_pos,
+            )
+        } else {
+            DiffRows(DiffRowsProps::new(ui_children(move || {
+                paged_rows((0..hunk.segments.len()).collect(), move |index| {
+                    let fallback = hunk
+                        .before
+                        .as_ref()
+                        .or(hunk.after.as_ref())
+                        .map_or(ordinal, |span| span.start_line + index);
+                    render_segment_data(
+                        &hunk.segments[index],
+                        fallback,
+                        diff_mode,
+                        has_menu,
+                        set_menu_pos,
+                        editing_line,
+                        set_editing_line,
+                        on_edit,
+                    )
+                })
+            })))
+            .into_any()
+        };
+        view! { {header} {preview} {rows} }.into_any()
     })))
     .into_any()
 }
@@ -571,11 +480,12 @@ fn render_rendered_hunk_toggle(
         return ().into_any();
     };
 
-    let toggle_context = context.clone();
+    let toggle_context = context;
+    let expanded = rendered_hunks.expanded(hunk_index);
 
     view! {
         {move || {
-            let label = if rendered_hunks.is_expanded(hunk_index) {
+            let label = if expanded.get() {
                 "Hide rendered"
             } else {
                 "Show rendered"
@@ -597,7 +507,7 @@ fn render_rendered_hunk_toggle(
 }
 
 fn render_rendered_hunk_preview(
-    hunk: &HunkData,
+    hunk: Arc<HunkData>,
     hunk_index: usize,
     rendered_context: Option<RenderedHunkContext>,
     rendered_hunks: RenderedHunkPreviewController,
@@ -606,22 +516,10 @@ fn render_rendered_hunk_preview(
         return ().into_any();
     }
 
-    let before_highlights = collect_rendered_highlight_phrases(
-        rendered_highlight_sources(hunk),
-        DiffSegmentKind::Delete,
-    );
-    let after_highlights = collect_rendered_highlight_phrases(
-        rendered_highlight_sources(hunk),
-        DiffSegmentKind::Insert,
-    );
-
+    let visible = rendered_hunks.visible_preview(hunk_index);
     view! {
         {move || {
-            if !rendered_hunks.is_expanded(hunk_index) {
-                return ().into_any();
-            }
-
-            match rendered_hunks.state(hunk_index) {
+            match visible.get() {
                 None => ().into_any(),
                 Some(Preview::Loading) => {
                     Card(
@@ -657,25 +555,23 @@ fn render_rendered_hunk_preview(
                 }
                 Some(Preview::Ready(preview)) => {
                     let warnings = preview.warnings.clone();
-                    let before = preview.before.clone();
-                    let after = preview.after.clone();
-                    let before_highlights = before_highlights.clone();
-                    let after_highlights = after_highlights.clone();
+                    let before_title = format!("Before · {}", preview.before.section_label);
+                    let after_title = format!("After · {}", preview.after.section_label);
+                    let before_html = preview.before.html().to_owned();
+                    let after_html = preview.after.html().to_owned();
+                    let (before_highlights, after_highlights) = hunk.highlights().clone();
                     Card(
                         CardProps::new(ui_children(move || view! {
                             {Grid(
                                 GridProps::new(ui_children(move || view! {
                                     {Stack(
                                         StackProps::new(ui_children(move || view! {
-                                            {SectionHeader(SectionHeaderProps::new(format!(
-                                                "Before · {}",
-                                                before.section_label.clone()
-                                            )))}
+                                            {SectionHeader(SectionHeaderProps::new(before_title))}
                                             {Card(
                                                 CardProps::new(ui_children(move || view! {
                                                     <RenderedHtmlPane
-                                                        html=before.html().to_string()
-                                                        highlight_phrases=before_highlights.clone()
+                                                        html=before_html
+                                                        highlight_phrases=before_highlights
                                                         highlight_tone=RenderedHighlightTone::Remove
                                                     />
                                                 }.into_any()))
@@ -686,15 +582,12 @@ fn render_rendered_hunk_preview(
                                     )}
                                     {Stack(
                                         StackProps::new(ui_children(move || view! {
-                                            {SectionHeader(SectionHeaderProps::new(format!(
-                                                "After · {}",
-                                                after.section_label.clone()
-                                            )))}
+                                            {SectionHeader(SectionHeaderProps::new(after_title))}
                                             {Card(
                                                 CardProps::new(ui_children(move || view! {
                                                     <RenderedHtmlPane
-                                                        html=after.html().to_string()
-                                                        highlight_phrases=after_highlights.clone()
+                                                        html=after_html
+                                                        highlight_phrases=after_highlights
                                                         highlight_tone=RenderedHighlightTone::Add
                                                     />
                                                 }.into_any()))
@@ -754,7 +647,7 @@ fn rendered_highlight_sources(
 #[component]
 fn RenderedHtmlPane(
     html: String,
-    highlight_phrases: Vec<RenderedHighlightPhrase>,
+    highlight_phrases: Phrases,
     highlight_tone: RenderedHighlightTone,
 ) -> impl IntoView {
     let container_ref = NodeRef::<html::Div>::new();
@@ -844,45 +737,39 @@ fn build_side_by_side_rows(segments: &[SegmentData], diff_mode: DiffMode) -> Vec
     let mut index = 0usize;
 
     while index < segments.len() {
-        match segments[index].kind {
+        let (left, right) = match segments[index].kind {
             DiffSegmentKind::Equal => {
-                let left_cells = expand_segment_cells(&segments[index], false, diff_mode);
-                let right_cells = expand_segment_cells(&segments[index], true, diff_mode);
-                let row_count = left_cells.len().max(right_cells.len());
-                for row_index in 0..row_count {
-                    rows.push(SideBySideRow {
-                        left: left_cells.get(row_index).cloned(),
-                        right: right_cells.get(row_index).cloned(),
-                    });
-                }
+                let segment = &segments[index];
                 index += 1;
+                (
+                    expand_segment_cells(segment, false, diff_mode),
+                    expand_segment_cells(segment, true, diff_mode),
+                )
             }
             DiffSegmentKind::Delete | DiffSegmentKind::Insert => {
                 let run_start = index;
                 while index < segments.len() && segments[index].kind != DiffSegmentKind::Equal {
                     index += 1;
                 }
-                let change_run = &segments[run_start..index];
-                let left_cells = change_run
-                    .iter()
-                    .filter(|segment| segment.kind == DiffSegmentKind::Delete)
-                    .flat_map(|segment| expand_segment_cells(segment, false, diff_mode))
-                    .collect::<Vec<_>>();
-                let right_cells = change_run
-                    .iter()
-                    .filter(|segment| segment.kind == DiffSegmentKind::Insert)
-                    .flat_map(|segment| expand_segment_cells(segment, true, diff_mode))
-                    .collect::<Vec<_>>();
-                let row_count = left_cells.len().max(right_cells.len());
-
-                for row_index in 0..row_count {
-                    rows.push(SideBySideRow {
-                        left: left_cells.get(row_index).cloned(),
-                        right: right_cells.get(row_index).cloned(),
-                    });
-                }
+                let cells = |kind, after| {
+                    segments[run_start..index]
+                        .iter()
+                        .filter(|segment| segment.kind == kind)
+                        .flat_map(|segment| expand_segment_cells(segment, after, diff_mode))
+                        .collect::<Vec<_>>()
+                };
+                (
+                    cells(DiffSegmentKind::Delete, false),
+                    cells(DiffSegmentKind::Insert, true),
+                )
             }
-        }
+        };
+        let mut left = left.into_iter();
+        let mut right = right.into_iter();
+        rows.extend((0..left.len().max(right.len())).map(|_| SideBySideRow {
+            left: left.next(),
+            right: right.next(),
+        }));
     }
 
     rows
@@ -896,10 +783,7 @@ fn render_side_by_side_rows(
     DiffRows(DiffRowsProps::new(ui_children(move || {
         view! {
             {DiffSplitHeader(DiffSplitHeaderProps::new("Before", "After"))}
-            {rows
-                .into_iter()
-                .map(|row| render_side_by_side_row(&row, has_menu, set_menu_pos))
-                .collect_view()}
+            {paged_rows(rows, move |row| render_side_by_side_row(row, has_menu, set_menu_pos))}
         }
         .into_any()
     })))
@@ -907,22 +791,20 @@ fn render_side_by_side_rows(
 }
 
 fn render_side_by_side_row(
-    row: &SideBySideRow,
+    row: SideBySideRow,
     has_menu: bool,
     set_menu_pos: WriteSignal<Option<(i32, i32, String)>>,
 ) -> leptos::tachys::view::any_view::AnyView {
-    let row = row.clone();
-
     DiffSplitRow(DiffSplitRowProps::new(ui_children(move || {
         view! {
             {render_side_by_side_cell(
-                row.left.as_ref(),
+                row.left,
                 has_menu,
                 set_menu_pos,
                 false,
             )}
             {render_side_by_side_cell(
-                row.right.as_ref(),
+                row.right,
                 has_menu,
                 set_menu_pos,
                 true,
@@ -967,7 +849,7 @@ fn insert_context_menu(
 }
 
 fn render_side_by_side_cell(
-    cell: Option<&SideBySideCell>,
+    cell: Option<SideBySideCell>,
     has_menu: bool,
     set_menu_pos: WriteSignal<Option<(i32, i32, String)>>,
     allow_insert_menu: bool,
@@ -987,11 +869,15 @@ fn render_side_by_side_cell(
         DiffSegmentKind::Equal => "",
     };
     let aria_text = format!("{aria}{}", cell.text.trim_end());
-    let text = cell.text.clone();
-    let inline_highlights = cell.inline_highlights.clone();
-    let menu_text = text.clone();
+    let text = cell.text;
+    let inline_highlights = cell.inline_highlights;
     let is_insert = allow_insert_menu && cell.kind == DiffSegmentKind::Insert;
-    let line_label = cell.line_label.clone();
+    let menu_text = if is_insert && has_menu {
+        text.clone()
+    } else {
+        String::new()
+    };
+    let line_label = cell.line_label;
 
     let contextmenu = insert_context_menu(is_insert && has_menu, menu_text, set_menu_pos);
 
@@ -1069,12 +955,15 @@ fn expand_segment_cells(
         .max(text_lines.len())
         .max(highlight_lines.len());
 
+    let mut text_lines = text_lines.into_iter();
+    let mut line_labels = line_labels.into_iter();
+    let mut highlight_lines = highlight_lines.into_iter();
     (0..cell_count)
-        .map(|index| SideBySideCell {
+        .map(|_| SideBySideCell {
             kind: segment.kind,
-            text: text_lines.get(index).cloned().unwrap_or_default(),
-            line_label: line_labels.get(index).cloned().unwrap_or_default(),
-            inline_highlights: highlight_lines.get(index).cloned().unwrap_or_default(),
+            text: text_lines.next().unwrap_or_default(),
+            line_label: line_labels.next().unwrap_or_default(),
+            inline_highlights: highlight_lines.next().unwrap_or_default(),
         })
         .collect()
 }
@@ -1218,14 +1107,18 @@ fn collect_text_nodes(node: &web_sys::Node, nodes: &mut Vec<web_sys::Text>) {
     }
 }
 
+fn editing_this_line(editing: ReadSignal<Option<usize>>, index: usize) -> Memo<bool> {
+    Memo::new(move |_| editing.get() == Some(index))
+}
+
 fn render_segment_data(
     segment: &SegmentData,
     fallback_line_num: usize,
     diff_mode: DiffMode,
     has_menu: bool,
     set_menu_pos: WriteSignal<Option<(i32, i32, String)>>,
-    editing_line: ReadSignal<Option<(usize, String)>>,
-    set_editing_line: WriteSignal<Option<(usize, String)>>,
+    editing_line: ReadSignal<Option<usize>>,
+    set_editing_line: WriteSignal<Option<usize>>,
     on_edit: Option<Callback<EditAction, bool>>,
 ) -> leptos::tachys::view::any_view::AnyView {
     let (tone, prefix) = match segment.kind {
@@ -1241,94 +1134,88 @@ fn render_segment_data(
     let aria_text = format!("{aria}{}", segment.text.trim_end());
     let text = segment.text.clone();
     let is_insert = segment.kind == DiffSegmentKind::Insert;
-    let menu_text = text.clone();
     let before_line = format_line_label(segment.before.as_ref(), diff_mode, fallback_line_num);
     let after_line = format_line_label(segment.after.as_ref(), diff_mode, fallback_line_num);
 
     let highlights = segment.inline_highlights.clone();
 
     let line_idx = fallback_line_num;
-    let original_for_edit = text.clone();
+    let is_editing = editing_this_line(editing_line, line_idx);
     let has_edit = on_edit.is_some();
 
     view! {
         {move || {
-            if let Some((edit_idx, _)) = editing_line.get() {
-                if edit_idx == line_idx {
-                    let (save_failed, set_save_failed) = signal(false);
-                    let cancel = move |_| set_editing_line.set(None);
-                    let save = {
-                        let orig = text.clone();
-                        move |_: leptos::ev::Event| {
-                            #[cfg(target_arch = "wasm32")]
-                            {
-                                use wasm_bindgen::JsCast;
-                                let new_text = web_sys::window()
-                                    .and_then(|w| w.document())
-                                    .and_then(|d| d.get_element_by_id(&format!("sp42-edit-{line_idx}")))
-                                    .and_then(|el| el.dyn_into::<web_sys::HtmlTextAreaElement>().ok())
-                                    .map(|ta| ta.value());
-                                let Some(action) = inline_edit_action(&orig, new_text) else {
-                                    set_save_failed.set(true);
-                                    return;
-                                };
-                                if let Some(on_edit) = on_edit {
-                                    if !on_edit.run(action) { return; }
-                                }
-                                set_editing_line.set(None);
+            if is_editing.get() {
+                let (save_failed, set_save_failed) = signal(false);
+                let cancel = move |_| set_editing_line.set(None);
+                let save = {
+                    let orig = text.clone();
+                    move |_: leptos::ev::Event| {
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            use wasm_bindgen::JsCast;
+                            let new_text = web_sys::window()
+                                .and_then(|w| w.document())
+                                .and_then(|d| d.get_element_by_id(&format!("sp42-edit-{line_idx}")))
+                                .and_then(|el| el.dyn_into::<web_sys::HtmlTextAreaElement>().ok())
+                                .map(|ta| ta.value());
+                            let Some(action) = inline_edit_action(&orig, new_text) else {
+                                set_save_failed.set(true);
+                                return;
+                            };
+                            if let Some(on_edit) = on_edit {
+                                if !on_edit.run(action) { return; }
                             }
+                            set_editing_line.set(None);
                         }
-                    };
-                    let keydown = {
-                        let save_fn = save.clone();
-                        move |ev: leptos::ev::KeyboardEvent| {
-                            if ev.key() == "Escape" {
-                                set_editing_line.set(None);
-                            }
-                            if ev.key() == "Enter" && ev.ctrl_key() {
-                                ev.prevent_default();
-                                save_fn(ev.into());
-                            }
+                    }
+                };
+                let keydown = {
+                    let save_fn = save.clone();
+                    move |ev: leptos::ev::KeyboardEvent| {
+                        if ev.key() == "Escape" {
+                            set_editing_line.set(None);
                         }
-                    };
-                    let save_click = save.clone();
-                    return DiffEditPanel(
-                        DiffEditPanelProps::new(
-                            format!("sp42-edit-{line_idx}"),
-                            text.trim_end().to_string(),
-                            ui_children(move || view! {
-                                {move || save_failed.get().then(|| StatusRegion(
-                                    StatusRegionProps::new(ui_children(|| view! {
-                                        "Could not read the edit. Nothing was saved. Try again."
-                                    }.into_any())).with_tone(Tone::Danger)
-                                ))}
-                                {Button(
-                                    ButtonProps::new("Save edit (Ctrl+Enter)")
-                                        .with_tone(Tone::Success)
-                                        .with_density(Density::Compact)
-                                        .on_click(move |e| save_click(e.into()))
-                                )}
-                                {Button(
-                                    ButtonProps::new("Cancel (Esc)")
-                                        .with_surface(ButtonSurface::Ghost)
-                                        .with_density(Density::Compact)
-                                        .on_click(cancel)
-                                )}
-                            }.into_any()),
-                        )
-                        .on_keydown(keydown),
-                    ).into_any();
-                }
+                        if ev.key() == "Enter" && ev.ctrl_key() {
+                            ev.prevent_default();
+                            save_fn(ev.into());
+                        }
+                    }
+                };
+                let save_click = save.clone();
+                return DiffEditPanel(
+                    DiffEditPanelProps::new(
+                        format!("sp42-edit-{line_idx}"),
+                        text.trim_end().to_string(),
+                        ui_children(move || view! {
+                            {move || save_failed.get().then(|| StatusRegion(
+                                StatusRegionProps::new(ui_children(|| view! {
+                                    "Could not read the edit. Nothing was saved. Try again."
+                                }.into_any())).with_tone(Tone::Danger)
+                            ))}
+                            {Button(
+                                ButtonProps::new("Save edit (Ctrl+Enter)")
+                                    .with_tone(Tone::Success)
+                                    .with_density(Density::Compact)
+                                    .on_click(move |e| save_click(e.into()))
+                            )}
+                            {Button(
+                                ButtonProps::new("Cancel (Esc)")
+                                    .with_surface(ButtonSurface::Ghost)
+                                    .with_density(Density::Compact)
+                                    .on_click(cancel)
+                            )}
+                        }.into_any()),
+                    )
+                    .on_keydown(keydown),
+                ).into_any();
             }
 
-            let contextmenu = insert_context_menu(is_insert && has_menu, menu_text.clone(), set_menu_pos);
-            let dblclick = {
-                let original_for_edit = original_for_edit.clone();
-                move |_: leptos::ev::MouseEvent| {
-                    if has_edit {
-                        set_editing_line
-                            .set(Some((line_idx, original_for_edit.trim_end().to_string())));
-                    }
+            let menu_text = if is_insert && has_menu { text.clone() } else { String::new() };
+            let contextmenu = insert_context_menu(is_insert && has_menu, menu_text, set_menu_pos);
+            let dblclick = move |_: leptos::ev::MouseEvent| {
+                if has_edit {
+                    set_editing_line.set(Some(line_idx));
                 }
             };
             let line_text = text.clone();
@@ -1417,6 +1304,59 @@ mod tests {
             }),
             inline_highlights: Vec::new(),
         }
+    }
+
+    #[wasm_bindgen_test]
+    fn only_the_old_and_new_editors_redraw_on_line_changes() {
+        use leptos::prelude::*;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let owner = Owner::new();
+        owner.with(|| {
+            let (line, select) = signal(None);
+            let draws = Arc::new(AtomicUsize::new(0));
+            let lines = (1..=200)
+                .map(|id| {
+                    let active = super::editing_this_line(line, id);
+                    let draws = draws.clone();
+                    Memo::new(move |_| {
+                        draws.fetch_add(1, Ordering::Relaxed);
+                        active.get()
+                    })
+                })
+                .collect::<Vec<_>>();
+            let active = || lines.iter().filter(|line| line.get_untracked()).count();
+            assert_eq!(active(), 0);
+            select.set(Some(4));
+            assert_eq!(active(), 1);
+            select.set(Some(5));
+            assert_eq!(active(), 1);
+            assert_eq!(draws.load(Ordering::Relaxed), 203);
+        });
+    }
+
+    #[wasm_bindgen_test]
+    fn highlight_projection_is_lazy_and_reused_on_reopen() {
+        let hunk = super::HunkData {
+            kind: super::DiffHunkKind::Addition,
+            before: None,
+            after: None,
+            before_section: None,
+            after_section: None,
+            markers: vec![],
+            notes: vec![],
+            move_group: None,
+            move_role: None,
+            segments: vec![segment(DiffSegmentKind::Insert)],
+            highlights: Default::default(),
+        };
+        assert!(hunk.highlights.get().is_none());
+        let (before, after) = hunk.highlights();
+        assert!(before.is_empty());
+        assert_eq!(after.len(), 1);
+        assert!(std::sync::Arc::ptr_eq(after, &hunk.highlights().1));
     }
 
     #[wasm_bindgen_test]

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use futures::future::{AbortHandle, abortable};
 use leptos::prelude::*;
@@ -23,10 +24,10 @@ impl RenderedHunkContext {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) enum Preview {
     Loading,
-    Ready(RenderedHunkPreview),
+    Ready(Arc<RenderedHunkPreview>),
     Failed(String),
 }
 
@@ -40,7 +41,7 @@ impl Preview {
 
     fn from_response(response: Result<Option<RenderedHunkPreview>, String>) -> Self {
         match response {
-            Ok(Some(preview)) => Self::Ready(preview),
+            Ok(Some(preview)) => Self::Ready(Arc::new(preview)),
             Ok(None) => Self::Failed("No rendered preview is available for this hunk.".to_string()),
             Err(error) => Self::Failed(error),
         }
@@ -75,12 +76,17 @@ pub(crate) fn create_rendered_hunk_preview_controller() -> RenderedHunkPreviewCo
 }
 
 impl RenderedHunkPreviewController {
-    pub(crate) fn is_expanded(self, hunk_index: usize) -> bool {
-        self.expanded.with(|items| items.contains(&hunk_index))
+    pub(super) fn expanded(self, hunk_index: usize) -> Memo<bool> {
+        Memo::new(move |_| self.expanded.with(|items| items.contains(&hunk_index)))
     }
 
-    pub(super) fn state(self, hunk_index: usize) -> Option<Preview> {
-        self.previews.with(|items| items.get(&hunk_index).cloned())
+    pub(super) fn visible_preview(self, hunk_index: usize) -> Memo<Option<Preview>> {
+        Memo::new(move |_| {
+            if !self.expanded.with(|items| items.contains(&hunk_index)) {
+                return None;
+            }
+            self.previews.with(|items| items.get(&hunk_index).cloned())
+        })
     }
 
     pub(crate) fn toggle(self, context: RenderedHunkContext, hunk_index: usize) {
@@ -143,6 +149,42 @@ mod tests {
         pending.0.insert(0, handle);
         drop(pending);
         assert!(task.await.is_err());
+    }
+
+    #[wasm_bindgen_test]
+    fn collapsed_hunks_and_sibling_toggles_leave_the_current_preview_alone() {
+        use leptos::prelude::*;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let owner = Owner::new();
+        owner.with(|| {
+            let previews = super::create_rendered_hunk_preview_controller();
+            let current = previews.visible_preview(1);
+            let count = Arc::new(AtomicUsize::new(0));
+            let draws = count.clone();
+            let rendered = Memo::new(move |_| {
+                if matches!(current.get(), Some(Preview::Ready(_))) {
+                    draws.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            previews.previews.update(|items| {
+                items.insert(1, Preview::from_response(Ok(Some(Default::default()))));
+            });
+            rendered.get_untracked();
+            assert_eq!(count.load(Ordering::Relaxed), 0);
+            previews.expanded.update(|items| {
+                items.insert(1);
+            });
+            rendered.get_untracked();
+            previews.expanded.update(|items| {
+                items.insert(2);
+            });
+            previews.previews.update(|items| {
+                items.insert(2, Preview::Loading);
+            });
+            rendered.get_untracked();
+            assert_eq!(count.load(Ordering::Relaxed), 1);
+        });
     }
 
     #[wasm_bindgen_test]

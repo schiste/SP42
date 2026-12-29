@@ -88,8 +88,7 @@ pub(crate) fn test_state() -> AppState {
         capability_cache: Arc::default(),
         sessions: Arc::default(),
         pending_oauth_logins: Arc::default(),
-        revision_artifacts: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-        rendered_hunks: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        revisions: Arc::default(),
         http_client: reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .user_agent(sp42_core::branding::USER_AGENT)
@@ -1285,8 +1284,7 @@ async fn healthz_reports_ready_when_local_token_is_loaded() {
         capability_cache: Arc::default(),
         sessions: Arc::default(),
         pending_oauth_logins: Arc::default(),
-        revision_artifacts: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-        rendered_hunks: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        revisions: Arc::default(),
         http_client: reqwest::Client::builder()
             .user_agent(sp42_core::branding::USER_AGENT)
             .build()
@@ -2206,8 +2204,7 @@ async fn capability_route_uses_injected_targets() {
         capability_cache: Arc::default(),
         sessions: Arc::default(),
         pending_oauth_logins: Arc::default(),
-        revision_artifacts: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-        rendered_hunks: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        revisions: Arc::default(),
         http_client: reqwest::Client::builder()
             .user_agent(sp42_core::branding::USER_AGENT)
             .build()
@@ -2279,8 +2276,7 @@ async fn live_operator_route_returns_canonical_operator_contract() {
         capability_cache: Arc::default(),
         sessions: Arc::default(),
         pending_oauth_logins: Arc::default(),
-        revision_artifacts: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-        rendered_hunks: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        revisions: Arc::default(),
         http_client: reqwest::Client::builder()
             .user_agent(sp42_core::branding::USER_AGENT)
             .build()
@@ -2375,8 +2371,7 @@ async fn live_operator_route_surfaces_cached_backlog_state() {
         capability_cache: Arc::default(),
         sessions: Arc::default(),
         pending_oauth_logins: Arc::default(),
-        revision_artifacts: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-        rendered_hunks: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        revisions: Arc::default(),
         http_client: reqwest::Client::builder()
             .user_agent(sp42_core::branding::USER_AGENT)
             .build()
@@ -2551,7 +2546,7 @@ async fn entity_labels_are_requested_once_by_content_only_with_raw_id_fallback()
                 if query["action"] == "wbgetentities" {
                     assert_eq!(query["ids"], "P31");
                     assert_eq!(query["props"], "labels");
-                    if lookups.fetch_add(1, Ordering::SeqCst) != 0 {
+                    if lookups.fetch_add(1, Ordering::SeqCst) == 1 {
                         return (StatusCode::FORBIDDEN, Json(serde_json::Value::Null));
                     }
                     return (
@@ -2621,6 +2616,145 @@ async fn entity_labels_are_requested_once_by_content_only_with_raw_id_fallback()
     };
     assert!(diff.sections[0].rows[0].text.contains("P31"));
     assert_eq!(labels.load(Ordering::SeqCst), 2);
+    let Some(sp42_core::ContentDiffReport::Entity { diff }) = read(2).await.unwrap() else {
+        panic!("the next request should retry failed enrichment");
+    };
+    assert!(diff.sections[0].rows[0].text.contains("instance of"));
+    assert_eq!(labels.load(Ordering::SeqCst), 3);
+    assert_eq!(revisions.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn revision_fills_are_per_login_and_purged_on_rotation_or_expiry() {
+    let calls = Arc::new(AtomicU64::new(0));
+    let observed = calls.clone();
+    let app = Router::new().fallback(
+        move |headers: HeaderMap,
+              axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>| {
+            let observed = observed.clone();
+            async move {
+                observed.fetch_add(1, Ordering::SeqCst);
+                let token = headers.get("authorization").unwrap().to_str().unwrap();
+                if token == "Bearer denied" {
+                    return (StatusCode::FORBIDDEN, Json(serde_json::Value::Null));
+                }
+                let response = if query.contains_key("oldid") {
+                    serde_json::json!({"parse":{"text":"visible"}})
+                } else {
+                    mock_api_response(&query)
+                };
+                (StatusCode::OK, Json(response))
+            }
+        },
+    );
+    let (url, _server) = spawn_test_server(app).await;
+    let mut state = test_state();
+    state.clock = Arc::new(sp42_types::FixedClock::new(0));
+    state.capability_targets.api_url = Some(format!("{url}/api"));
+    let first = install_session(&state, None, test_session("A", "ok", 0))
+        .await
+        .unwrap();
+    let second = install_session(&state, None, test_session("B", "denied", 0))
+        .await
+        .unwrap();
+    let headers = |id: &str| {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::COOKIE,
+            session_cookie_header(id).parse().unwrap(),
+        );
+        headers
+    };
+    let hunk = |id: &str| {
+        crate::revision_artifacts::get_rendered_hunk_preview(
+            axum::extract::Path(("frwiki".into(), 123_456, 123_455, 0)),
+            axum::extract::State(state.clone()),
+            headers(id),
+        )
+    };
+    let pair = |id: &str| {
+        crate::revision_artifacts::get_revision_diff(
+            axum::extract::Path(("frwiki".into(), 123_456, 123_455)),
+            axum::extract::State(state.clone()),
+            headers(id),
+        )
+    };
+    let (hunks, pairs, denied) = tokio::join!(
+        futures::future::join_all((0..10).map(|_| hunk(&first))),
+        futures::future::join_all((0..10).map(|_| pair(&first))),
+        futures::future::join_all((0..10).map(|_| hunk(&second))),
+    );
+    assert!(hunks.iter().chain(&pairs).all(Result::is_ok));
+    assert!(denied.iter().all(Result::is_err));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        4,
+        "one pair, two sides, one refusal"
+    );
+    assert!(hunk(&first).await.is_ok());
+    assert!(hunk(&second).await.is_err());
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        5,
+        "only the failure is retried"
+    );
+    assert_eq!(state.revisions.pairs.entries.lock().unwrap().len(), 1);
+    assert_eq!(state.revisions.hunks.entries.lock().unwrap().len(), 1);
+    let next = install_session(&state, Some(first.clone()), test_session("A", "ok", 0))
+        .await
+        .unwrap();
+    assert!(state.revisions.pairs.entries.lock().unwrap().is_empty());
+    assert!(state.revisions.hunks.entries.lock().unwrap().is_empty());
+    assert!(pair(&next).await.is_ok());
+    assert_eq!(calls.load(Ordering::SeqCst), 6);
+    state.sessions.write().await.expire(30 * 60 * 1000);
+    assert!(state.revisions.pairs.entries.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn logout_fences_a_delayed_revision_fill() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let started = gate.clone();
+    let ready = release.clone();
+    let app = Router::new().fallback(move || {
+        let (started, ready) = (started.clone(), ready.clone());
+        async move {
+            started.notify_one();
+            ready.notified().await;
+            Json(mock_revisions_response("Page", false, false))
+        }
+    });
+    let (url, _server) = spawn_test_server(app).await;
+    let state = test_state();
+    let id = install_session(
+        &state,
+        None,
+        test_session("A", "fixture", state.clock.now_ms()),
+    )
+    .await
+    .unwrap();
+    let session =
+        crate::session_runtime::session_snapshot_and_count(&state, Some(id.clone()), true)
+            .await
+            .0;
+    let access = crate::state::RevisionAccess::resolve(&state, session.as_ref()).unwrap();
+    let config = wiki_config_for_backend(&url);
+    let request = crate::revision_artifacts::fetch_revision_diff_by_ids(
+        &state, &access, &config, 123_456, 123_455,
+    );
+    let logout = async {
+        gate.notified().await;
+        state.sessions.write().await.remove(&id);
+        release.notify_one();
+    };
+    let (response, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(request, logout)
+    })
+    .await
+    .unwrap();
+    assert_eq!(response.unwrap_err(), "revision access expired");
+    assert!(state.revisions.pairs.entries.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -2787,8 +2921,7 @@ async fn logical_storage_document_route_resolves_profile_page() {
         capability_cache: Arc::default(),
         sessions: Arc::default(),
         pending_oauth_logins: Arc::default(),
-        revision_artifacts: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-        rendered_hunks: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        revisions: Arc::default(),
         http_client: reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .user_agent(sp42_core::branding::USER_AGENT)
@@ -2873,8 +3006,7 @@ async fn public_storage_document_route_returns_typed_preferences() {
         capability_cache: Arc::default(),
         sessions: Arc::default(),
         pending_oauth_logins: Arc::default(),
-        revision_artifacts: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-        rendered_hunks: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        revisions: Arc::default(),
         http_client: reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .user_agent(sp42_core::branding::USER_AGENT)
@@ -2965,8 +3097,7 @@ async fn bootstrap_derives_username_and_scopes_from_validated_token() {
         capability_cache: Arc::default(),
         sessions: Arc::default(),
         pending_oauth_logins: Arc::default(),
-        revision_artifacts: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-        rendered_hunks: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        revisions: Arc::default(),
         http_client: reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .user_agent(sp42_core::branding::USER_AGENT)

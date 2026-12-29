@@ -59,6 +59,12 @@ impl<K: Eq + Hash + Clone, V> Flights<K, V> {
         evict();
     }
 
+    pub(crate) fn invalidate_matching(&self, matches: impl Fn(&K) -> bool, evict: impl FnOnce()) {
+        let mut slots = self.slots.lock().expect("flight registry");
+        slots.retain(|key, _| !matches(key));
+        evict();
+    }
+
     pub(crate) fn clear(&self) {
         self.slots.lock().expect("flight registry").clear();
     }

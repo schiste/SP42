@@ -18,14 +18,81 @@ use crate::config_for_state_wiki;
 use crate::cpu;
 use crate::http_errors::{gateway_error, unauthorized_error};
 use crate::session_runtime::current_session_snapshot;
-use crate::state::RevisionAccess;
 use crate::state::{
-    AppState, CachedEntity, CachedRenderedHunkPreview, CachedRevisionArtifacts, RevisionArtifacts,
+    AppState, CachedEntity, CachedRevisionArtifacts, EntityValue, RevisionAccess,
+    RevisionArtifacts, RevisionBucket, RevisionKey,
 };
 use crate::wiki_reads::WikiQuery;
 
-const REVISION_ARTIFACT_CACHE_TTL_MS: i64 = 5 * 60 * 1000;
-const RENDERED_HUNK_CACHE_TTL_MS: i64 = 5 * 60 * 1000;
+/// Count serialized bytes without allocating a second copy of the document.
+/// Serialization failure makes an entry ineligible for retention only.
+fn weight(value: &impl serde::Serialize) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(data.len());
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Count(0);
+    if serde_json::to_writer(&mut counter, value).is_ok() {
+        counter.0
+    } else {
+        usize::MAX
+    }
+}
+
+async fn cached<T>(
+    state: &AppState,
+    access: &RevisionAccess,
+    bucket: &RevisionBucket<T>,
+    key: RevisionKey,
+    load: impl Future<Output = Result<Option<(Arc<T>, usize)>, String>>,
+) -> Result<Option<Arc<T>>, String> {
+    access.check(state).await?;
+    let ticket = bucket.fills.enter(key.clone(), false);
+    let response = ticket
+        .result(async {
+            let started = state.clock.now_ms();
+            if let Some(value) = bucket
+                .entries
+                .lock()
+                .expect("revision cache")
+                .get(&key, started)
+                .cloned()
+            {
+                return Ok(Some(value));
+            }
+            let Some((value, bytes)) = load.await? else {
+                return Ok(None);
+            };
+            access.check(state).await?;
+            let now = state.clock.now_ms();
+            let bytes = bytes
+                .saturating_add(key.wiki_id.len())
+                .saturating_add(std::mem::size_of::<RevisionKey>());
+            let committed = ticket.commit(|| {
+                if access.active() && now >= started {
+                    bucket.entries.lock().expect("revision cache").insert(
+                        key,
+                        Arc::clone(&value),
+                        bytes,
+                        now,
+                    );
+                }
+            });
+            if !committed {
+                return Err("revision access expired".into());
+            }
+            Ok(Some(value))
+        })
+        .await?;
+    access.check(state).await?;
+    Ok(response)
+}
 
 async fn shared_json<T: serde::Serialize + Send + Sync + 'static>(
     value: Option<Arc<T>>,
@@ -59,7 +126,9 @@ pub(crate) async fn get_revision_diff(
                 Json(serde_json::json!({"error": error})),
             )
         })?;
-    shared_json(diff).await
+    let response = shared_json(diff).await?;
+    access.check(&state).await.map_err(gateway_error)?;
+    Ok(response)
 }
 
 pub(crate) async fn get_revision_content_diff(
@@ -77,7 +146,9 @@ pub(crate) async fn get_revision_content_diff(
                 Json(serde_json::json!({"error": error})),
             )
         })?;
-    cpu::json(move || report).await
+    let response = cpu::json(move || report).await?;
+    access.check(&state).await.map_err(gateway_error)?;
+    Ok(response)
 }
 
 pub(crate) async fn get_revision_media_diff(
@@ -95,7 +166,9 @@ pub(crate) async fn get_revision_media_diff(
                 Json(serde_json::json!({"error": error})),
             )
         })?;
-    shared_json(report).await
+    let response = shared_json(report).await?;
+    access.check(&state).await.map_err(gateway_error)?;
+    Ok(response)
 }
 
 pub(crate) async fn get_rendered_hunk_preview(
@@ -110,7 +183,9 @@ pub(crate) async fn get_rendered_hunk_preview(
     )
     .await
     .map_err(gateway_error)?;
-    shared_json(preview).await
+    let response = shared_json(preview).await?;
+    access.check(&state).await.map_err(gateway_error)?;
+    Ok(response)
 }
 
 /// A missing revision is a single result for both text and media.
@@ -168,18 +243,13 @@ pub(crate) async fn fetch_revision_content_diff_by_ids(
         return Ok(None);
     };
     let report = if let Some(entity) = &cached.entity {
-        // Only concurrent content requests for this pair wait for the lookup.
-        // Leave the pending diff intact on cancellation. Neither a cache lock
-        // nor a worker permit is held across the network call.
-        let report = entity
-            .report
-            .get_or_try_init(|| async {
-                let diff = entity
-                    .pending
-                    .lock()
-                    .await
-                    .clone()
-                    .expect("pending entity diff");
+        let ticket = entity.fills.enter((), false);
+        let report = ticket
+            .result(async {
+                let diff = match &*entity.value.lock().expect("cached entity") {
+                    EntityValue::Ready(report) => return Ok(Arc::clone(report)),
+                    EntityValue::Pending(diff) => Arc::clone(diff),
+                };
                 let (diff, ids) = cpu::run(move || {
                     let ids = collect_label_ids(&diff);
                     (diff, ids)
@@ -187,12 +257,23 @@ pub(crate) async fn fetch_revision_content_diff_by_ids(
                 .await?;
                 let labels =
                     resolve_entity_labels(&state.http_client, &access.token, config, &ids).await;
-                let report = cpu::run(move || render_entity_diff_report(&diff, &labels)).await?;
-                entity.pending.lock().await.take();
-                Ok::<_, &'static str>(Arc::new(report))
+                let resolved = labels.is_some();
+                let (report, bytes) = cpu::run(move || {
+                    let report = render_entity_diff_report(&diff, &labels.unwrap_or_default());
+                    let bytes = weight(&report);
+                    (Arc::new(report), bytes)
+                })
+                .await?;
+                // Failed lookups still produce useful raw IDs for this request.
+                // Keep the pending diff for a later retry, or for oversized reports.
+                access.check(state).await?;
+                if resolved && bytes <= entity.budget {
+                    *entity.value.lock().expect("cached entity") =
+                        EntityValue::Ready(Arc::clone(&report));
+                }
+                Ok(report)
             })
             .await?;
-        let report = Arc::clone(report);
         cpu::run(move || ContentDiffReport::Entity {
             diff: (*report).clone(),
         })
@@ -203,6 +284,7 @@ pub(crate) async fn fetch_revision_content_diff_by_ids(
         })
         .await?
     };
+    access.check(state).await?;
     Ok(Some(report))
 }
 
@@ -215,16 +297,24 @@ pub(crate) async fn fetch_rendered_hunk_preview_by_ids(
     hunk_index: usize,
 ) -> Result<Option<Arc<RenderedHunkPreview>>, String> {
     let cache_key = access.key(&config.wiki_id, rev_id, old_rev_id, Some(hunk_index));
-    let now_ms = state.clock.now_ms();
-    {
-        let guard = state.rendered_hunks.read().await;
-        if let Some(cached) = guard.get(&cache_key)
-            && now_ms.saturating_sub(cached.fetched_at_ms) < RENDERED_HUNK_CACHE_TTL_MS
-        {
-            return Ok(Some(cached.preview.clone()));
-        }
-    }
+    cached(
+        state,
+        access,
+        &state.revisions.hunks,
+        cache_key,
+        load_hunk(state, access, config, rev_id, old_rev_id, hunk_index),
+    )
+    .await
+}
 
+async fn load_hunk(
+    state: &AppState,
+    access: &RevisionAccess,
+    config: &WikiConfig,
+    rev_id: u64,
+    old_rev_id: u64,
+    hunk_index: usize,
+) -> Result<Option<(Arc<RenderedHunkPreview>, usize)>, String> {
     let Some(cached) =
         revision_artifacts_for_pair(state, access, config, rev_id, old_rev_id).await?
     else {
@@ -277,16 +367,12 @@ pub(crate) async fn fetch_rendered_hunk_preview_by_ids(
         warnings,
     });
 
-    let mut guard = state.rendered_hunks.write().await;
-    guard.insert(
-        cache_key,
-        CachedRenderedHunkPreview {
-            fetched_at_ms: now_ms,
-            preview: preview.clone(),
-        },
-    );
-
-    Ok(Some(preview))
+    let result = cpu::run(move || {
+        let bytes = weight(preview.as_ref());
+        (preview, bytes)
+    })
+    .await?;
+    Ok(Some(result))
 }
 
 async fn revision_artifacts_for_pair(
@@ -297,46 +383,32 @@ async fn revision_artifacts_for_pair(
     old_rev_id: u64,
 ) -> Result<Option<Arc<CachedRevisionArtifacts>>, String> {
     let cache_key = access.key(&config.wiki_id, rev_id, old_rev_id, None);
-    let now_ms = state.clock.now_ms();
-    {
-        let guard = state.revision_artifacts.read().await;
-        if let Some(cached) = guard.get(&cache_key)
-            && now_ms.saturating_sub(cached.fetched_at_ms) < REVISION_ARTIFACT_CACHE_TTL_MS
-        {
-            return Ok(Some(Arc::clone(cached)));
-        }
-    }
+    cached(state, access, &state.revisions.pairs, cache_key, async {
+        let Some((before, after)) = fetch_revision_content_pair(
+            &state.http_client,
+            &access.token,
+            config,
+            rev_id,
+            old_rev_id,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
 
-    let Some((before, after)) = fetch_revision_content_pair(
-        &state.http_client,
-        &access.token,
-        config,
-        rev_id,
-        old_rev_id,
-    )
-    .await?
-    else {
-        return Ok(None);
-    };
-
-    let config = config.clone();
-    let cached =
-        cpu::run(move || build_artifacts(&config, before.as_ref(), &after, now_ms)).await?;
-    let old = state
-        .revision_artifacts
-        .write()
-        .await
-        .insert(cache_key, Arc::clone(&cached));
-    drop(old);
-    Ok(Some(cached))
+        let config = config.clone();
+        Ok(Some(
+            cpu::run(move || build_artifacts(&config, before.as_ref(), &after)).await?,
+        ))
+    })
+    .await
 }
 
 fn build_artifacts(
     config: &WikiConfig,
     before: Option<&RevisionContent>,
     after: &RevisionContent,
-    now_ms: i64,
-) -> Arc<CachedRevisionArtifacts> {
+) -> (Arc<CachedRevisionArtifacts>, usize) {
     // Route on the revision's content model (ADR-0016 Decision 4). The text
     // diff is still computed for every pair — it stays the existing routes'
     // contract — while entity pairs additionally carry the structured diff.
@@ -370,17 +442,26 @@ fn build_artifacts(
     } else {
         None
     };
-    Arc::new(CachedRevisionArtifacts {
-        fetched_at_ms: now_ms,
+    let mut bytes = weight(&diff).saturating_add(weight(&media_diff));
+    let entity = entity.map(|diff| {
+        // Reserve headroom up front for the rendered replacement. The two
+        // representations never occupy the same cache entry simultaneously.
+        let budget = weight(&diff).saturating_mul(2).saturating_add(4096);
+        bytes = bytes.saturating_add(budget);
+        CachedEntity {
+            value: std::sync::Mutex::new(EntityValue::Pending(Arc::new(diff))),
+            fills: Default::default(),
+            budget,
+        }
+    });
+    let pair = Arc::new(CachedRevisionArtifacts {
         artifacts: RevisionArtifacts {
             diff: Arc::new(diff),
             media_diff: media_diff.map(Arc::new),
         },
-        entity: entity.map(|diff| CachedEntity {
-            pending: tokio::sync::Mutex::new(Some(Arc::new(diff))),
-            report: tokio::sync::OnceCell::new(),
-        }),
-    })
+        entity,
+    });
+    (pair, bytes)
 }
 
 /// Fetch the revision pair for a diff. `before` is `None` only for a first
@@ -428,12 +509,12 @@ async fn resolve_entity_labels(
     access_token: &str,
     config: &WikiConfig,
     ids: &[String],
-) -> BTreeMap<String, String> {
+) -> Option<BTreeMap<String, String>> {
     // wbgetentities accepts at most 50 ids per call; one call covers any
     // reviewable diff, so ids beyond the cap simply render raw.
     let ids: Vec<&str> = ids.iter().take(50).map(String::as_str).collect();
     if ids.is_empty() {
-        return BTreeMap::new();
+        return Some(BTreeMap::new());
     }
     let joined = ids.join("|");
     let body = client
@@ -452,13 +533,14 @@ async fn resolve_entity_labels(
         .await;
     let Ok(body) = body else {
         warn!("entity label lookup failed, rendering raw ids");
-        return BTreeMap::new();
+        return None;
     };
     let Ok(Ok(labels)) = cpu::run(move || parse_labels(&body, "en")).await else {
         warn!("malformed entity labels, rendering raw ids");
-        return BTreeMap::new();
+        return None;
     };
-    labels.into_map()
+    let labels = labels.into_map();
+    (!labels.is_empty()).then_some(labels)
 }
 
 async fn render_revision_section_side(
@@ -636,10 +718,12 @@ mod tests {
             content_model: Some("wikitext".into()),
             content: "Café".repeat(1024),
         };
-        let pair = build_artifacts(&config, None, &after, state.clock.now_ms());
-        state.revision_artifacts.write().await.insert(
+        let (pair, bytes) = build_artifacts(&config, None, &after);
+        state.revisions.pairs.entries.lock().unwrap().insert(
             RevisionAccess::fixture().key(&config.wiki_id, 2, 1, None),
             pair.clone(),
+            bytes,
+            state.clock.now_ms(),
         );
         let diff = fetch_revision_diff_by_ids(&state, &RevisionAccess::fixture(), &config, 2, 1)
             .await

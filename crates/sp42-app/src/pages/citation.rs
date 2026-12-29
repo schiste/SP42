@@ -31,7 +31,7 @@ use super::{
     concurrency::{MutationSlot, ReadSlot, ReadTicket},
 };
 use crate::components::style::wiki_base_url;
-use crate::components::ui_children;
+use crate::components::{on_text_input, ui_children};
 use crate::platform::auth::{
     bootstrap_local_session, execute_dev_auth_action, fetch_dev_auth_session_status,
 };
@@ -138,7 +138,7 @@ pub fn CitationSurface() -> impl IntoView {
                                     .with_value(Signal::derive(move || wiki_id.get()))
                                     .with_width(Width::Short)
                                     .with_density(Density::Compact)
-                                    .on_input(move |ev| set_wiki_id.set(input_value(&ev)))
+                                    .on_input(on_text_input(move |value| set_wiki_id.set(value)))
                             )}
                         }.into_any()),
                     ))}
@@ -151,7 +151,7 @@ pub fn CitationSurface() -> impl IntoView {
                                     .with_placeholder("Article title or URL")
                                     .with_width(Width::Full)
                                     .with_density(Density::Compact)
-                                    .on_input(move |ev| set_title.set(input_value(&ev)))
+                                    .on_input(on_text_input(move |value| set_title.set(value)))
                             )}
                         }.into_any()),
                     ))}
@@ -164,7 +164,7 @@ pub fn CitationSurface() -> impl IntoView {
                                     .with_placeholder("latest")
                                     .with_width(Width::Short)
                                     .with_density(Density::Compact)
-                                    .on_input(move |ev| set_rev.set(input_value(&ev)))
+                                    .on_input(on_text_input(move |value| set_rev.set(value)))
                             )}
                         }.into_any()),
                     ))}
@@ -1202,16 +1202,6 @@ fn ReportSectionCard(section: ReportSection) -> impl IntoView {
         )
         .with_count(format!("{count} line(s) · {availability}")),
     )
-}
-
-#[cfg(target_arch = "wasm32")]
-fn input_value(ev: &leptos::ev::Event) -> String {
-    use wasm_bindgen::JsCast;
-
-    ev.target()
-        .and_then(|target| target.dyn_into::<web_sys::HtmlInputElement>().ok())
-        .map(|element| element.value())
-        .unwrap_or_default()
 }
 
 /// Reads a textarea element's current DOM value by id on demand (e.g. a Save

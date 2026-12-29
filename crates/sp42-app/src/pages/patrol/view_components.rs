@@ -24,7 +24,7 @@ use crate::components::entity_diff_viewer::EntityDiffViewer;
 use crate::components::media_diff_gallery::MediaDiffGallery;
 use crate::components::queue_column::QueueColumn;
 use crate::components::{
-    PatrolScenarioPanel, PatrolSessionDigestPanel, ShellStatePanel, ui_children,
+    PatrolScenarioPanel, PatrolSessionDigestPanel, ShellStatePanel, on_text_input, ui_children,
 };
 
 #[component]
@@ -551,14 +551,7 @@ pub(super) fn ActionFooter(
                                 .with_aria_label("Review note")
                                 .with_width(Width::Full)
                                 .with_density(Density::Compact)
-                                .on_input(move |ev| {
-                                use wasm_bindgen::JsCast;
-                                let value = ev.target()
-                                    .and_then(|target| target.dyn_into::<web_sys::HtmlInputElement>().ok())
-                                    .map(|element| element.value())
-                                    .unwrap_or_default();
-                                set_review_note.set(value);
-                            })
+                                .on_input(on_text_input(move |value| set_review_note.set(value)))
                         )}
                         <ActionBar
                             preflight=preflight

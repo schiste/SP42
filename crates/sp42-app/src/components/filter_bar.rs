@@ -6,7 +6,7 @@ use sp42_ui::{
     TextInput, TextInputProps, Width,
 };
 
-use super::ui_children;
+use super::{on_text_input, ui_children};
 use crate::platform::live::PatrolFilterParams;
 
 const NAMESPACE_OPTIONS: &[(i32, &str)] = &[
@@ -186,8 +186,7 @@ pub fn FilterBar(
                                         .with_placeholder("e.g. mw-reverted")
                                         .with_density(Density::Compact)
                                         .with_width(Width::Short)
-                                        .on_change(move |ev| {
-                                            let value = event_target_input_value(&ev);
+                                        .on_change(on_text_input(move |value| {
                                             update_filter!(move |f| {
                                                 f.query.tag_filter = if value.trim().is_empty() {
                                                     None
@@ -195,7 +194,7 @@ pub fn FilterBar(
                                                     Some(value.trim().to_string())
                                                 };
                                             });
-                                        }),
+                                        })),
                                 )}
                             }
                             .into_any()
@@ -315,13 +314,4 @@ fn event_target_checked(ev: &leptos::ev::Event) -> bool {
         .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
         .map(|el| el.checked())
         .unwrap_or(false)
-}
-
-#[cfg(target_arch = "wasm32")]
-fn event_target_input_value(ev: &leptos::ev::Event) -> String {
-    use wasm_bindgen::JsCast;
-    ev.target()
-        .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
-        .map(|el| el.value())
-        .unwrap_or_default()
 }

@@ -38,3 +38,17 @@ fn split_text_lines(text: &str) -> Vec<String> {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
 }
+
+/// Native text fields may be deliberately empty. A missing/wrong event target
+/// must not erase the current draft or clear an active tag filter.
+pub(crate) fn on_text_input(update: impl Fn(String)) -> impl Fn(leptos::ev::Event) {
+    use wasm_bindgen::JsCast;
+    move |event| {
+        if let Some(input) = event
+            .target()
+            .and_then(|target| target.dyn_into::<web_sys::HtmlInputElement>().ok())
+        {
+            update(input.value());
+        }
+    }
+}

@@ -16,13 +16,19 @@ PAIRS = [
     ('fetch_runtime_debug_status', 'fetch_server_debug_summary'),
 ]
 READ = re.compile(r'\b(?:fetch(?:_\w+)?|query|find_many|find_one|get_json|lookup|send|'
-                  r'load_\w+|execute_request)\s*\([^;{}]*?\.await\b', re.S)
+                  r'load_\w+|execute_request)\s*\([^;]*?\.await\b', re.S)
 
 
 def findings(path, source):
     def line(offset):
         return 1 + source.count('\n', 0, offset)
 
+    if 'sp42-cli' in path.parts:
+        dispatch = re.search(r'(?ms)^fn dispatch_preview\b.*?^}', source)
+        if dispatch and 'read_stdin(' in dispatch[0]:
+            before, _, after = dispatch[0].partition('read_stdin(')
+            if 'ShellMode::ServerReport' in after and 'ShellMode::ServerReport' not in before:
+                yield line(dispatch.start() + len(before)), 'server diagnostics blocked on stdin'
     if '.await' not in source and '.buffered(' not in source:
         return
     for hit in re.finditer(r'\.buffered\s*\(', source):
@@ -43,20 +49,25 @@ def findings(path, source):
             left, right = calls(a), calls(b)
             if left and right and (a != b or len(left) > 1):
                 yield line(block.start() + left[0].start()), f'serial independent reads {a} / {b}'
-        for loop in re.finditer(r'(?ms)^([ \t]*)(?:for \w.*?|for \(.*?|while .*?|loop )\{\s*$.*?^\1}', body):
-            for hit in READ.finditer(loop[0]):
-                prefix = body[:loop.start() + hit.start()].splitlines()[-5:]
-                if any('// serial-io:' in s and len(s.split('// serial-io:')[1].strip()) >= 12 for s in prefix):
-                    continue
-                yield line(block.start() + loop.start() + hit.start()), 'looped read, batch or document dependency'
+    # Include closures, which are common in Leptos. In a for-loop even a
+    # newly introduced client name must carry a documented reason to serialize.
+    loops = r'(?ms)^([ \t]*)(for |while |loop )[^{;]*?\{[ \t]*\n.*?^\1}'
+    for loop in re.finditer(loops, source):
+        hit = re.search(r'\.await\b', loop[0]) if loop[2] == 'for ' else READ.search(loop[0])
+        if hit is None:
+            continue
+        start = source.rfind('\n', 0, max(0, loop.start() - 1)) + 1
+        if not re.search(r'// serial-io:\s*\S[^\n]{11,}', source[start:loop.end()]):
+            yield line(loop.start() + hit.start()), 'looped read, batch or document dependency'
 
 
 def main():
     if '--self-test' in sys.argv:
         sample = 'async fn report() {\n    for id in ids {\n        fetch(id).await?;\n    }\n}'
-        for bad in [sample, '.buffered(limit)', 'async fn f() {\nfetch_userinfo().await?;\nfetch_action_tokens().await?;\n}']:
+        for bad in [sample, sample.replace('async fn report()', 'fn report()').replace('fetch(', 'load_remote('), '.buffered(limit)', 'async fn f() {\nfetch_userinfo().await?;\nfetch_action_tokens().await?;\n}']:
             assert list(findings(Path('server.rs'), bad))
         assert list(findings(Path('pages/test.rs'), 'Request::get(url).send().await'))
+        assert list(findings(Path('sp42-cli/main.rs'), 'fn dispatch_preview() {\nread_stdin();\nShellMode::ServerReport\n}'))
         assert not list(findings(Path('adapter.rs'), sample.replace('fetch(id)', '// serial-io: ordered cursor follow-up\n        fetch(id)')))
         assert not list(findings(Path('adapter.rs'), 'async fn f() {\nfetch().await?.json().await\n}'))
         print('Fetching self-test passed')

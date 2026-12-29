@@ -28,7 +28,7 @@ Green topics go directly to a worker. For Yellow topics, scope each turn to one 
 ## Wave 4 · Latency, CPU and memory
 
 - [ ] #2 Memory leaks and resource cleanup — Yellow · A–D verified locally, merge pending
-- [ ] #3 Data fetching, I/O cascades and sequential async work — Yellow · A recorded
+- [ ] #3 Data fetching, I/O cascades and sequential async work — Yellow · A–D verified locally, merge pending
 - [ ] #6 Over-fetching and payload bloat — Green
 - [ ] #10 CPU hotspots and render thrashing — Yellow
 - [ ] #15 Cache invalidation, stampedes and memory bounds — Yellow
@@ -561,3 +561,16 @@ There is no SQL ORM in these request paths. Count network calls instead. Exclusi
 ### B · Regression gate
 
 `scripts/check-fetching.py` found 18 sites in 0.14 s. It detects ordered buffering, recognized independent read pairs, fetch loops and direct transport in leaves. The self-test distinguishes looped reads from an ordered cursor and response decoding. Review loop exceptions individually, including socket sends, upstream pacing, retry and first-hit selection. Use integration counters for actual concurrency and request multiplicity.
+
+### C · Changes and additional review
+
+- Expanded the check to include looped awaits inside callbacks and reads under unfamiliar names. The original tree has 22 matches under this rule. An independent CLI review also found `sp42-cli/src/main.rs:736–745` waiting for irrelevant standard input before server diagnostics. The additional check failed on the actual dispatch before the fix.
+- The CLI issues its nine report requests together and returns ordered errors. The browser joins diagnostic reads under one cancellation owner and limits speculative diffs to eight distinct unselected candidates with two workers. Sibling repair panels share reads per report and revision. Successful edits invalidate previews. Failures remain retryable.
+- Server sign-in reuses the callback identity, checks rights and tokens concurrently and keeps the original error priority. Live views reuse session, room and supervisor data. Only the initial document reads overlap. Team selection still requires the registry. Creation, conflict resolution and patrolling keep their write order. Fetch a missing revision pair once alongside optional scoring. Join the two rendering sides and independent Parsoid inputs. Citoid keeps its pacing for distinct URLs, including failures.
+- Page verification refills completed slots immediately and restores input order. Each primary source feeds all its own claims. Web and book work share the page limit, with at most three book slots. The single-slot schedule remains sequential. Archives and scan bodies share the 64 MiB retention budget. When that budget is exhausted, a later fallback may need to refetch an unretained response. No cache crosses requests.
+
+### D · Verification and review
+
+The final rule found 23 sites on the original tree and zero after remediation (0.13 s). The old bundle stalled at one diagnostic in the Chrome barrier test. The new bundle reached all four endpoints before any response. Nine CLI endpoints overlap with stdin held open. The profile, storage, revision and citation tests check call counts, overlap, single-slot scheduling and fallback order. All 1,370 host and 148 Wasm tests passed, with one credentialed live integration ignored. Workspace build, Clippy, service worker, security and static checks passed.
+
+The first release exceeded the gzip limit by 868 bytes. Replacing the prefetch scheduler with two workers left only 79 bytes of headroom. Starting Binaryen at `-O1` before function merging and the final `-Oz` reduced the same input from 1,788,008 raw / 720,817 gzip bytes to 1,554,835 / 655,052. No ceilings changed. All 33 generated exports and 170 imports matched. Chromium passed overlapping reads, mount teardown, authentication races, retry and all workspace tabs at both screen sizes. Diff review covered stable error priority, stale panel completion, request cancellation, public contracts, ordered writes and the intentional removal of the standard-input dependency for `preview server-report`.

@@ -130,6 +130,10 @@ jobs:
           python3 scripts/check-concurrency.py
           rustc --edition 2024 --test crates/sp42-desktop/src-tauri/src/desktop/readiness.rs -o "$RUNNER_TEMP/ready"
           "$RUNNER_TEMP/ready"
+      - name: Check bounded reads and view boundaries
+        run: |
+          python3 scripts/check-fetching.py --self-test
+          python3 scripts/check-fetching.py
       - name: Check resource ownership and sidecar termination
         run: |
           python3 scripts/check-resources.py --self-test
@@ -212,6 +216,8 @@ jobs:
         run: python3 scripts/check-dependency-usage.py --browser-tree
       - name: Wasm size ceiling
         run: ./scripts/check-wasm-size.sh
+      - name: Verify overlapping bootstrap reads in Chrome
+        run: python3 scripts/test-bootstrap-overlap.py
 
   desktop:
     name: desktop build-check

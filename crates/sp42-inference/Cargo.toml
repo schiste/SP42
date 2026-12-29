@@ -13,3 +13,4 @@ async-trait.workspace = true
 genai = "=0.6.5"
 sp42-types = { path = "../sp42-types" }
 tokio.workspace = true
+url.workspace = true

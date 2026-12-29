@@ -13,6 +13,13 @@
 //! attacker-influenced, which is why that seam is acceptable; it is bounded by an
 //! internal `MODEL_CALL_TIMEOUT`.
 
+mod config;
+
+pub use config::{
+    client_from_env, panel_from_env, panel_from_env_with_override, panel_from_models,
+    parse_endpoint_mode,
+};
+
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -22,8 +29,8 @@ use genai::chat::{ChatMessage as GenaiChatMessage, ChatOptions, ChatRequest};
 use genai::resolver::{AuthData, Endpoint};
 use genai::{Headers, ModelIden, ServiceTarget};
 use sp42_types::{
-    ChatRole, EndpointMode, ModelClient, ModelClientError, ModelCompletion, ModelCompletionRequest,
-    ModelEndpointConfig, ModelRef, SamplingParams,
+    ChatRole, ModelClient, ModelClientError, ModelCompletion, ModelCompletionRequest,
+    ModelEndpointConfig, SamplingParams,
 };
 
 /// Header carrying SP42-specific capability tags on model requests.
@@ -84,7 +91,7 @@ impl ModelClient for GenaiModelClient {
             message: format!("model request timed out after {MODEL_CALL_TIMEOUT:?}"),
         })?
         .map_err(|error| ModelClientError::Transport {
-            message: error.to_string(),
+            message: safe_model_error(&error),
         })?;
 
         let text = response
@@ -96,6 +103,16 @@ impl ModelClient for GenaiModelClient {
             text,
             served_model: None,
         })
+    }
+}
+
+// The SDK's Display includes raw HTTP bodies and, on some failures, prompts.
+fn safe_model_error(error: &genai::Error) -> String {
+    match error {
+        genai::Error::HttpError { status, .. } => {
+            format!("model request failed with HTTP {status}")
+        }
+        _ => "model request failed; check the inference endpoint and configuration".to_string(),
     }
 }
 
@@ -169,78 +186,22 @@ fn genai_auth_for(endpoint: &ModelEndpointConfig) -> AuthData {
     }
 }
 
-/// Parse the optional `SP42_INFERENCE_MODE` env value. Defaults to `local`; the mode is
-/// recorded on the endpoint config as advisory metadata (the adapter sends the bearer
-/// whenever a token is present, regardless of mode, in this CLI MVP).
-///
-/// # Errors
-///
-/// Returns an error if the mode value is not one of `local`, `direct`, `sponsor_proxy`, or `sponsor-proxy`.
-pub fn parse_endpoint_mode(value: Option<&str>) -> Result<EndpointMode, String> {
-    match value {
-        None | Some("local") => Ok(EndpointMode::Local),
-        Some("direct") => Ok(EndpointMode::Direct),
-        Some("sponsor_proxy" | "sponsor-proxy") => Ok(EndpointMode::SponsorProxy),
-        Some(other) => Err(format!("unsupported SP42_INFERENCE_MODE: {other}")),
-    }
-}
-
-/// Build the model panel from `SP42_INFERENCE_MODELS` (+ `SP42_INFERENCE_PROVIDER`).
-///
-/// # Errors
-///
-/// Returns an error if `SP42_INFERENCE_MODELS` is not set or is empty.
-pub fn panel_from_env() -> Result<Vec<ModelRef>, String> {
-    let provider =
-        std::env::var("SP42_INFERENCE_PROVIDER").unwrap_or_else(|_| "configured".to_string());
-    let models = std::env::var("SP42_INFERENCE_MODELS").map_err(|_| {
-        "set SP42_INFERENCE_MODELS to a comma-separated list of model ids".to_string()
-    })?;
-    panel_from_models(&provider, &models)
-}
-
-/// Build a model panel from an explicit comma-separated id list (the `--models` override),
-/// using `provider` for every `ModelRef`. Blank entries are skipped; an all-blank list errors.
-///
-/// # Errors
-///
-/// Returns an error if `models` contains no non-empty model id.
-pub fn panel_from_models(provider: &str, models: &str) -> Result<Vec<ModelRef>, String> {
-    let panel: Vec<ModelRef> = models
-        .split(',')
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-        .map(|m| ModelRef::new(provider.to_string(), m, m))
-        .collect();
-    if panel.is_empty() {
-        return Err("model panel is empty (no model ids given)".to_string());
-    }
-    Ok(panel)
-}
-
-/// Build a genai model client from `SP42_INFERENCE_URL`/`TOKEN`/`CAPABILITY`/`MODE`.
-///
-/// # Errors
-///
-/// Returns an error if `SP42_INFERENCE_URL` is not set or if endpoint mode parsing fails.
-pub fn client_from_env() -> Result<GenaiModelClient, String> {
-    let base_url = std::env::var("SP42_INFERENCE_URL").map_err(|_| {
-        "set SP42_INFERENCE_URL to the model's OpenAI-compatible base URL".to_string()
-    })?;
-    let auth_token = std::env::var("SP42_INFERENCE_TOKEN").ok();
-    let capability_tag = std::env::var("SP42_INFERENCE_CAPABILITY").ok();
-    let mode = parse_endpoint_mode(std::env::var("SP42_INFERENCE_MODE").ok().as_deref())?;
-    Ok(GenaiModelClient::new(ModelEndpointConfig {
-        mode,
-        base_url,
-        auth_token,
-        capability_tag,
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sp42_types::EndpointMode;
+
+    #[test]
+    fn model_failure_keeps_status_without_upstream_payload() {
+        let error = genai::Error::HttpError {
+            status: "401".parse().expect("valid HTTP status"),
+            canonical_reason: "private reason".to_string(),
+            body: "private body".to_string(),
+        };
+        let message = safe_model_error(&error);
+        assert!(message.contains("401"));
+        assert!(!message.contains("private"));
+    }
 
     #[test]
     fn normalize_base_url_ensures_single_trailing_slash() {

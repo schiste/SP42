@@ -26,7 +26,7 @@ use sp42_devtools::{
     build_dev_context_preview, build_dev_coordination_preview, build_dev_queue,
     build_dev_stream_preview, build_dev_workbench, parse_default_dev_wiki_config,
 };
-use sp42_inference::{GenaiModelClient, client_from_env, panel_from_env, panel_from_models};
+use sp42_inference::{GenaiModelClient, client_from_env, panel_from_env_with_override};
 use sp42_patrol::{
     PatrolScenarioReportInputs, ShellStateInputs, build_patrol_scenario_report,
     build_shell_state_model, render_patrol_scenario_markdown, render_patrol_scenario_text,
@@ -35,7 +35,7 @@ use sp42_patrol::{
 use sp42_types::{Clock, HttpMethod, HttpRequest, HttpResponse, ModelRef};
 use std::collections::BTreeMap;
 
-const LOCAL_SERVER_BASE_URL: &str = "http://127.0.0.1:8788";
+const LOCAL_SERVER_BASE_URL: &str = sp42_core::DEV_AUTH_DEFAULT_BASE_URL;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 #[value(rename_all = "lowercase")]
@@ -889,19 +889,6 @@ fn prefetched_from_body(text: String) -> FetchedSource {
     }
 }
 
-/// Build the model panel: `--models` (comma-separated) overrides the env panel for this run;
-/// the endpoint/token always come from the env (`SP42_INFERENCE_*`).
-fn build_panel(models: Option<&str>) -> Result<Vec<ModelRef>, String> {
-    match models {
-        Some(models) => {
-            let provider = std::env::var("SP42_INFERENCE_PROVIDER")
-                .unwrap_or_else(|_| "configured".to_string());
-            panel_from_models(&provider, models)
-        }
-        None => panel_from_env(),
-    }
-}
-
 /// Build the read-only source-fetch HTTP client (the guarded `sp42-fetch` edge,
 /// ADR-0015). It carries no inference credential — the bearer is held only by the
 /// model adapter, so it can never reach a third-party source host.
@@ -1091,7 +1078,7 @@ fn render_batch(batch: &BatchOptions) -> Result<String, String> {
 /// Verify each non-empty JSONL line against one shared panel/client, emitting one result line.
 /// A line that fails to parse or verify becomes an `error` result; the batch continues.
 async fn run_batch(models: Option<&str>, input: &str) -> Result<String, String> {
-    let panel = build_panel(models)?;
+    let panel = panel_from_env_with_override(models)?;
     let model_client = client_from_env()?;
     let fetch_client = build_fetch_client()?;
 
@@ -1140,7 +1127,7 @@ async fn run_batch(models: Option<&str>, input: &str) -> Result<String, String> 
 /// Reads the inference endpoint, model panel, and (optional) bearer token from the
 /// environment so no secret is hard-coded; performs only read-only GET/POST requests.
 async fn run_verify(options: &VerifyCliOptions) -> Result<VerificationOutcome, String> {
-    let panel = build_panel(options.models.as_deref())?;
+    let panel = panel_from_env_with_override(options.models.as_deref())?;
     let model_client = client_from_env()?;
     let fetch_client = build_fetch_client()?;
 
@@ -3216,6 +3203,24 @@ async fn bootstrap_bridge_session(base_url: &str) -> Result<BridgeSession, Strin
     })
 }
 
+// The response may contain upstream details, titles, or credentials. Only
+// display recognized refusal codes with local guidance.
+fn review_refusal(code: &str) -> &'static str {
+    match code {
+        "review-session-operator-ended" => {
+            "review-session-operator-ended: the operator ended the review. Pass --reopen only when the operator asks for further review."
+        }
+        "review-session-ended" => {
+            "review-session-ended: open the session again before queueing feedback."
+        }
+        "review-session-not-found" => "review-session-not-found: no review session is open.",
+        "review-findings-revision-mismatch" => {
+            "review-findings-revision-mismatch: re-run verification or reopen the session on the same revision."
+        }
+        _ => "review request rejected",
+    }
+}
+
 /// POST a JSON body to a gated review route and parse the JSON response.
 async fn post_review_route<Request, Response>(
     bridge: &BridgeSession,
@@ -3238,20 +3243,27 @@ where
         .json(request)
         .send()
         .await
-        .map_err(|error| format!("review request to {path} failed: {error}"))?;
+        .map_err(|error| format!("review request to {path} failed: {}", error.without_url()))?;
     let status = response.status();
     if !status.is_success() {
-        // Keep the server's JSON detail: refusals like the operator-ended
-        // reopen gate carry their etiquette guidance in the body.
-        let body = response.text().await.unwrap_or_default();
+        #[derive(serde::Deserialize)]
+        struct Refusal {
+            code: String,
+        }
+        let detail = match response.json::<Refusal>().await {
+            Ok(refusal) => review_refusal(&refusal.code),
+            Err(_) => "no recognized review error code",
+        };
         return Err(format!(
-            "review request to {path} failed: HTTP {status}: {body}"
+            "review request to {path} failed: HTTP {status}: {detail}"
         ));
     }
-    response
-        .json::<Response>()
-        .await
-        .map_err(|error| format!("review response from {path} was invalid: {error}"))
+    response.json::<Response>().await.map_err(|error| {
+        format!(
+            "review response from {path} was invalid: {}",
+            error.without_url()
+        )
+    })
 }
 
 /// Route a `review` subcommand to its runner on a fresh Tokio runtime
@@ -3962,6 +3974,16 @@ fn render_markdown_code_block(language: &str, body: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn review_refusals_do_not_echo_unknown_details() {
+        assert_eq!(
+            super::review_refusal("private-input"),
+            "review request rejected"
+        );
+        let guidance = super::review_refusal("review-session-operator-ended");
+        assert!(guidance.contains("--reopen only when the operator asks"));
+    }
+
     #[test]
     fn heartbeat_line_formats_minutes_and_seconds() {
         assert_eq!(

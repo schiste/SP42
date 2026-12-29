@@ -30,7 +30,6 @@ pub struct CoordinationRuntime<S> {
     state: CoordinationState,
     outgoing_messages: u64,
     incoming_messages: u64,
-    stream_closed: bool,
 }
 
 impl<S> CoordinationRuntime<S> {
@@ -42,7 +41,6 @@ impl<S> CoordinationRuntime<S> {
             state: CoordinationState::new(wiki_id),
             outgoing_messages: 0,
             incoming_messages: 0,
-            stream_closed: false,
         }
     }
 
@@ -68,7 +66,7 @@ impl<S> CoordinationRuntime<S> {
             score_delta_count: self.state.score_delta_count(),
             race_resolution_count: self.state.race_resolution_count(),
             recent_action_count: self.state.recent_action_count(),
-            stream_closed: self.stream_closed,
+            stream_closed: self.client.is_closed(),
         }
     }
 
@@ -294,7 +292,6 @@ where
             }
             Ok(Some(message))
         } else {
-            self.stream_closed = true;
             Ok(None)
         }
     }

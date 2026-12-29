@@ -183,12 +183,12 @@ impl CoordinationRegistry {
         let mut selected_state = None;
         let mut summaries = Vec::with_capacity(rooms.len());
         for (wiki_id, room) in rooms.iter() {
-            let state = room.state.summary();
-            summaries.push(room_summary(wiki_id, room, &state));
+            summaries.push(room_summary(wiki_id, room));
             if selected == Some(wiki_id.as_str()) {
-                selected_state = Some(state);
+                selected_state = Some(room.state.summary());
             }
         }
+        drop(rooms);
         summaries.sort_by(|left, right| left.wiki_id.cmp(&right.wiki_id));
 
         (CoordinationSnapshot { rooms: summaries }, selected_state)
@@ -271,7 +271,7 @@ fn new_room_state(wiki_id: &str, now_ms: i64) -> CoordinationRoomState {
 fn inspect_room(wiki_id: &str, room: &CoordinationRoomState) -> CoordinationRoomInspection {
     let state = room.state.summary();
     CoordinationRoomInspection {
-        room: room_summary(wiki_id, room, &state),
+        room: room_summary(wiki_id, room),
         state: Some(state),
         metrics: CoordinationRoomMetrics {
             last_activity_ms: Some(room.last_activity_ms.load(Ordering::Relaxed)),
@@ -282,21 +282,17 @@ fn inspect_room(wiki_id: &str, room: &CoordinationRoomState) -> CoordinationRoom
     }
 }
 
-fn room_summary(
-    wiki_id: &str,
-    room: &CoordinationRoomState,
-    summary: &CoordinationStateSummary,
-) -> CoordinationRoomSummary {
+fn room_summary(wiki_id: &str, room: &CoordinationRoomState) -> CoordinationRoomSummary {
     CoordinationRoomSummary {
         wiki_id: wiki_id.to_string(),
         connected_clients: u32::try_from(room.sender.receiver_count()).unwrap_or(u32::MAX),
         published_messages: room.published_messages,
-        claim_count: summary.claims.len(),
-        presence_count: summary.presence.len(),
-        flagged_edit_count: summary.flagged_edits.len(),
-        score_delta_count: summary.score_deltas.len(),
-        race_resolution_count: summary.race_resolutions.len(),
-        recent_action_count: summary.recent_actions.len(),
+        claim_count: room.state.claim_count(),
+        presence_count: room.state.presence_count(),
+        flagged_edit_count: room.state.flagged_edit_count(),
+        score_delta_count: room.state.score_delta_count(),
+        race_resolution_count: room.state.race_resolution_count(),
+        recent_action_count: room.state.recent_action_count(),
     }
 }
 
@@ -553,6 +549,17 @@ mod tests {
 
         assert_eq!(summary.claims.len(), 1);
         assert_eq!(summary.claims[0].actor, "Alice");
+
+        let _other = registry.connect_client("dewiki").await;
+        let (snapshot, selected) = registry.snapshot_with_room(Some("dewiki")).await;
+        assert_eq!(snapshot.rooms.len(), 2);
+        assert_eq!(snapshot.rooms[0].wiki_id, "dewiki");
+        assert_eq!(snapshot.rooms[0].claim_count, 0);
+        assert_eq!(snapshot.rooms[1].claim_count, summary.claims.len());
+        let selected = selected.expect("selected room details");
+        assert_eq!(selected.wiki_id, "dewiki");
+        assert!(selected.claims.is_empty());
+        assert_eq!(snapshot, registry.snapshot().await);
     }
 
     #[tokio::test]

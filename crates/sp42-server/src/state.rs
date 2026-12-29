@@ -6,10 +6,10 @@ use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
 use sp42_core::{
-    ActionExecutionLogEntry, DevAuthCapabilityReport, EntityDiff, EntityDiffReport, QueuedEdit,
+    ActionExecutionLogEntry, DevAuthCapabilityReport, EntityDiff, EntityDiffReport,
     RenderedHunkPreview, ReviewSession, StructuredDiff, WikitextEditor,
 };
-use sp42_live::LiveIngestionSupervisorStatus;
+use sp42_live::{LiveIngestionSupervisorStatus, RecentChangesBatch};
 use sp42_types::Clock;
 use sp42_wiki::WikiRegistry;
 use tokio::sync::{Mutex, Notify, RwLock};
@@ -23,22 +23,22 @@ pub(crate) type SharedSessions = Arc<RwLock<HashMap<String, StoredSession>>>;
 pub(crate) type SharedCapabilityCache = Arc<RwLock<Option<CachedCapabilityReport>>>;
 pub(crate) type SharedPendingOAuthLogins = Arc<RwLock<HashMap<String, PendingOAuthLogin>>>;
 pub(crate) type SharedIngestionSupervisor =
-    Arc<RwLock<HashMap<String, IngestionSupervisorSnapshot>>>;
+    Arc<RwLock<HashMap<String, Arc<IngestionSupervisorSnapshot>>>>;
 pub(crate) type SharedRevisionArtifactCache =
     Arc<RwLock<HashMap<String, Arc<CachedRevisionArtifacts>>>>;
 pub(crate) type SharedRenderedHunkCache = Arc<RwLock<HashMap<String, CachedRenderedHunkPreview>>>;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct IngestionSupervisorSnapshot {
     pub(crate) status: LiveIngestionSupervisorStatus,
-    pub(crate) queue: Vec<QueuedEdit>,
-    pub(crate) next_continue: Option<String>,
+    /// Events in supervisor rank order. Live views rescore them using their own policy.
+    pub(crate) batch: RecentChangesBatch,
 }
 
 pub(crate) async fn supervisor_snapshot_for_wiki(
     state: &AppState,
     wiki_id: &str,
-) -> Option<IngestionSupervisorSnapshot> {
+) -> Option<Arc<IngestionSupervisorSnapshot>> {
     let guard = state.ingestion_supervisor.read().await;
     guard.get(wiki_id).cloned()
 }

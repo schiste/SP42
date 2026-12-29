@@ -1,7 +1,8 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
-use sp42_core::{QueuedEdit, WikiConfig, build_ranked_queue};
+use sp42_core::{WikiConfig, build_ranked_queue};
 use sp42_live::{
     BacklogRuntime, BacklogRuntimeConfig, BacklogRuntimeStatus, DEFAULT_LIVE_OPERATOR_LIMIT,
     LiveIngestionSupervisorStatus, RecentChangesBatch, StreamRuntimeStatus,
@@ -50,7 +51,7 @@ pub(crate) async fn run_ingestion_supervisors(
             "Ingestion worker stopped.".into(),
             "Falling back to on-demand reads.".into(),
         );
-        guard.insert(wiki_id.clone(), inactive);
+        guard.insert(wiki_id.clone(), Arc::new(inactive));
     }
 }
 
@@ -68,7 +69,7 @@ pub(crate) async fn run_ingestion_supervisor_for_wiki(
         let sleep_ms = poll_interval_ms.max(1_000);
         {
             let mut guard = state.ingestion_supervisor.write().await;
-            guard.insert(wiki_id.clone(), snapshot);
+            guard.insert(wiki_id.clone(), Arc::new(snapshot));
         }
         tokio::select! {
             () = stop.wait() => break,
@@ -83,16 +84,15 @@ pub(crate) async fn supervisor_snapshot_iteration(
     poll_interval_ms: u64,
     started_at_ms: i64,
 ) -> IngestionSupervisorSnapshot {
-    let previous = {
+    let (previous_run_count, previous_success) = {
         let guard = state.ingestion_supervisor.read().await;
-        guard.get(wiki_id).cloned()
+        guard.get(wiki_id).map_or((0, None), |snapshot| {
+            (
+                snapshot.status.run_count,
+                snapshot.status.last_success_at_ms,
+            )
+        })
     };
-    let previous_run_count = previous
-        .as_ref()
-        .map_or(0, |snapshot| snapshot.status.run_count);
-    let previous_success = previous
-        .as_ref()
-        .and_then(|snapshot| snapshot.status.last_success_at_ms);
 
     // Deliberately the raw token, not `shared_local_access_token`: this is the
     // server's own background poll of *public* recentchanges (no per-user data,
@@ -128,7 +128,7 @@ pub(crate) async fn supervisor_snapshot_iteration(
     let poll_result = perform_supervisor_poll(state, wiki_id, &config, access_token).await;
 
     match poll_result {
-        Ok((batch, backlog_status, stream_status, queue)) => {
+        Ok((batch, backlog_status, stream_status)) => {
             let mut notes = vec![format!(
                 "Supervisor polled {} edits.",
                 backlog_status.last_batch_size
@@ -145,7 +145,7 @@ pub(crate) async fn supervisor_snapshot_iteration(
                     active: true,
                     poll_interval_ms,
                     run_count: previous_run_count.saturating_add(1),
-                    latest_queue_depth: queue.len(),
+                    latest_queue_depth: batch.events.len(),
                     last_started_at_ms: Some(started_at_ms),
                     last_success_at_ms: Some(state.clock.now_ms()),
                     last_error: None,
@@ -153,8 +153,7 @@ pub(crate) async fn supervisor_snapshot_iteration(
                     backlog_status: Some(backlog_status),
                     notes,
                 },
-                queue,
-                next_continue: batch.next_continue,
+                batch,
             }
         }
         Err(error) => supervisor_inactive_snapshot(
@@ -199,8 +198,10 @@ pub(crate) fn supervisor_inactive_snapshot(
             backlog_status: None,
             notes: vec![note],
         },
-        queue: Vec::new(),
-        next_continue: None,
+        batch: RecentChangesBatch {
+            events: Vec::new(),
+            next_continue: None,
+        },
     }
 }
 
@@ -214,7 +215,6 @@ pub(crate) async fn perform_supervisor_poll(
         RecentChangesBatch,
         BacklogRuntimeStatus,
         StreamRuntimeStatus,
-        Vec<QueuedEdit>,
     ),
     sp42_core::BacklogRuntimeError,
 > {
@@ -231,7 +231,7 @@ pub(crate) async fn perform_supervisor_poll(
         format!("recentchanges.rccontinue.{wiki_id}"),
     );
     backlog_runtime.initialize().await?;
-    let batch = backlog_runtime.poll(&client).await?;
+    let mut batch = backlog_runtime.poll(&client).await?;
     drop(lease);
     let backlog_status = backlog_runtime.status();
     let stream_status = persisted_stream_status(state, wiki_id)
@@ -239,17 +239,44 @@ pub(crate) async fn perform_supervisor_poll(
         .map_err(|message| {
             sp42_core::BacklogRuntimeError::Storage(StorageError::Operation { message })
         })?;
-    let queue = build_ranked_queue(batch.events.clone(), &config.scoring).map_err(|error| {
+    let queue = build_ranked_queue(batch.events, &config.scoring).map_err(|error| {
         sp42_core::BacklogRuntimeError::Storage(StorageError::Operation {
             message: error.to_string(),
         })
     })?;
-    Ok((batch, backlog_status, stream_status, queue))
+    batch.events = queue.into_iter().map(|item| item.event).collect();
+    Ok((batch, backlog_status, stream_status))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn runtime_inspection_uses_supervisor_cursor_when_backlog_is_missing() {
+        let state = crate::tests::test_state();
+        let mut snapshot = supervisor_inactive_snapshot(
+            "frwiki",
+            1000,
+            0,
+            0,
+            None,
+            "idle".into(),
+            "fixture".into(),
+        );
+        snapshot.batch.next_continue = Some("rc-42".into());
+        state
+            .ingestion_supervisor
+            .write()
+            .await
+            .insert("frwiki".into(), Arc::new(snapshot));
+        let inspection = crate::runtime_status::operator_runtime_inspection(&state, "frwiki")
+            .await
+            .expect("inspection");
+        assert_eq!(inspection.backlog.next_continue.as_deref(), Some("rc-42"));
+        assert_eq!(inspection.notes[0], "fixture");
+        assert_eq!(inspection.stream_last_event_id, None);
+    }
 
     #[tokio::test]
     async fn shutdown_wakes_sleeping_supervisors_without_reporting_failure() {

@@ -13,9 +13,8 @@ use sp42_live::{
     BacklogRuntime, BacklogRuntimeConfig, BacklogRuntimeStatus, DEFAULT_LIVE_OPERATOR_LIMIT,
     LiveIngestionSupervisorStatus, LiveOperatorActionPreflight, LiveOperatorBackendStatus,
     LiveOperatorHeuristicProvenance, LiveOperatorPhaseTiming, LiveOperatorPublicDocuments,
-    LiveOperatorQuery, LiveOperatorTelemetry, RecentChangesBatch, RecentChangesQuery,
-    StreamRuntimeStatus, build_live_operator_action_preflight, execute_recent_changes,
-    filter_live_operator_queue,
+    LiveOperatorQuery, LiveOperatorTelemetry, RecentChangesQuery, StreamRuntimeStatus,
+    build_live_operator_action_preflight, execute_recent_changes, filter_live_operator_queue,
 };
 use sp42_patrol::{
     LiveOperatorView, PatrolScenarioReportInputs, PatrolSessionDigestInputs, ShellStateInputs,
@@ -66,7 +65,7 @@ pub(crate) struct LiveOperatorBootstrap {
 
 pub(crate) struct LiveQueueState {
     pub(crate) query: LiveOperatorQuery,
-    pub(crate) batch: RecentChangesBatch,
+    pub(crate) next_continue: Option<String>,
     pub(crate) backlog_status: BacklogRuntimeStatus,
     pub(crate) queue: Vec<QueuedEdit>,
     pub(crate) selected_index: Option<usize>,
@@ -282,35 +281,27 @@ fn live_queue_policy_from_public_context(
 fn queue_state_from_supervisor(
     wiki_id: &str,
     query: LiveOperatorQuery,
-    snapshot: IngestionSupervisorSnapshot,
+    snapshot: &IngestionSupervisorSnapshot,
     scoring_config: &sp42_core::ScoringConfig,
     public_context: &LiveOperatorPublicContextState,
 ) -> Result<LiveQueueState, String> {
-    let events = snapshot
-        .queue
-        .into_iter()
-        .map(|item| item.event)
-        .collect::<Vec<_>>();
+    let events = snapshot.batch.events.iter().cloned();
     let policy = live_queue_policy_from_public_context(public_context);
     let rebuilt_queue = build_ranked_queue_with_policy(events, scoring_config, &policy)
         .map_err(|error| format!("queue build failed: {error}"))?;
     let queue = filter_live_operator_queue(rebuilt_queue, &query);
     Ok(LiveQueueState {
         query,
-        batch: RecentChangesBatch {
-            events: queue.iter().map(|item| item.event.clone()).collect(),
-            next_continue: snapshot.next_continue,
-        },
-        backlog_status: snapshot
-            .status
-            .backlog_status
-            .unwrap_or(BacklogRuntimeStatus {
+        next_continue: snapshot.batch.next_continue.clone(),
+        backlog_status: snapshot.status.backlog_status.clone().unwrap_or_else(|| {
+            BacklogRuntimeStatus {
                 checkpoint_key: format!("recentchanges.rccontinue.{wiki_id}"),
                 next_continue: None,
                 last_batch_size: 0,
                 total_events: 0,
                 poll_count: 0,
-            }),
+            }
+        }),
         selected_index: (!queue.is_empty()).then_some(0),
         queue,
     })
@@ -381,7 +372,7 @@ async fn queue_state_from_recentchanges(
     };
     let queue = filter_live_operator_queue(
         build_ranked_queue_with_policy(
-            batch.events.clone(),
+            batch.events,
             &config.scoring,
             &live_queue_policy_from_public_context(public_context),
         )
@@ -391,7 +382,7 @@ async fn queue_state_from_recentchanges(
 
     Ok(LiveQueueState {
         query,
-        batch,
+        next_continue: batch.next_continue,
         backlog_status,
         selected_index: (!queue.is_empty()).then_some(0),
         queue,
@@ -413,7 +404,7 @@ pub(crate) async fn load_live_queue_state(
         && let Some(snapshot) = supervisor
         && snapshot.status.active
     {
-        queue_state_from_supervisor(wiki_id, query, snapshot, &config.scoring, public_context)?
+        queue_state_from_supervisor(wiki_id, query, &snapshot, &config.scoring, public_context)?
     } else {
         queue_state_from_recentchanges(state, wiki_id, query, config, client, public_context)
             .await?
@@ -928,7 +919,7 @@ pub(crate) fn finalize_live_operator_view(
         debug_snapshot: products.debug_snapshot,
         telemetry,
         notes,
-        next_continue: queue_state.batch.next_continue,
+        next_continue: queue_state.next_continue,
     }
 }
 
@@ -984,15 +975,27 @@ mod tests {
             String::new(),
         );
         snapshot.status.active = true;
-        snapshot.queue =
-            sp42_core::build_ranked_queue([event], &config.scoring).expect("valid scoring");
+        snapshot.batch.events.push(event);
+        snapshot.batch.next_continue = Some("rc-42".into());
+        let ranked = queue_state_from_supervisor(
+            &config.wiki_id,
+            LiveOperatorQuery::default(),
+            &snapshot,
+            &config.scoring,
+            &LiveOperatorPublicContextState::default(),
+        )
+        .expect("valid scoring");
+        assert_eq!(ranked.next_continue.as_deref(), Some("rc-42"));
+        assert_eq!(ranked.selected_index, Some(0));
+        assert_eq!(ranked.queue.len(), 1);
+        assert_eq!(ranked.queue[0].event, snapshot.batch.events[0]);
         let mut scoring = config.scoring;
         scoring.base_score = 10;
         scoring.max_score = 9;
         let result = queue_state_from_supervisor(
             &config.wiki_id,
             LiveOperatorQuery::default(),
-            snapshot,
+            &snapshot,
             &scoring,
             &LiveOperatorPublicContextState::default(),
         );

@@ -27,7 +27,7 @@ pub(crate) use crate::session_runtime::DevAuthBootstrapStatus;
 use crate::session_runtime::{
     bootstrap_status, session_cookie_value, session_snapshot_and_count, snapshot_status,
 };
-use crate::state::{AppState, supervisor_snapshot_for_wiki};
+use crate::state::AppState;
 use crate::{cache_is_fresh, capability_report_for_snapshot, resolved_wiki_config};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -290,7 +290,7 @@ pub(crate) async fn operator_runtime_inspection(
     state: &AppState,
     wiki_id: &str,
 ) -> Result<OperatorRuntimeInspection, String> {
-    if let Some(snapshot) = supervisor_snapshot_for_wiki(state, wiki_id).await {
+    if let Some(snapshot) = state.ingestion_supervisor.read().await.get(wiki_id) {
         let mut notes = snapshot.status.notes.clone();
         notes.push(
             "Runtime inspection is backed by the continuous ingestion supervisor.".to_string(),
@@ -298,21 +298,21 @@ pub(crate) async fn operator_runtime_inspection(
         return Ok(OperatorRuntimeInspection {
             wiki_id: wiki_id.to_string(),
             storage_root: state.runtime_storage_root.display().to_string(),
-            backlog: snapshot
-                .status
-                .backlog_status
-                .unwrap_or(BacklogRuntimeStatus {
+            backlog: snapshot.status.backlog_status.clone().unwrap_or_else(|| {
+                BacklogRuntimeStatus {
                     checkpoint_key: format!("recentchanges.rccontinue.{wiki_id}"),
-                    next_continue: snapshot.next_continue,
+                    next_continue: snapshot.batch.next_continue.clone(),
                     last_batch_size: 0,
                     total_events: 0,
                     poll_count: 0,
-                }),
+                }
+            }),
             stream_checkpoint_key: format!("stream.last_event_id.{wiki_id}"),
             stream_last_event_id: snapshot
                 .status
                 .stream_status
-                .and_then(|status| status.last_event_id),
+                .as_ref()
+                .and_then(|status| status.last_event_id.clone()),
             notes,
         });
     }

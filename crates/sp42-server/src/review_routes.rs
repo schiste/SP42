@@ -36,7 +36,7 @@ use crate::config_for_state_wiki;
 use crate::http_errors::unauthorized_error;
 use crate::runtime_adapters::BearerHttpClient;
 use crate::session_runtime::{current_session_snapshot, validate_csrf_header};
-use crate::state::AppState;
+use crate::state::{AppState, ReviewSessionEntry, SharedReviewSessions};
 
 /// Default server-side wait when a poll request does not bound it.
 pub(crate) const POLL_WAIT_DEFAULT_MS: u64 = 25_000;
@@ -46,17 +46,6 @@ pub(crate) const POLL_WAIT_DEFAULT_MS: u64 = 25_000;
 /// timeouts. The CLI re-arms between waits, so the loop is unbounded even
 /// though each request is not.
 pub(crate) const POLL_WAIT_MAX_MS: u64 = 55_000;
-
-/// One stored session plus its poll wake-up channel. `notify_one` stores a
-/// permit when no poll is waiting, so feedback queued between an empty drain
-/// and the wait registration still wakes the next `notified().await`.
-#[derive(Debug)]
-pub(crate) struct ReviewSessionEntry {
-    pub(crate) session: ReviewSession,
-    pub(crate) notify: Arc<Notify>,
-}
-
-pub(crate) type SharedReviewSessions = Arc<RwLock<HashMap<String, ReviewSessionEntry>>>;
 
 /// Fresh empty review-session store for state construction.
 pub(crate) fn new_review_session_store() -> SharedReviewSessions {

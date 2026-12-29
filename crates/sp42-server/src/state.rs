@@ -5,17 +5,18 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
-use sp42_core::{ActionExecutionLogEntry, DevAuthCapabilityReport, WikitextEditor};
+use sp42_core::{
+    ActionExecutionLogEntry, ContentDiffReport, DevAuthCapabilityReport, RenderedHunkPreview,
+    ReviewSession, StructuredDiff, WikitextEditor,
+};
 use sp42_types::Clock;
 use sp42_wiki::WikiRegistry;
-use tokio::sync::RwLock;
+use tokio::sync::{Notify, RwLock};
 
 use crate::coordination::CoordinationRegistry;
 use crate::deployment::DeploymentConfig;
 use crate::live_queue::IngestionSupervisorSnapshot;
 use crate::local_env::LocalOAuthConfig;
-use crate::review_routes::SharedReviewSessions;
-use crate::revision_artifacts::{CachedRenderedHunkPreview, CachedRevisionArtifacts};
 use crate::wikimedia_capabilities::CapabilityProbeTargets;
 
 pub(crate) type SharedSessions = Arc<RwLock<HashMap<String, StoredSession>>>;
@@ -25,6 +26,39 @@ pub(crate) type SharedIngestionSupervisor =
     Arc<RwLock<HashMap<String, IngestionSupervisorSnapshot>>>;
 pub(crate) type SharedRevisionArtifactCache = Arc<RwLock<HashMap<String, CachedRevisionArtifacts>>>;
 pub(crate) type SharedRenderedHunkCache = Arc<RwLock<HashMap<String, CachedRenderedHunkPreview>>>;
+
+/// One stored session plus its poll wake-up channel. `notify_one` stores a
+/// permit when no poll is waiting, so feedback queued between an empty drain
+/// and the wait registration still wakes the next `notified().await`.
+#[derive(Debug)]
+pub(crate) struct ReviewSessionEntry {
+    pub(crate) session: ReviewSession,
+    pub(crate) notify: Arc<Notify>,
+}
+
+pub(crate) type SharedReviewSessions = Arc<RwLock<HashMap<String, ReviewSessionEntry>>>;
+
+#[derive(Debug, Clone)]
+pub(crate) struct RevisionArtifacts {
+    pub(crate) diff: StructuredDiff,
+    pub(crate) media_diff: Option<sp42_core::MediaDiffReport>,
+    /// The content-model-routed diff with resolved labels, when the pair
+    /// routed to the entity path (ADR-0016 Decision 4). `None` for wikitext
+    /// pairs, whose consumers stay on `diff` untouched.
+    pub(crate) content_diff: Option<ContentDiffReport>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedRevisionArtifacts {
+    pub(crate) fetched_at_ms: i64,
+    pub(crate) artifacts: RevisionArtifacts,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedRenderedHunkPreview {
+    pub(crate) fetched_at_ms: i64,
+    pub(crate) preview: RenderedHunkPreview,
+}
 
 #[derive(Clone)]
 pub(crate) struct AppState {

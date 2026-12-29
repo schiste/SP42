@@ -392,8 +392,31 @@ pub fn build_live_operator_action_preflight(
         };
     };
 
-    let requests =
-        build_session_action_execution_requests(item, note).unwrap_or_else(|_| Vec::new());
+    let requests = match build_session_action_execution_requests(item, note) {
+        Ok(requests) => requests,
+        Err(error) => {
+            let reason = format!("Cannot prepare actions for the selected edit: {error}");
+            let recommendations = [
+                SessionActionKind::Rollback,
+                SessionActionKind::Patrol,
+                SessionActionKind::Undo,
+            ]
+            .map(|kind| LiveOperatorActionRecommendation {
+                kind,
+                request: None,
+                available: false,
+                recommended: false,
+                retry_class: LiveOperatorRetryClass::AfterOperatorChange,
+                reasons: vec![reason.clone()],
+            });
+            return LiveOperatorActionPreflight {
+                selected_rev_id: Some(item.event.rev_id),
+                recommended_kind: None,
+                recommendations: recommendations.into(),
+                notes: vec![reason],
+            };
+        }
+    };
     let rollback_request = requests
         .iter()
         .find(|request| matches!(request.kind, SessionActionKind::Rollback))
@@ -881,22 +904,52 @@ mod tests {
         }
     }
 
+    fn action_status() -> ActionExecutionStatusReport {
+        ActionExecutionStatusReport {
+            authenticated: true,
+            session_id: Some("session".to_string()),
+            username: Some("Reviewer".to_string()),
+            total_actions: 0,
+            successful_actions: 0,
+            failed_actions: 0,
+            retryable_failures: 0,
+            last_execution: None,
+            shell_feedback: vec![],
+        }
+    }
+
+    #[test]
+    fn preflight_disables_unbuildable_actions_even_with_full_rights() {
+        let mut item = sample_item();
+        item.event.rev_id = 0;
+        item.event.old_rev_id = None;
+        let preflight = build_live_operator_action_preflight(
+            Some(&item),
+            &full_capabilities(),
+            &action_status(),
+            None,
+        );
+        assert_eq!(preflight.selected_rev_id, Some(0));
+        assert_eq!(preflight.recommended_kind, None);
+        assert!(preflight.notes[0].contains("requires old_rev_id"));
+        assert_eq!(preflight.recommendations.len(), 3);
+        for action in preflight.recommendations {
+            assert!(action.request.is_none());
+            assert!(!action.available && !action.recommended);
+            assert_eq!(action.reasons, preflight.notes);
+            assert_eq!(
+                action.retry_class,
+                LiveOperatorRetryClass::AfterOperatorChange
+            );
+        }
+    }
+
     #[test]
     fn preflight_recommends_rollback_for_high_score_edit() {
         let preflight = build_live_operator_action_preflight(
             Some(&sample_item()),
             &full_capabilities(),
-            &ActionExecutionStatusReport {
-                authenticated: true,
-                session_id: Some("session".to_string()),
-                username: Some("Reviewer".to_string()),
-                total_actions: 0,
-                successful_actions: 0,
-                failed_actions: 0,
-                retryable_failures: 0,
-                last_execution: None,
-                shell_feedback: vec![],
-            },
+            &action_status(),
             None,
         );
 
@@ -920,17 +973,7 @@ mod tests {
         let preflight = build_live_operator_action_preflight(
             Some(&sample_item()),
             &capabilities,
-            &ActionExecutionStatusReport {
-                authenticated: true,
-                session_id: Some("session".to_string()),
-                username: Some("Reviewer".to_string()),
-                total_actions: 0,
-                successful_actions: 0,
-                failed_actions: 0,
-                retryable_failures: 0,
-                last_execution: None,
-                shell_feedback: vec![],
-            },
+            &action_status(),
             None,
         );
 

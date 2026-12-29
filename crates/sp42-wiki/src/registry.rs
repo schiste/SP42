@@ -37,29 +37,33 @@ impl WikiRegistry {
     ///
     /// # Errors
     ///
-    /// Returns [`WikiRegistryError`] when an explicit config directory is
-    /// empty/invalid or the configured default wiki is not loaded.
+    /// Returns [`WikiRegistryError`] for unreadable or malformed configs,
+    /// empty explicit directories or an unavailable default wiki.
     pub fn load() -> Result<Self, WikiRegistryError> {
         let explicit_config_dir = env::var_os(SP42_WIKI_CONFIG_DIR).map(PathBuf::from);
         let config_dir = explicit_config_dir
             .clone()
             .unwrap_or_else(|| PathBuf::from(DEFAULT_WIKI_CONFIG_DIR));
 
-        match load_configs_from_dir(&config_dir) {
-            Ok(configs) if !configs.is_empty() => Self::from_configs(
-                configs,
-                configured_default_wiki_id(),
-                format!("directory:{}", config_dir.display()),
-            ),
-            Ok(_) if explicit_config_dir.is_some() => {
-                Err(WikiRegistryError::EmptyExplicitConfigDir {
+        Self::load_directory(&config_dir, explicit_config_dir.is_some())
+    }
+
+    fn load_directory(config_dir: &Path, explicit: bool) -> Result<Self, WikiRegistryError> {
+        let configs = load_configs_from_dir(config_dir)?;
+        if configs.is_empty() {
+            if explicit {
+                return Err(WikiRegistryError::EmptyExplicitConfigDir {
                     env_var: SP42_WIKI_CONFIG_DIR,
                     path: config_dir.display().to_string(),
-                })
+                });
             }
-            Err(error) if explicit_config_dir.is_some() => Err(error),
-            Ok(_) | Err(_) => Self::embedded_default(),
+            return Self::embedded_default();
         }
+        Self::from_configs(
+            configs,
+            configured_default_wiki_id(),
+            format!("directory:{}", config_dir.display()),
+        )
     }
 
     /// Build the fallback registry from the embedded frwiki config.
@@ -220,21 +224,31 @@ fn configured_default_wiki_id() -> Option<String> {
 /// Returns [`WikiRegistryError`] when the directory cannot be read or any
 /// config file cannot be read/parsed.
 pub fn load_configs_from_dir(config_dir: &Path) -> Result<Vec<WikiConfig>, WikiRegistryError> {
-    if !config_dir.is_dir() {
-        return Ok(Vec::new());
-    }
-
+    let entries = match fs::read_dir(config_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(WikiRegistryError::ReadDir {
+                path: config_dir.display().to_string(),
+                message: error.to_string(),
+            });
+        }
+    };
     let mut config_paths = Vec::new();
-    for entry in fs::read_dir(config_dir).map_err(|error| WikiRegistryError::ReadDir {
-        path: config_dir.display().to_string(),
-        message: error.to_string(),
-    })? {
+    for entry in entries {
         let entry = entry.map_err(|error| WikiRegistryError::ReadEntry {
             path: config_dir.display().to_string(),
             message: error.to_string(),
         })?;
         let path = entry.path();
-        if path.is_file() && is_yaml_path(&path) {
+        if !is_yaml_path(&path) {
+            continue;
+        }
+        let metadata = fs::metadata(&path).map_err(|error| WikiRegistryError::ReadEntry {
+            path: path.display().to_string(),
+            message: error.to_string(),
+        })?;
+        if metadata.is_file() {
             config_paths.push(path);
         }
     }
@@ -282,6 +296,35 @@ mod tests {
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("temp config directory should be created");
         path
+    }
+
+    #[test]
+    fn implicit_directory_falls_back_only_for_missing_or_empty_configs() {
+        let dir = temp_config_dir("implicit");
+        let missing = dir.join("absent");
+        for path in [&missing, &dir] {
+            assert_eq!(
+                WikiRegistry::load_directory(path, false)
+                    .expect("fallback")
+                    .source(),
+                "embedded:frwiki"
+            );
+            assert!(matches!(
+                WikiRegistry::load_directory(path, true),
+                Err(super::WikiRegistryError::EmptyExplicitConfigDir { .. })
+            ));
+        }
+        let file = dir.join("malformed.yaml");
+        fs::write(&file, "broken: [").expect("invalid config");
+        assert!(matches!(
+            WikiRegistry::load_directory(&file, false),
+            Err(super::WikiRegistryError::ReadDir { .. })
+        ));
+        assert!(matches!(
+            WikiRegistry::load_directory(&dir, false),
+            Err(super::WikiRegistryError::ParseConfigFile { .. })
+        ));
+        fs::remove_dir_all(dir).expect("remove fixtures");
     }
 
     #[test]

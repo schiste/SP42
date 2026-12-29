@@ -10,43 +10,30 @@ use sp42_ui::{
 use super::ui_children;
 
 #[component]
-pub fn MediaDiffGallery(report: MediaDiffReport, loading: Signal<bool>) -> impl IntoView {
-    MediaGalleryPanel(
-        MediaGalleryPanelProps::new(
-            "Media diff",
-            "Media diff",
-            "Explicit file/gallery references added or removed in wikitext",
-            ui_children(move || {
+pub fn MediaDiffGallery(report: MediaDiffReport) -> impl IntoView {
+    MediaGalleryPanel(MediaGalleryPanelProps::new(
+        "Media diff",
+        "Media diff",
+        "Explicit file/gallery references added or removed in wikitext",
+        ui_children(move || {
+            view! {
+                {ScrollStack(ScrollStackProps::new(ui_children(move || view! {
+            {move || {
+                let added = entries_for_kind(&report, MediaDiffKind::Added);
+                let removed = entries_for_kind(&report, MediaDiffKind::Removed);
+                let changed = entries_for_kind(&report, MediaDiffKind::Changed);
+
                 view! {
-                    {ScrollStack(ScrollStackProps::new(ui_children(move || view! {
-                {move || {
-                    if loading.get() {
-                        return view! {
-                            {Text(
-                                TextProps::new(ui_children(|| view! { "Loading image changes..." }.into_any()))
-                                    .with_tone(Tone::Muted)
-                                    .with_size(Size::Small)
-                            )}
-                        }.into_any();
-                    }
-
-                    let added = entries_for_kind(&report, MediaDiffKind::Added);
-                    let removed = entries_for_kind(&report, MediaDiffKind::Removed);
-                    let changed = entries_for_kind(&report, MediaDiffKind::Changed);
-
-                    view! {
-                        {render_group("Added", Tone::Success, added)}
-                        {render_group("Removed", Tone::Danger, removed)}
-                        {render_group("Changed usage", Tone::Warning, changed)}
-                    }.into_any()
-                }}
-                    }.into_any())))}
-                }
-                .into_any()
-            }),
-        )
-        .with_state(loading),
-    )
+                    {render_group("Added", Tone::Success, added)}
+                    {render_group("Removed", Tone::Danger, removed)}
+                    {render_group("Changed usage", Tone::Warning, changed)}
+                }.into_any()
+            }}
+                }.into_any())))}
+            }
+            .into_any()
+        }),
+    ))
 }
 
 fn entries_for_kind(report: &MediaDiffReport, kind: MediaDiffKind) -> Vec<MediaDiffEntry> {

@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 
+use super::revision_artifacts::Artifact;
 use leptos::prelude::*;
-use sp42_core::{MediaDiffReport, QueuedEdit, SessionActionKind, StructuredDiff};
+use sp42_core::{ContentDiffReport, MediaDiffReport, QueuedEdit, SessionActionKind};
 use sp42_patrol::LiveOperatorView;
 use sp42_ui::{
     ActionBarShell, ActionBarShellProps, Button, ButtonProps, ButtonSurface, DataPanel,
@@ -418,14 +419,21 @@ pub(super) fn QueuePane(
     }
 }
 
+fn artifact_error(label: &'static str, error: String) -> AnyView {
+    StatusRegion(
+        StatusRegionProps::new(ui_children(move || {
+            view! { {format!("{label}: {error}")} }.into_any()
+        }))
+        .with_tone(Tone::Danger),
+    )
+    .into_any()
+}
+
 #[component]
 pub(super) fn DiffPane(
     selected_edit: ReadSignal<Option<QueuedEdit>>,
-    diff_loading: ReadSignal<bool>,
-    current_diff: ReadSignal<Option<StructuredDiff>>,
-    current_entity_diff: ReadSignal<Option<sp42_core::EntityDiffReport>>,
-    current_media_diff: ReadSignal<Option<MediaDiffReport>>,
-    media_diff_loading: ReadSignal<bool>,
+    content: RwSignal<Artifact<ContentDiffReport>>,
+    media: RwSignal<Artifact<MediaDiffReport>>,
     set_tag_action: WriteSignal<Option<TagAction>>,
     set_edit_action: WriteSignal<Option<EditAction>>,
 ) -> impl IntoView {
@@ -435,48 +443,44 @@ pub(super) fn DiffPane(
                 view! { <ContextHeader edit=selected_edit.get() /> }.into_any()
             }}
             {move || {
-                let report = current_media_diff.get().filter(MediaDiffReport::has_changes);
                 let primary = ui_children(move || {
                     view! {
                         {move || {
+                            let text = match content.get() {
+                                Artifact::Loading(_) => return LoadingRegion(LoadingRegionProps::new("Loading diff...")).into_any(),
+                                Artifact::Failed(error) => return artifact_error("Could not load diff", error),
+                                Artifact::Ready(ContentDiffReport::Entity { diff }) => {
+                                    return view! { <EntityDiffViewer report=diff /> }.into_any();
+                                }
+                                Artifact::Ready(ContentDiffReport::Text { diff }) => Some(diff),
+                                Artifact::Empty => None,
+                            };
                             let selected = selected_edit.get();
-                            if diff_loading.get() {
-                                LoadingRegion(LoadingRegionProps::new("Loading diff...")).into_any()
-                            } else if let Some(report) = current_entity_diff.get() {
-                                view! { <EntityDiffViewer report=report /> }.into_any()
-                            } else {
-                                view! {
-                                    <DiffViewer
-                                        diff=current_diff.get()
-                                        wiki_id=selected.as_ref().map(|edit| edit.event.wiki_id.clone()).unwrap_or_default()
-                                        rev_id=selected.as_ref().map(|edit| edit.event.rev_id).unwrap_or(0)
-                                        old_rev_id=selected.as_ref().and_then(|edit| edit.event.old_rev_id).unwrap_or(0)
-                                        on_tag=set_tag_action
-                                        on_edit=set_edit_action
-                                    />
-                                }.into_any()
-                            }
+                            view! {
+                                <DiffViewer
+                                    diff=text
+                                    wiki_id=selected.as_ref().map(|edit| edit.event.wiki_id.clone()).unwrap_or_default()
+                                    rev_id=selected.as_ref().map(|edit| edit.event.rev_id).unwrap_or(0)
+                                    old_rev_id=selected.as_ref().and_then(|edit| edit.event.old_rev_id).unwrap_or(0)
+                                    on_tag=set_tag_action
+                                    on_edit=set_edit_action
+                                />
+                            }.into_any()
                         }}
                     }
                     .into_any()
                 });
-
-                if let Some(report) = report {
-                    SplitWorkArea(
-                        SplitWorkAreaProps::new(primary).with_aside(ui_children(move || {
-                            view! {
-                                    <MediaDiffGallery
-                                        report=report
-                                        loading=Signal::derive(move || media_diff_loading.get())
-                                    />
-                            }
-                            .into_any()
-                        })),
-                    )
-                    .into_any()
-                } else {
-                    SplitWorkArea(SplitWorkAreaProps::new(primary)).into_any()
-                }
+                let layout = SplitWorkAreaProps::new(primary);
+                let layout = match media.get() {
+                    Artifact::Ready(report) if report.has_changes() => layout.with_aside(ui_children(move || {
+                        view! { <MediaDiffGallery report=report /> }.into_any()
+                    })),
+                    Artifact::Failed(error) => layout.with_aside(ui_children(move || {
+                        artifact_error("Could not load media changes", error)
+                    })),
+                    Artifact::Loading(_) | Artifact::Ready(_) | Artifact::Empty => layout,
+                };
+                SplitWorkArea(layout).into_any()
             }}
         }
         .into_any()

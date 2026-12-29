@@ -1,35 +1,69 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use leptos::prelude::*;
 use sp42_core::{
-    ContentDiffReport, EntityDiffReport, MediaDiffReport, QueuedEdit,
-    SessionActionExecutionRequest, SessionActionKind, StructuredDiff,
+    ContentDiffReport, MediaDiffReport, QueuedEdit, SessionActionExecutionRequest,
+    SessionActionKind,
 };
 use sp42_patrol::LiveOperatorView;
 
 use crate::components::diff_viewer::{EditAction, TagAction};
+use crate::pages::InvalidStateTransitionError;
 use crate::platform::auth::execute_dev_auth_action;
 use crate::platform::console;
 use crate::platform::live::{fetch_content_diff, fetch_media_diff};
 
+#[derive(Clone, Debug)]
+pub(super) enum Artifact<T> {
+    Empty,
+    Loading(Arc<()>),
+    Ready(T),
+    Failed(String),
+}
+
+impl<T> Artifact<T> {
+    // Each selection, including a retry of the same revision, owns one completion.
+    fn finish(
+        &mut self,
+        ticket: &Arc<()>,
+        result: Result<Option<T>, String>,
+    ) -> Result<(), InvalidStateTransitionError> {
+        if !matches!(self, Self::Loading(active) if Arc::ptr_eq(active, ticket)) {
+            return Err(InvalidStateTransitionError);
+        }
+        *self = match result {
+            Ok(Some(value)) => Self::Ready(value),
+            Ok(None) => Self::Empty,
+            Err(error) => Self::Failed(error),
+        };
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct RevisionPair {
+    wiki: String,
+    rev: u64,
+    old: u64,
+}
+
+impl From<&QueuedEdit> for RevisionPair {
+    fn from(item: &QueuedEdit) -> Self {
+        Self {
+            wiki: item.event.wiki_id.clone(),
+            rev: item.event.rev_id,
+            old: item.event.old_rev_id.unwrap_or(0),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
-pub(in crate::pages::patrol) struct RevisionArtifactController {
-    pub(in crate::pages::patrol) diff_loading: ReadSignal<bool>,
-    pub(in crate::pages::patrol) set_diff_loading: WriteSignal<bool>,
-    pub(in crate::pages::patrol) current_diff: ReadSignal<Option<StructuredDiff>>,
-    set_current_diff: WriteSignal<Option<StructuredDiff>>,
-    pub(in crate::pages::patrol) current_entity_diff: ReadSignal<Option<EntityDiffReport>>,
-    set_current_entity_diff: WriteSignal<Option<EntityDiffReport>>,
-    diff_cache: ReadSignal<HashMap<u64, StructuredDiff>>,
-    set_diff_cache: WriteSignal<HashMap<u64, StructuredDiff>>,
-    entity_diff_cache: ReadSignal<HashMap<u64, EntityDiffReport>>,
-    set_entity_diff_cache: WriteSignal<HashMap<u64, EntityDiffReport>>,
-    pub(in crate::pages::patrol) media_diff_loading: ReadSignal<bool>,
-    set_media_diff_loading: WriteSignal<bool>,
-    pub(in crate::pages::patrol) current_media_diff: ReadSignal<Option<MediaDiffReport>>,
-    set_current_media_diff: WriteSignal<Option<MediaDiffReport>>,
-    media_diff_cache: ReadSignal<HashMap<u64, MediaDiffReport>>,
-    set_media_diff_cache: WriteSignal<HashMap<u64, MediaDiffReport>>,
+pub(super) struct RevisionArtifactController {
+    pub(super) content: RwSignal<Artifact<ContentDiffReport>>,
+    pub(super) media: RwSignal<Artifact<MediaDiffReport>>,
+    diff_cache: RwSignal<HashMap<RevisionPair, ContentDiffReport>>,
+    media_cache: RwSignal<HashMap<RevisionPair, MediaDiffReport>>,
     edit_action: ReadSignal<Option<EditAction>>,
     pub(in crate::pages::patrol) set_edit_action: WriteSignal<Option<EditAction>>,
     tag_action: ReadSignal<Option<TagAction>>,
@@ -48,35 +82,14 @@ pub(super) struct RevisionArtifactEffectsInput {
 }
 
 pub(super) fn create_revision_artifact_controller() -> RevisionArtifactController {
-    let (diff_loading, set_diff_loading) = signal(false);
-    let (current_diff, set_current_diff) = signal(None::<StructuredDiff>);
-    let (current_entity_diff, set_current_entity_diff) = signal(None::<EntityDiffReport>);
-    let (diff_cache, set_diff_cache) = signal(HashMap::<u64, StructuredDiff>::new());
-    let (entity_diff_cache, set_entity_diff_cache) =
-        signal(HashMap::<u64, EntityDiffReport>::new());
-    let (media_diff_loading, set_media_diff_loading) = signal(false);
-    let (current_media_diff, set_current_media_diff) = signal(None::<MediaDiffReport>);
-    let (media_diff_cache, set_media_diff_cache) = signal(HashMap::<u64, MediaDiffReport>::new());
     let (edit_action, set_edit_action) = signal(None::<EditAction>);
     let (tag_action, set_tag_action) = signal(None::<TagAction>);
 
     RevisionArtifactController {
-        diff_loading,
-        set_diff_loading,
-        current_diff,
-        set_current_diff,
-        current_entity_diff,
-        set_current_entity_diff,
-        diff_cache,
-        set_diff_cache,
-        entity_diff_cache,
-        set_entity_diff_cache,
-        media_diff_loading,
-        set_media_diff_loading,
-        current_media_diff,
-        set_current_media_diff,
-        media_diff_cache,
-        set_media_diff_cache,
+        content: RwSignal::new(Artifact::Empty),
+        media: RwSignal::new(Artifact::Empty),
+        diff_cache: RwSignal::new(HashMap::new()),
+        media_cache: RwSignal::new(HashMap::new()),
         edit_action,
         set_edit_action,
         tag_action,
@@ -88,110 +101,47 @@ pub(in crate::pages::patrol) fn cache_initial_artifacts(
     view: &LiveOperatorView,
     artifacts: RevisionArtifactController,
 ) {
-    // The initial payload's diff is the server's text diff. For an entity
-    // revision that is raw JSON, not the review surface — do not seed it, so
-    // the selection effect cache-misses and fetches the content diff instead
-    // (ADR-0016 routing on the client edge).
-    let selected_is_entity = view
-        .selected_index
-        .and_then(|index| view.queue.get(index))
-        .is_some_and(|edit| {
-            sp42_core::derive_content_model_capabilities(edit.event.content_model.as_deref())
-                .entity_diff
-        });
-    if selected_is_entity {
+    let Some(edit) = view.selected_index.and_then(|index| view.queue.get(index)) else {
+        return;
+    };
+    // Entity revisions require the content-model-aware endpoint (ADR-0016).
+    if sp42_core::derive_content_model_capabilities(edit.event.content_model.as_deref()).entity_diff
+    {
         return;
     }
-
-    if let (Some(diff), Some(selected_index)) = (&view.diff, view.selected_index) {
-        if let Some(edit) = view.queue.get(selected_index) {
-            let mut cache = artifacts.diff_cache.get_untracked();
-            cache.insert(edit.event.rev_id, diff.clone());
-            artifacts.set_diff_cache.set(cache);
-        }
+    let key = RevisionPair::from(edit);
+    if let Some(diff) = &view.diff {
+        artifacts.diff_cache.update(|cache| {
+            cache.insert(key.clone(), ContentDiffReport::Text { diff: diff.clone() });
+        });
     }
-
-    if let (Some(media_diff), Some(selected_index)) = (&view.media_diff, view.selected_index) {
-        if let Some(edit) = view.queue.get(selected_index) {
-            let mut cache = artifacts.media_diff_cache.get_untracked();
-            cache.insert(edit.event.rev_id, media_diff.clone());
-            artifacts.set_media_diff_cache.set(cache);
-        }
-    }
-
-    if let Some(ref diff) = view.diff {
-        artifacts.set_current_diff.set(Some(diff.clone()));
-    }
-    artifacts
-        .set_current_media_diff
-        .set(view.media_diff.clone());
-}
-
-/// Apply a fetched content-diff report to the controller: text reports feed
-/// the existing text pipeline; entity reports feed the entity view
-/// (ADR-0016 Decision 4 routing, on the client edge).
-fn apply_content_diff(
-    artifacts: RevisionArtifactController,
-    rev_id: u64,
-    report: Option<ContentDiffReport>,
-) {
-    match report {
-        Some(ContentDiffReport::Text { diff }) => {
-            let mut cache = artifacts.diff_cache.get_untracked();
-            cache.insert(rev_id, diff.clone());
-            artifacts.set_diff_cache.set(cache);
-            artifacts.set_current_diff.set(Some(diff));
-            artifacts.set_current_entity_diff.set(None);
-        }
-        Some(ContentDiffReport::Entity { diff }) => {
-            let mut cache = artifacts.entity_diff_cache.get_untracked();
-            cache.insert(rev_id, diff.clone());
-            artifacts.set_entity_diff_cache.set(cache);
-            artifacts.set_current_entity_diff.set(Some(diff));
-            artifacts.set_current_diff.set(None);
-        }
-        None => {
-            artifacts.set_current_diff.set(None);
-            artifacts.set_current_entity_diff.set(None);
-        }
+    if let Some(report) = &view.media_diff {
+        artifacts.media_cache.update(|cache| {
+            cache.insert(key, report.clone());
+        });
     }
 }
 
-pub(in crate::pages::patrol) fn prefetch_queue_diffs(
-    view: &LiveOperatorView,
-    artifacts: RevisionArtifactController,
-) {
-    let prefetch_queue = view.queue.clone();
-    let prefetch_wiki = view.wiki_id.clone();
+pub(super) fn prefetch_queue_diffs(view: &LiveOperatorView, artifacts: RevisionArtifactController) {
+    let queue: Vec<_> = view.queue.iter().map(RevisionPair::from).collect();
     wasm_bindgen_futures::spawn_local(async move {
-        for item in &prefetch_queue {
-            let rev_id = item.event.rev_id;
-            if artifacts.diff_cache.get_untracked().contains_key(&rev_id) {
-                continue;
-            }
-            if artifacts
-                .entity_diff_cache
-                .get_untracked()
-                .contains_key(&rev_id)
+        for key in queue {
+            if key.old == 0
+                || artifacts
+                    .diff_cache
+                    .try_with_untracked(|cache| cache.contains_key(&key))
+                    != Some(false)
             {
                 continue;
             }
-            let old_rev_id = item.event.old_rev_id.unwrap_or(0);
-            if old_rev_id == 0 {
-                continue;
-            }
-            match fetch_content_diff(&prefetch_wiki, rev_id, old_rev_id).await {
-                Ok(Some(ContentDiffReport::Text { diff })) => {
-                    let mut cache = artifacts.diff_cache.get_untracked();
-                    cache.insert(rev_id, diff);
-                    artifacts.set_diff_cache.set(cache);
+            match fetch_content_diff(&key.wiki, key.rev, key.old).await {
+                Ok(Some(report)) => {
+                    artifacts.diff_cache.try_update(|cache| {
+                        cache.entry(key).or_insert(report);
+                    });
                 }
-                Ok(Some(ContentDiffReport::Entity { diff })) => {
-                    let mut cache = artifacts.entity_diff_cache.get_untracked();
-                    cache.insert(rev_id, diff);
-                    artifacts.set_entity_diff_cache.set(cache);
-                }
-                Ok(None) | Err(_) => {}
+                Ok(None) => continue,
+                Err(error) => console::debug(&format!("Diff prefetch failed: {error}")),
             }
         }
     });
@@ -209,14 +159,7 @@ pub(super) fn install_revision_artifact_effects(input: RevisionArtifactEffectsIn
         artifacts,
     } = input;
 
-    install_selected_diff_effect(
-        selected_rev_id,
-        queue,
-        selected_edit,
-        set_selected_edit,
-        artifacts,
-    );
-    install_selected_media_diff_effect(selected_rev_id, selected_edit, artifacts);
+    install_selected_diff_effect(selected_rev_id, queue, set_selected_edit, artifacts);
     install_inline_edit_effect(selected_edit, set_action_status, artifacts);
     install_tag_action_effect(
         selected_edit,
@@ -245,121 +188,94 @@ pub(in crate::pages::patrol) fn rev_id_from_hash() -> Option<u64> {
 fn install_selected_diff_effect(
     selected_rev_id: ReadSignal<Option<u64>>,
     queue: Memo<Vec<QueuedEdit>>,
-    selected_edit: ReadSignal<Option<QueuedEdit>>,
     set_selected_edit: WriteSignal<Option<QueuedEdit>>,
     artifacts: RevisionArtifactController,
 ) {
-    Effect::new(move |prev_rev: Option<Option<u64>>| {
-        let current_rev = selected_rev_id.get();
-        let Some(rev_id) = current_rev else {
-            return current_rev;
-        };
-
-        set_hash_rev(rev_id);
-
-        if prev_rev == Some(current_rev) {
-            return current_rev;
-        }
-
-        console::debug(&format!("[SP42] selection changed → rev {rev_id}"));
-
-        let queue = queue.get_untracked();
-        let edit = queue
-            .iter()
-            .find(|edit| edit.event.rev_id == rev_id)
-            .cloned();
+    Effect::new(move |previous: Option<Option<RevisionPair>>| {
+        let rev_id = selected_rev_id.get();
+        let edit = queue.with(|items| {
+            items
+                .iter()
+                .find(|item| Some(item.event.rev_id) == rev_id)
+                .cloned()
+        });
+        let key = edit.as_ref().map(RevisionPair::from);
         set_selected_edit.set(edit);
-
-        let cache = artifacts.diff_cache.get_untracked();
-        if let Some(diff) = cache.get(&rev_id) {
-            console::debug(&format!(
-                "[SP42] diff cache HIT rev {rev_id} ({} segments)",
-                diff.segments.len()
-            ));
-            artifacts.set_current_diff.set(Some(diff.clone()));
-            artifacts.set_current_entity_diff.set(None);
-            return current_rev;
+        if previous.as_ref() == Some(&key) {
+            return key;
         }
-        let entity_cache = artifacts.entity_diff_cache.get_untracked();
-        if let Some(report) = entity_cache.get(&rev_id) {
-            console::debug(&format!("[SP42] entity diff cache HIT rev {rev_id}"));
-            artifacts.set_current_entity_diff.set(Some(report.clone()));
-            artifacts.set_current_diff.set(None);
-            return current_rev;
-        }
-
-        console::debug(&format!("[SP42] diff cache MISS rev {rev_id} — fetching"));
-        artifacts.set_diff_loading.set(true);
-        artifacts.set_current_diff.set(None);
-        artifacts.set_current_entity_diff.set(None);
-        if let Some(edit) = selected_edit.get_untracked() {
-            let old_rev_id = edit.event.old_rev_id.unwrap_or(0);
-            let wiki_id = edit.event.wiki_id.clone();
-            wasm_bindgen_futures::spawn_local(async move {
-                let report = fetch_content_diff(&wiki_id, rev_id, old_rev_id)
-                    .await
-                    .unwrap_or(None);
-                apply_content_diff(artifacts, rev_id, report);
-                artifacts.set_diff_loading.set(false);
-            });
-        }
-        current_rev
+        let Some(key) = key else {
+            artifacts.content.set(Artifact::Empty);
+            artifacts.media.set(Artifact::Empty);
+            return None;
+        };
+        set_hash_rev(key.rev);
+        select_content(artifacts, &key);
+        select_media(artifacts, &key);
+        Some(key)
     });
 }
 
-fn install_selected_media_diff_effect(
-    selected_rev_id: ReadSignal<Option<u64>>,
-    selected_edit: ReadSignal<Option<QueuedEdit>>,
-    artifacts: RevisionArtifactController,
+fn select_content(artifacts: RevisionArtifactController, key: &RevisionPair) {
+    if let Some(diff) = artifacts
+        .diff_cache
+        .with_untracked(|cache| cache.get(key).cloned())
+    {
+        artifacts.content.set(Artifact::Ready(diff));
+        return;
+    }
+    let key = key.clone();
+    let ticket = Arc::new(());
+    artifacts.content.set(Artifact::Loading(ticket.clone()));
+    wasm_bindgen_futures::spawn_local(async move {
+        let result = fetch_content_diff(&key.wiki, key.rev, key.old).await;
+        finish_selected(
+            artifacts.content,
+            artifacts.diff_cache,
+            key,
+            &ticket,
+            result,
+        );
+    });
+}
+
+fn select_media(artifacts: RevisionArtifactController, key: &RevisionPair) {
+    if let Some(media) = artifacts
+        .media_cache
+        .with_untracked(|cache| cache.get(key).cloned())
+    {
+        artifacts.media.set(Artifact::Ready(media));
+        return;
+    }
+    if key.old == 0 {
+        artifacts.media.set(Artifact::Empty);
+        return;
+    }
+    let key = key.clone();
+    let ticket = Arc::new(());
+    artifacts.media.set(Artifact::Loading(ticket.clone()));
+    wasm_bindgen_futures::spawn_local(async move {
+        let result = fetch_media_diff(&key.wiki, key.rev, key.old).await;
+        finish_selected(artifacts.media, artifacts.media_cache, key, &ticket, result);
+    });
+}
+
+fn finish_selected<T: Clone + Send + Sync + 'static>(
+    state: RwSignal<Artifact<T>>,
+    cache: RwSignal<HashMap<RevisionPair, T>>,
+    key: RevisionPair,
+    ticket: &Arc<()>,
+    result: Result<Option<T>, String>,
 ) {
-    Effect::new(move |prev_rev: Option<Option<u64>>| {
-        let current_rev = selected_rev_id.get();
-        let Some(rev_id) = current_rev else {
-            artifacts.set_current_media_diff.set(None);
-            artifacts.set_media_diff_loading.set(false);
-            return current_rev;
-        };
-
-        if prev_rev == Some(current_rev) {
-            return current_rev;
-        }
-
-        let cache = artifacts.media_diff_cache.get_untracked();
-        if let Some(report) = cache.get(&rev_id) {
-            artifacts.set_current_media_diff.set(Some(report.clone()));
-            artifacts.set_media_diff_loading.set(false);
-            return current_rev;
-        }
-
-        artifacts.set_media_diff_loading.set(true);
-        artifacts.set_current_media_diff.set(None);
-        if let Some(edit) = selected_edit.get_untracked() {
-            let old_rev_id = edit.event.old_rev_id.unwrap_or(0);
-            if old_rev_id == 0 {
-                artifacts.set_media_diff_loading.set(false);
-                return current_rev;
-            }
-            let wiki_id = edit.event.wiki_id.clone();
-            wasm_bindgen_futures::spawn_local(async move {
-                match fetch_media_diff(&wiki_id, rev_id, old_rev_id).await {
-                    Ok(report) => {
-                        if let Some(ref media_diff) = report {
-                            let mut cache = artifacts.media_diff_cache.get_untracked();
-                            cache.insert(rev_id, media_diff.clone());
-                            artifacts.set_media_diff_cache.set(cache);
-                        }
-                        artifacts.set_current_media_diff.set(report);
-                    }
-                    Err(_) => {
-                        artifacts.set_current_media_diff.set(None);
-                    }
-                }
-                artifacts.set_media_diff_loading.set(false);
+    // A superseded response cannot publish to either the view or its cache.
+    state.try_update(|slot| {
+        if slot.finish(ticket, result).is_ok()
+            && let Artifact::Ready(data) = slot
+        {
+            cache.try_update(|items| {
+                items.insert(key, data.clone());
             });
-        } else {
-            artifacts.set_media_diff_loading.set(false);
         }
-        current_rev
     });
 }
 
@@ -397,7 +313,7 @@ fn install_inline_edit_effect(
             match execute_dev_auth_action(&request).await {
                 Ok(response) if response.accepted => {
                     set_action_status.set(format!("Edit saved on rev {}", request.rev_id));
-                    invalidate_current_diff(selected_edit, artifacts, request.rev_id).await;
+                    invalidate_current_diff(selected_edit, artifacts, request.rev_id);
                 }
                 Ok(response) => set_action_status.set(format!(
                     "Edit rejected: {}",
@@ -458,7 +374,7 @@ fn install_tag_action_effect(
                         edits.remove(pos);
                         set_all_edits.set(edits);
                     }
-                    invalidate_current_diff(selected_edit, artifacts, request.rev_id).await;
+                    invalidate_current_diff(selected_edit, artifacts, request.rev_id);
                 }
                 Ok(response) => {
                     set_action_status.set(format!(
@@ -474,27 +390,19 @@ fn install_tag_action_effect(
     });
 }
 
-async fn invalidate_current_diff(
+fn invalidate_current_diff(
     selected_edit: ReadSignal<Option<QueuedEdit>>,
     artifacts: RevisionArtifactController,
     rev_id: u64,
 ) {
-    let mut cache = artifacts.diff_cache.get_untracked();
-    cache.remove(&rev_id);
-    artifacts.set_diff_cache.set(cache);
-    let mut entity_cache = artifacts.entity_diff_cache.get_untracked();
-    entity_cache.remove(&rev_id);
-    artifacts.set_entity_diff_cache.set(entity_cache);
-    artifacts.set_diff_loading.set(true);
-    if let Some(item) = selected_edit.get_untracked() {
-        let old_rev_id = item.event.old_rev_id.unwrap_or(0);
-        if let Ok(report) =
-            fetch_content_diff(&item.event.wiki_id, item.event.rev_id, old_rev_id).await
-        {
-            apply_content_diff(artifacts, item.event.rev_id, report);
-        }
+    artifacts
+        .diff_cache
+        .try_update(|cache| cache.retain(|key, _| key.rev != rev_id));
+    if let Some(Some(item)) = selected_edit.try_get_untracked()
+        && item.event.rev_id == rev_id
+    {
+        select_content(artifacts, &RevisionPair::from(&item));
     }
-    artifacts.set_diff_loading.set(false);
 }
 
 /// Update the URL hash to reflect the selected revision.
@@ -504,5 +412,35 @@ fn set_hash_rev(rev_id: u64) {
         if let Some(window) = web_sys::window() {
             let _ = window.location().set_hash(&format!("rev={rev_id}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Arc, Artifact};
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn only_the_current_pending_request_can_complete_once() {
+        let old = Arc::new(());
+        let active = Arc::new(());
+        let mut slot = Artifact::Loading(active.clone());
+        assert!(slot.finish(&old, Ok(Some(1))).is_err());
+        assert!(slot.finish(&active, Ok(Some(2))).is_ok());
+        assert!(slot.finish(&active, Err("late".to_string())).is_err());
+        assert!(matches!(slot, Artifact::Ready(2)));
+    }
+
+    #[wasm_bindgen_test]
+    fn missing_failed_and_cleared_are_distinct() {
+        let ticket = Arc::new(());
+        let mut slot = Artifact::<u64>::Loading(ticket.clone());
+        slot.finish(&ticket, Ok(None)).expect("empty");
+        assert!(matches!(slot, Artifact::Empty));
+        assert!(slot.finish(&ticket, Ok(Some(42))).is_err());
+        slot = Artifact::Loading(ticket.clone());
+        slot.finish(&ticket, Err("offline".to_string()))
+            .expect("failure");
+        assert!(matches!(slot, Artifact::Failed(_)));
     }
 }

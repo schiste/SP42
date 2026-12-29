@@ -81,7 +81,6 @@ pub(super) fn create_patrol_load_controller(
                                     }
                                     Err(error) => {
                                         apply_context.set_load_error.set(Some(error));
-                                        apply_context.artifacts.set_diff_loading.set(false);
                                     }
                                 }
                                 return;
@@ -100,7 +99,6 @@ pub(super) fn create_patrol_load_controller(
                 }
                 Err(error) => {
                     apply_context.set_load_error.set(Some(error));
-                    apply_context.artifacts.set_diff_loading.set(false);
                 }
             }
         }
@@ -135,7 +133,9 @@ fn apply_loaded_view(view: LiveOperatorView, context: ApplyLoadedViewContext) {
             view.queue.len(),
             view.diff.is_some()
         ));
-        if let Some(target_rev) = rev_id_from_hash() {
+        if let Some(target_rev) =
+            rev_id_from_hash().filter(|rev| view.queue.iter().any(|edit| edit.event.rev_id == *rev))
+        {
             console::debug(&format!("[SP42] selecting rev from hash: {target_rev}"));
             context.set_selected_rev_id.set(Some(target_rev));
         } else if let Some(first) = view.queue.first() {
@@ -144,11 +144,12 @@ fn apply_loaded_view(view: LiveOperatorView, context: ApplyLoadedViewContext) {
                 first.event.rev_id
             ));
             context.set_selected_rev_id.set(Some(first.event.rev_id));
+        } else {
+            context.set_selected_rev_id.set(None);
         }
         context.set_all_edits.set(view.queue.clone());
     }
     context.set_selection_only_refetch.set(false);
     prefetch_queue_diffs(&view, context.artifacts);
     context.set_view_data.set(Some(view));
-    context.artifacts.set_diff_loading.set(false);
 }
